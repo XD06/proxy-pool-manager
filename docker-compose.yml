@@ -3,7 +3,7 @@ services:
     build:
       context: .
       args:
-        SING_BOX_VERSION: "1.13.13"
+        SING_BOX_VERSION: "1.14.8"
     image: proxy-pool-manager:latest
     container_name: proxy-pool-manager
     restart: unless-stopped
@@ -27,3 +27,8 @@ services:
       - "127.0.0.1:9100:9100"
       # Proxy ports: expose only the range you assign to users.
       - "8001-8300:8001-8300"
+      # VPS Relay example ports (map BOTH /tcp and /udp for Hysteria2 / TUIC / SS):
+      # - "8443:8443/tcp"
+      # - "8443:8443/udp"
+      # Tip: On Linux VPS for multi-protocol UDP/TCP Relay, consider `network_mode: host`
+      # (and remove `ports:`) alongside UFW firewall rules and PPM_ADMIN_KEY.

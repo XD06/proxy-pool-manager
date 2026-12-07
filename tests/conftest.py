@@ -28,3 +28,5 @@ def isolate_runtime_paths(monkeypatch, tmp_path):
     # tests that need busy/reserved ports override this with their own setattr,
     # which wins because the test body runs after this autouse fixture.
     monkeypatch.setattr(api_module, "_can_bind_tcp_port", lambda port: True)
+    monkeypatch.setattr(api_module, "_can_bind_udp_port", lambda port: True)
+    monkeypatch.setattr(api_module, "inspect_tcp_ports", lambda ports: {})

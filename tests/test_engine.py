@@ -15,7 +15,11 @@ from app.engine import (
     _can_bind_tcp_port,
     _config_listen_ports,
     _drop_unavailable_inbounds,
+    _can_bind_udp_port,
+    _config_protocol_ports,
     diagnose_bind_failure,
+    diagnose_udp_bind_failure,
+    listening_udp_ports,
 )
 from app.models import EngineStatus
 
@@ -364,3 +368,32 @@ def test_real_tcp_port_bind_and_diagnose_detects_listener_and_release():
         sock.close()
 
     assert _can_bind_tcp_port(port) is True
+
+def test_real_udp_port_bind_diagnose_and_protocol_ports(tmp_path):
+    cfg = tmp_path / "c.json"
+    cfg.write_text(
+        json.dumps({
+            "inbounds": [
+                {"type": "hysteria2", "listen_port": 18444},
+                {"type": "vless", "listen_port": 18443},
+                {"type": "shadowsocks", "listen_port": 18447},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    tcp_ports, udp_ports = _config_protocol_ports(cfg)
+    assert tcp_ports == {18443, 18447}
+    assert udp_ports == {18444, 18447}
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    try:
+        assert _can_bind_udp_port(port) is False
+        diag = diagnose_udp_bind_failure(port)
+        assert diag["available"] is False
+        assert diag["reason"] == "busy"
+        assert port in listening_udp_ports([port], allowed_pids={os.getpid()} if os.name == "nt" else None)
+    finally:
+        sock.close()
+    assert _can_bind_udp_port(port) is True

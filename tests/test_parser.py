@@ -585,3 +585,76 @@ def test_parse_hysteria2_single_mport_is_normalized():
     )
     assert result.count == 1
     assert result.nodes[0].outbound["server_ports"] == ["443:443"]
+
+def test_parse_http_https_and_socks_proxy_uris():
+    tg_user = base64.urlsafe_b64encode(b"alice:p@ss").decode().rstrip("=")
+    full_socks = base64.urlsafe_b64encode(b"bob:pw@9.9.9.9:1080").decode().rstrip("=")
+    text = "\n".join([
+        "http://u1:p1@1.2.3.4:8080#US-HTTP",
+        "https://u2:p2@res.example.com:8443?sni=res.example.com&insecure=1#US-HTTPS",
+        "socks5://u3:p3@5.6.7.8:1080#JP-SOCKS5",
+        f"socks://{tg_user}@2.3.4.5:1081#TG-SOCKS",
+        f"socks://{full_socks}#B64-SOCKS",
+        "https://example.com/subscription?token=abc",
+    ])
+    result = parse_text(text)
+    assert result.count == 5
+    by_name = {n.name: n for n in result.nodes}
+    assert by_name["US-HTTP"].outbound["type"] == "http"
+    assert by_name["US-HTTP"].outbound["username"] == "u1"
+    assert by_name["US-HTTPS"].outbound["tls"]["insecure"] is True
+    assert by_name["JP-SOCKS5"].outbound["type"] == "socks"
+    assert by_name["TG-SOCKS"].outbound["username"] == "alice"
+    assert by_name["TG-SOCKS"].outbound["password"] == "p@ss"
+    assert by_name["B64-SOCKS"].server == "9.9.9.9"
+    assert by_name["B64-SOCKS"].outbound["username"] == "bob"
+    assert result.warnings
+
+
+def test_parse_raw_residential_proxy_lines_with_protocol_choice():
+    raw_lines = "\n".join([
+        "1.2.3.4:8080:user1:pa:ss:123#ResHTTP",
+        "user2:pw2@5.6.7.8:1080",
+        "[2001:db8::1]:3128:u6:p6",
+        "9.9.9.9:8888",
+        "1.2.3.4:99999",
+        "Random comment line: ignore me",
+    ])
+    res_http = parse_text(raw_lines, raw_proxy_protocol="http")
+    assert res_http.count == 4
+    assert all(n.type == "http" for n in res_http.nodes)
+    assert res_http.nodes[0].outbound["password"] == "pa:ss:123"
+    assert res_http.nodes[1].outbound["username"] == "user2"
+    assert res_http.nodes[2].server == "2001:db8::1"
+    assert any("99999" in w or "out of range" in w for w in res_http.warnings)
+
+    res_socks = parse_text("1.2.3.4:1080:su:sp", raw_proxy_protocol="socks5")
+    assert res_socks.count == 1
+    assert res_socks.nodes[0].outbound["type"] == "socks"
+    assert res_socks.nodes[0].outbound["version"] == "5"
+
+
+def test_parse_clash_yaml_http_and_socks5():
+    text = """
+proxies:
+  - name: Home-HTTP
+    type: http
+    server: 1.2.3.4
+    port: 8080
+    username: hu
+    password: hp
+    tls: true
+    skip-cert-verify: true
+  - name: Home-Socks
+    type: socks5
+    server: 5.6.7.8
+    port: 1080
+    username: su
+    password: sp
+"""
+    result = parse_text(text)
+    assert result.count == 2
+    assert result.nodes[0].outbound["type"] == "http"
+    assert result.nodes[0].outbound["tls"]["insecure"] is True
+    assert result.nodes[1].outbound["type"] == "socks"
+    assert result.nodes[1].outbound["version"] == "5"

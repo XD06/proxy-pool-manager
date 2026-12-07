@@ -1,0 +1,338 @@
+import base64
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+import yaml
+
+from app import api as api_module
+from app.api import create_app
+from app.models import AppState, EngineStatus, GeoIpResult, LatencyResult, PoolMember, ProxyPool
+from app.routes import relay as relay_routes_module
+from app.store import StateStore
+
+
+class DummyRelayEngine:
+    def __init__(self, binary_path: Path | None = None):
+        self.running = False
+        self.started_configs: list[Path] = []
+        self._binary = binary_path or Path("bin/sing-box.exe")
+
+    def status(self):
+        return EngineStatus(running=self.running, pid=5678 if self.running else None)
+
+    def binary_path(self):
+        return self._binary
+
+    def _binary_version(self, path):
+        return "1.14.8"
+
+    def managed_pids(self):
+        return {5678} if self.running else set()
+
+    async def ensure_binary(self):
+        return self._binary
+
+    async def start(self, config_path):
+        self.started_configs.append(config_path)
+        self.running = True
+
+    async def stop(self, config_path=None):
+        self.running = False
+
+
+@pytest.fixture(autouse=True)
+def mock_relay_keygen_and_router(monkeypatch):
+    async def _no_spawn_start(self, config_path=None):
+        return None
+
+    async def _no_spawn_stop(self):
+        return None
+
+    async def _fake_router_status(self):
+        return {"listeners": [{"listen": "127.0.0.1:8201"}], "failed_listeners": []}
+
+    monkeypatch.setattr(api_module.PoolRouterManager, "start", _no_spawn_start)
+    monkeypatch.setattr(api_module.PoolRouterManager, "stop", _no_spawn_stop)
+    monkeypatch.setattr(api_module.PoolRouterManager, "status", _fake_router_status)
+    monkeypatch.setattr(api_module, "_listening_local_ports", lambda ports: list(ports))
+    monkeypatch.setattr(relay_routes_module, "generate_reality_keypair", lambda binary: ("priv_key_val", "pub_key_val"))
+    monkeypatch.setattr(
+        relay_routes_module,
+        "generate_tls_keypair",
+        lambda binary, domain="localhost", months=120: (
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+            "-----BEGIN PRIVATE KEY-----\nMIGH\n-----END PRIVATE KEY-----\n",
+            "AA:BB:CC:DD",
+        ),
+    )
+
+
+def test_relay_crud_redaction_port_conflicts_and_ss2022_exports(tmp_path):
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    # 1. Import raw HTTP + SOCKS5 nodes
+    imp = client.post(
+        "/api/import",
+        json={"text": "1.2.3.4:8080:hu:hp#US-Home", "raw_proxy_protocol": "http"},
+    )
+    assert imp.status_code == 200
+    http_tag = imp.json()["nodes"][0]["tag"]
+    assert imp.json()["nodes"][0]["type"] == "http"
+
+    # 2. Create ACME Cloudflare & Self-Signed TLS profiles and verify redaction
+    acme = client.post(
+        "/api/relay/tls-profiles",
+        json={
+            "name": "CF-Domain",
+            "mode": "acme_cloudflare",
+            "domain": "relay.example.com",
+            "cloudflare_api_token": "cf_secret_token_abcd1234",
+            "acme_email": "ops@example.com",
+        },
+    )
+    assert acme.status_code == 200
+    acme_prof = acme.json()["profile"]
+    assert acme_prof["has_token"] is True
+    assert acme_prof["cloudflare_api_token_masked"] == "****1234"
+    assert "cloudflare_api_token" not in acme_prof
+
+    self_tls = client.post(
+        "/api/relay/tls-profiles",
+        json={"name": "Self-Signed", "mode": "self_signed", "domain": "localhost"},
+    )
+    assert self_tls.status_code == 200
+    self_prof = self_tls.json()["profile"]
+    assert self_prof["has_key_pem"] is True
+    assert "key_pem" not in self_prof
+
+    # 3. Create VLESS Reality + Hysteria2 ACME + SS-2022 + Legacy SS listeners
+    l_vless = client.post(
+        "/api/relay/listeners",
+        json={"name": "VLESS-R", "protocol": "vless", "listen_port": 18443},
+    )
+    assert l_vless.status_code == 200
+    vless_data = l_vless.json()["listener"]
+    assert vless_data["reality_public_key"] == "pub_key_val"
+    assert vless_data["has_reality_private_key"] is True
+    assert "reality_private_key" not in vless_data
+
+    # Port conflict check: local assign cannot steal relay listener port 18443!
+    bad_assign = client.put("/api/assign", json={"mappings": {"18443": http_tag}})
+    assert bad_assign.status_code == 409
+
+    l_hy2 = client.post(
+        "/api/relay/listeners",
+        json={"name": "HY2", "protocol": "hysteria2", "listen_port": 18444, "tls_mode": "tls", "tls_profile_id": self_prof["id"]},
+    )
+    assert l_hy2.status_code == 200
+
+    # Deleting TLS profile still referenced by HY2 must fail 409
+    del_tls_busy = client.delete(f"/api/relay/tls-profiles/{self_prof['id']}")
+    assert del_tls_busy.status_code == 409
+
+    l_ss22 = client.post(
+        "/api/relay/listeners",
+        json={"name": "SS22", "protocol": "shadowsocks", "listen_port": 18447, "ss_method": "2022-blake3-aes-128-gcm"},
+    )
+    assert l_ss22.status_code == 200
+    assert l_ss22.json()["listener"]["has_ss_server_password"] is True
+    assert "ss_server_password" not in l_ss22.json()["listener"]
+
+    l_ss_legacy = client.post(
+        "/api/relay/listeners",
+        json={"name": "SS-Old", "protocol": "shadowsocks", "listen_port": 18448, "ss_method": "aes-256-gcm"},
+    )
+    assert l_ss_legacy.status_code == 200
+    assert l_ss_legacy.json()["listener"]["effective_single_user"] is True
+
+    # 4. Bind routes (Direct, HTTP Node, Legacy SS single-user guard, SS-2022)
+    r_direct = client.post(
+        "/api/relay/routes",
+        json={"name": "VPS-Direct", "listener_id": vless_data["id"], "target_type": "direct"},
+    )
+    assert r_direct.status_code == 200
+
+    r_http = client.post(
+        "/api/relay/routes",
+        json={
+            "name": "US-Home-HTTP",
+            "listener_id": l_hy2.json()["listener"]["id"],
+            "target_type": "node",
+            "target_node_tag": http_tag,
+        },
+    )
+    assert r_http.status_code == 200
+    assert r_http.json()["route"]["http_udp_protected"] is True
+    assert "insecure=1" in r_http.json()["route"]["share_uri"]
+
+    r_ss22 = client.post(
+        "/api/relay/routes",
+        json={"name": "SS22-Direct", "listener_id": l_ss22.json()["listener"]["id"], "target_type": "direct"},
+    )
+    assert r_ss22.status_code == 200
+    ss_uri = r_ss22.json()["route"]["share_uri"]
+    b64_cred = ss_uri.split("ss://", 1)[1].split("@", 1)[0]
+    pad = "=" * (-len(b64_cred) % 4)
+    decoded_cred = base64.urlsafe_b64decode(b64_cred + pad).decode("utf-8")
+    # Format MUST be method:server_psk:user_psk
+    assert decoded_cred.count(":") == 2
+
+    # Legacy SS single-user rejects 2nd route with 409
+    r_old_1 = client.post(
+        "/api/relay/routes",
+        json={"name": "Old-1", "listener_id": l_ss_legacy.json()["listener"]["id"], "target_type": "direct"},
+    )
+    assert r_old_1.status_code == 200
+    r_old_2 = client.post(
+        "/api/relay/routes",
+        json={"name": "Old-2", "listener_id": l_ss_legacy.json()["listener"]["id"], "target_type": "direct"},
+    )
+    assert r_old_2.status_code == 409
+
+    # 5. Apply in Relay-only mode (no local port mappings!)
+    applied = client.post("/api/relay/apply")
+    assert applied.status_code == 200
+    assert applied.json()["engine"]["running"] is True
+    assert applied.json()["engine"]["relay_listener_count"] == 4
+    assert applied.json()["engine"]["relay_route_count"] == 4
+    assert set(applied.json()["engine"]["expected_udp_ports"]) == {18444, 18447, 18448}
+
+    # 6. Deleting HTTP node disables referencing route safely
+    deleted_node = client.post("/api/nodes/delete", json={"node_tags": [http_tag]})
+    assert deleted_node.status_code == 200
+    routes_after = {r["name"]: r for r in client.get("/api/relay/routes").json()["routes"]}
+    assert routes_after["US-Home-HTTP"]["enabled"] is False
+
+
+def test_relay_selector_hot_switch_pool_guard_and_subscription_auth(tmp_path, monkeypatch):
+    monkeypatch.setenv("PPM_ADMIN_KEY", "secret-admin-key")
+    monkeypatch.setattr(api_module.PoolRouterManager, "available", lambda self: True)
+
+    clash_calls = []
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return None
+
+        async def put(self, url, json=None):
+            clash_calls.append((url, json))
+            return httpx.Response(204, request=httpx.Request("PUT", url))
+
+    monkeypatch.setattr(relay_routes_module.httpx, "AsyncClient", FakeAsyncClient)
+
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    # Admin API requires login cookie
+    assert client.get("/api/relay/routes").status_code == 401
+    assert client.post("/api/auth/login", json={"key": "secret-admin-key"}).status_code == 200
+
+    # Import nodes + create pool
+    imp = client.post(
+        "/api/import",
+        json={"text": "1.2.3.4:8080:u:p#HTTP-1\nsocks5://u:p@5.6.7.8:1080#SOCKS-2"},
+    )
+    tags = [n["tag"] for n in imp.json()["nodes"]]
+    pool_res = client.post(
+        "/api/pools",
+        json={"name": "PoolRelay", "listen_port": 8201, "members": [{"node_tag": tags[1]}]},
+    )
+    assert pool_res.status_code == 200
+    pool_id = pool_res.json()["pool"]["id"]
+
+    l_vless = client.post(
+        "/api/relay/listeners",
+        json={"name": "VLESS", "protocol": "vless", "listen_port": 18443},
+    ).json()["listener"]
+
+    r_sel = client.post(
+        "/api/relay/routes",
+        json={
+            "name": "Multi-Exit",
+            "listener_id": l_vless["id"],
+            "target_type": "selector",
+            "selector_node_tags": tags,
+            "selector_include_direct": True,
+            "selector_default_tag": "direct",
+        },
+    )
+    assert r_sel.status_code == 200
+    sel_id = r_sel.json()["route"]["id"]
+
+    r_pool = client.post(
+        "/api/relay/routes",
+        json={
+            "name": "Via-Pool",
+            "listener_id": l_vless["id"],
+            "target_type": "pool",
+            "target_pool_id": pool_id,
+        },
+    )
+    assert r_pool.status_code == 200
+
+    # Pool deletion & disable blocked while Relay route points to it
+    assert client.delete(f"/api/pools/{pool_id}").status_code == 409
+    assert client.patch(f"/api/pools/{pool_id}/enabled", json={"enabled": False}).status_code == 409
+
+    # Apply engine then hot-switch selector without restart
+    assert client.post("/api/relay/apply").status_code == 200
+    switched = client.post(f"/api/relay/routes/{sel_id}/switch-exit", json={"target_tag": tags[0]})
+    assert switched.status_code == 200
+    assert switched.json()["switched_live"] is True
+    assert switched.json()["route"]["active_exit_tag"] == tags[0]
+    assert len(clash_calls) == 1 and clash_calls[0][1] == {"name": tags[0]}
+
+    # Check-exit end-to-end verification route
+    async def fake_test_temp(nodes, **kwargs):
+        return {nodes[0].tag: LatencyResult(alive=True, delay=42, exit_ip="203.0.113.55")}
+
+    async def fake_lookup_geoip(ip, state, **kwargs):
+        return GeoIpResult(ip=ip, country="United States", country_code="US")
+
+    monkeypatch.setattr(relay_routes_module, "test_nodes_with_temporary_engine", fake_test_temp)
+    monkeypatch.setattr(api_module, "lookup_geoip", fake_lookup_geoip)
+    checked = client.post(f"/api/relay/routes/{sel_id}/check-exit")
+    assert checked.status_code == 200
+    assert checked.json()["alive"] is True
+    assert checked.json()["delay"] == 42
+    assert checked.json()["exit_ip"] == "203.0.113.55"
+
+    # Export formats & unauthenticated token-only subscription endpoint
+    sub_info = client.get("/api/relay/subscription-info").json()
+    token = sub_info["token"]
+
+    anon = TestClient(app)  # NO admin session cookie!
+    assert anon.get("/api/relay/subscribe/wrong-token").status_code == 403
+
+    b64_resp = anon.get(f"/api/relay/subscribe/{token}?format=base64")
+    assert b64_resp.status_code == 200
+    decoded_links = base64.b64decode(b64_resp.text).decode("utf-8").splitlines()
+    assert len(decoded_links) == 2
+
+    clash_resp = anon.get(f"/api/relay/subscribe/{token}?format=clash")
+    assert clash_resp.status_code == 200
+    clash_doc = yaml.safe_load(clash_resp.text)
+    assert len(clash_doc["proxies"]) == 2
+
+    sb_resp = anon.get(f"/api/relay/subscribe/{token}?format=singbox")
+    assert sb_resp.status_code == 200
+    assert len(sb_resp.json()["outbounds"]) >= 3
+
+    # Rotate token invalidates old token immediately
+    rotated = client.post("/api/relay/subscription-token/rotate").json()
+    assert rotated["token"] != token
+    assert anon.get(f"/api/relay/subscribe/{token}").status_code == 403
+    assert anon.get(f"/api/relay/subscribe/{rotated['token']}").status_code == 200

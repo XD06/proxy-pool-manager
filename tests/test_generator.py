@@ -1,7 +1,12 @@
 import pytest
 
 from app.generator import ConfigError, generate_config, generate_pool_router_config
-from app.models import PoolMember, PortMapping, ProxyNode, ProxyPool
+import json
+import subprocess
+from pathlib import Path
+
+from app.models import PoolMember, PortMapping, ProxyNode, ProxyPool, RelayListener, RelayRoute, TlsProfile
+from app.relay import generate_reality_keypair, generate_ss2022_key, generate_tls_keypair
 
 
 def make_node(tag="node-vless-a"):
@@ -199,5 +204,97 @@ def test_generate_config_rejects_pool_port_collision():
     with pytest.raises(ConfigError, match="already assigned"):
         generate_config([node], {"8001": PortMapping(node_tag=node.tag)}, pools=[pool], router_mode=True)
 
+def test_generate_relay_config_supports_acme_114_fallback_113_http_protection_and_pool_reservation():
+    http_node = ProxyNode(
+        tag="http-us",
+        name="US-Home",
+        type="http",
+        server="1.2.3.4",
+        server_port=8080,
+        outbound={"type": "http", "tag": "http-us", "server": "1.2.3.4", "server_port": 8080, "username": "u", "password": "p"},
+    )
+    pool = ProxyPool(id="p1", name="P1", listen_port=8201, members=[PoolMember(node_tag="http-us")])
+    tls = TlsProfile(id="t1", name="CF", mode="acme_cloudflare", domain="r.example.com", cloudflare_api_token="tok-123")
+    hy2 = RelayListener(id="l-hy2", name="HY2", protocol="hysteria2", listen_port=18000, tls_mode="tls", tls_profile_id="t1")
+    r_direct = RelayRoute(id="r1", name="Direct", listener_id="l-hy2", auth_user="u_r1", password="p1", target_type="direct")
+    r_http = RelayRoute(id="r2", name="HTTP", listener_id="l-hy2", auth_user="u_r2", password="p2", target_type="node", target_node_tag="http-us")
+    r_pool = RelayRoute(id="r3", name="Pool", listener_id="l-hy2", auth_user="u_r3", password="p3", target_type="pool", target_pool_id="p1")
+
+    cfg14 = generate_config(
+        [http_node],
+        {},
+        pools=[pool],
+        tls_profiles=[tls],
+        relay_listeners=[hy2],
+        relay_routes=[r_direct, r_http, r_pool],
+        sing_box_version="1.14.8",
+        router_mode=True,
+    )
+    assert cfg14["certificate_providers"][0]["tag"] == "cert-t1"
+    hy2_in = [i for i in cfg14["inbounds"] if i["tag"] == "relay-in-l-hy2"][0]
+    assert hy2_in["tls"]["certificate_provider"] == "cert-t1"
+    # Pool member internal port must skip 18000 because l-hy2 owns 18000!
+    pool_member = [i for i in cfg14["inbounds"] if i["tag"].startswith("pool-member-")][0]
+    assert pool_member["listen_port"] != 18000
+    assert any(r.get("action") == "hijack-dns" and r.get("auth_user") == ["u_r2"] for r in cfg14["route"]["rules"])
+    assert any(r.get("action") == "reject" and r.get("port") == 443 and r.get("auth_user") == ["u_r3"] for r in cfg14["route"]["rules"])
+    assert cfg14["dns"]["final"] == "dns_remote"
+
+    cfg13 = generate_config(
+        [http_node],
+        {},
+        tls_profiles=[tls],
+        relay_listeners=[hy2],
+        relay_routes=[r_direct],
+        sing_box_version="1.13.14",
+    )
+    assert "certificate_providers" not in cfg13
+    assert cfg13["inbounds"][0]["tls"]["acme"]["dns01_challenge"]["provider"] == "cloudflare"
 
 
+@pytest.mark.skipif(not Path("bin/sing-box.exe").exists(), reason="sing-box binary not present")
+def test_generated_all_protocol_relay_config_passes_real_sing_box_check(tmp_path):
+    sb = Path("bin/sing-box.exe")
+    priv, pub = generate_reality_keypair(sb)
+    cert_pem, key_pem, _ = generate_tls_keypair(sb, "localhost")
+    http_node = ProxyNode(tag="http-us", name="US-Home", type="http", server="1.2.3.4", server_port=8080, outbound={"type": "http", "server": "1.2.3.4", "server_port": 8080, "tag": "http-us"})
+    socks_node = ProxyNode(tag="socks-jp", name="JP-Socks", type="socks", server="5.6.7.8", server_port=1080, outbound={"type": "socks", "server": "5.6.7.8", "server_port": 1080, "version": "5", "tag": "socks-jp"})
+    pool = ProxyPool(id="pool1", name="P1", listen_port=8201, members=[PoolMember(node_tag="socks-jp")])
+    tls_self = TlsProfile(id="ts", name="Self", mode="self_signed", domain="localhost", cert_pem=cert_pem, key_pem=key_pem)
+    tls_acme = TlsProfile(id="ta", name="CF", mode="acme_cloudflare", domain="relay.example.com", cloudflare_api_token="cf-token")
+    ss_master = generate_ss2022_key("2022-blake3-aes-128-gcm")
+
+    listeners = [
+        RelayListener(id="l1", name="V", protocol="vless", listen_port=18443, tls_mode="reality", reality_private_key=priv, reality_public_key=pub, reality_short_ids=["1a2b3c4d"]),
+        RelayListener(id="l2", name="H", protocol="hysteria2", listen_port=18444, tls_mode="tls", tls_profile_id="ta"),
+        RelayListener(id="l3", name="T", protocol="tuic", listen_port=18445, tls_mode="tls", tls_profile_id="ta"),
+        RelayListener(id="l4", name="A", protocol="anytls", listen_port=18446, tls_mode="tls", tls_profile_id="ts"),
+        RelayListener(id="l5", name="S2", protocol="shadowsocks", listen_port=18447, tls_mode="none", ss_method="2022-blake3-aes-128-gcm", ss_server_password=ss_master),
+        RelayListener(id="l6", name="SL", protocol="shadowsocks", listen_port=18448, tls_mode="none", ss_method="aes-256-gcm"),
+        RelayListener(id="l7", name="VM", protocol="vmess", listen_port=18449, tls_mode="none", transport_type="ws"),
+        RelayListener(id="l8", name="TR", protocol="trojan", listen_port=18450, tls_mode="tls", tls_profile_id="ts"),
+    ]
+    routes = [
+        RelayRoute(id="r1", name="D", listener_id="l1", auth_user="u_1", uuid="11111111-1111-4111-8111-111111111111", target_type="direct"),
+        RelayRoute(id="r2", name="N", listener_id="l1", auth_user="u_2", uuid="22222222-2222-4222-8222-222222222222", target_type="node", target_node_tag="http-us"),
+        RelayRoute(id="r3", name="S", listener_id="l2", auth_user="u_3", password="pw3", target_type="selector", selector_node_tags=["http-us", "socks-jp"], selector_include_direct=True, selector_default_tag="direct"),
+        RelayRoute(id="r4", name="P", listener_id="l3", auth_user="u_4", uuid="33333333-3333-4333-8333-333333333333", password="pw4", target_type="pool", target_pool_id="pool1"),
+        RelayRoute(id="r5", name="A", listener_id="l4", auth_user="u_5", password="pw5", target_type="direct"),
+        RelayRoute(id="r6", name="S2", listener_id="l5", auth_user="u_6", password=generate_ss2022_key("2022-blake3-aes-128-gcm"), target_type="node", target_node_tag="socks-jp"),
+        RelayRoute(id="r7", name="SL", listener_id="l6", auth_user="u_7", password="legacy-password", target_type="node", target_node_tag="http-us"),
+        RelayRoute(id="r8", name="VM", listener_id="l7", auth_user="u_8", uuid="44444444-4444-4444-8444-444444444444", target_type="direct"),
+        RelayRoute(id="r9", name="TR", listener_id="l8", auth_user="u_9", password="pw9", target_type="direct"),
+    ]
+    cfg = generate_config(
+        [http_node, socks_node], {}, pools=[pool], tls_profiles=[tls_self, tls_acme],
+        relay_listeners=listeners, relay_routes=routes, router_mode=True, log_path=tmp_path / "sb.log",
+    )
+    cfg_path = tmp_path / "relay.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    proc = subprocess.run(
+        [str(sb), "check", "-c", str(cfg_path)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr

@@ -76,7 +76,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
 如果已经手动下载了 sing-box Windows 压缩包：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZip "C:\Users\dsk\Downloads\sing-box-1.13.13-windows-amd64.zip"
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZip "C:\Users\dsk\Downloads\sing-box-1.14.8-windows-amd64.zip"
 ```
 
 Linux：
@@ -225,7 +225,7 @@ curl.exe --proxy "http://127.0.0.1:8001/" https://ipv4.webshare.io/
 ## 技术栈
 
 - Python 3.12+（`Dockerfile` 用 `python:3.12-slim`）+ FastAPI + uvicorn + httpx（含 socks）+ PyYAML + pydantic（见 `requirements.txt`）
-- sing-box 1.13.x 引擎（`Dockerfile` 默认 `1.13.13`，`bin/` 放各平台二进制，`SING_BOX_PATH` 可覆盖）
+- sing-box 1.14.x 引擎（`Dockerfile` 默认 `1.14.8`，`bin/` 放各平台二进制，`SING_BOX_PATH` 可覆盖）
 - Go 1.21+：`proxycheck-api/` 构建 `proxycheck`（连通质量检测）与 `pool-router`（节点池轮询入口），`Dockerfile` 用 `golang:1.22` 构建
 - 前端无构建：`templates/index.html` + `static/app.js` / `helpers.js` / `style.css`
 - 状态：`config/assignments.json`（节点/映射/测速缓存）+ `config/traffic.db`（SQLite 流量采样）；`config/sing-box.json` / `config/pool-router.json` 为生成配置，不要手改
@@ -262,6 +262,12 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `GET` | `/api/proxy/fastest` | 返回最快可用代理；可加 `check=true` 做实时验证 |
 | `POST` | `/api/start` | 启动 sing-box |
 | `POST` | `/api/stop` | 停止 sing-box |
+| `GET/POST` | `/api/relay/tls-profiles` | 管理 TLS 证书（自签 / Cloudflare DNS-01 ACME / 本地证书路径） |
+| `GET/POST` | `/api/relay/listeners` | 管理公网协议接入入口（VLESS Reality / Hysteria2 / TUIC / AnyTLS / SS-2022 / VMess / Trojan） |
+| `GET/POST` | `/api/relay/routes` | 编排对外直连/链式节点（`direct` / 单节点 / `selector` 热切换 / `pool`） |
+| `POST` | `/api/relay/routes/{id}/switch-exit` | 通过 Clash API 零重启热切换 `selector` 出口 |
+| `POST` | `/api/relay/apply` | 预检配置并应用重载 VPS 中转引擎 |
+| `GET` | `/api/relay/subscribe/{token}` | 免后台 Cookie 的 Token 鉴权客户端订阅（Base64 / Clash Meta / sing-box） |
 
 ## 测试
 

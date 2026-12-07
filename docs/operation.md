@@ -47,7 +47,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
 如果已经下载了 Windows 版 sing-box 压缩包：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZip "C:\Users\dsk\Downloads\sing-box-1.13.13-windows-amd64.zip"
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZip "C:\Users\dsk\Downloads\sing-box-1.14.8-windows-amd64.zip"
 ```
 
 安装脚本会创建 `.venv`、安装 `requirements.txt`、复制 `bin\sing-box.exe`、缺失时生成 `config\app.json`。如果项目 sing-box 正在运行，安装脚本会要求先停止服务，避免替换内核失败。
@@ -129,7 +129,7 @@ sudo bash scripts/install-linux.sh --systemd --start
 指定 sing-box 版本：
 
 ```bash
-sudo bash scripts/install-linux.sh --systemd --start 1.13.13
+sudo bash scripts/install-linux.sh --systemd --start 1.14.8
 ```
 
 日常更新：
@@ -399,3 +399,13 @@ curl.exe -v --proxy "http://服务器IP:9517/" https://www.cloudflare.com/cdn-cg
 - 用云服务器安全组限制来源。
 - 放在 VPN / 内网 / SSH 隧道后面。
 - 后续给本项目增加代理认证。
+
+## VPS 链式中转部署与 Cloudflare 证书要点
+
+1. **导入家宽出口节点**：在「节点 → 导入 → 粘贴配置文本」支持直接粘贴 `http://user:pass@ip:port`、`socks5://user:pass@ip:port` 或裸文本 `ip:port:user:pass`，并可切换裸行默认协议为 HTTP 或 SOCKS5；建议先执行「测速」确认出口 IP 与地区。
+2. **在「分配 → VPS 链式中转」编排入口与节点**：
+   - 使用 `VLESS Reality` 无需域名和证书；
+   - 使用 `Hysteria2` / `TUIC` / `AnyTLS` / `Trojan` 可选择 **一键自签**（客户端自动携带 `insecure=1`）或 **Cloudflare DNS-01 ACME**（填域名与具备 `Zone:DNS:Edit` 权限的 API Token，`sing-box 1.14+` 自动生成共享 `certificate_providers` 并缓存于 `config/acme/`）。
+   - Cloudflare 解析中转域名时务必使用 **灰色云朵（仅 DNS / DNS Only）**，切勿开启橙色代理云朵。
+   - **Docker 与防火墙端口放行**：`Hysteria2` / `TUIC` 走 **UDP**，若使用 Docker bridge 模式，需在 `docker-compose.yml` 同时映射 `/tcp` 与 `/udp`；在 Linux VPS 生产环境推荐使用 `network_mode: host` 配合宿主机防火墙（UFW）放行对应 TCP/UDP 端口。
+   - **必须持久化 `./config:/app/config`**：确保 `assignments.json`（Reality 私钥、路由凭据）与 `config/acme/` 证书缓存跨重启保留。

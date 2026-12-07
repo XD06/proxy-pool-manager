@@ -30,8 +30,8 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **`main.py`**：唯一入口。`create_app()` + `uvicorn.run`，默认单 worker。禁止加 `--workers`（状态/Job/会话/进程句柄全在进程内）。
 - **`app/api.py`**（组合根）：装配 `create_app()`、全部 REST 路由、后台循环（订阅刷新 / 定时清理 / 流量采样 / 引擎与路由自愈）、防抖落盘。路由只读 `app_state` + 调模块函数，禁止在路由里拼 sing-box JSON。
 - **`app/settings.py`**：唯一配置源。路径常量（`config/` / `bin/` / `templates/` / `static/`）+ 读取优先级 `环境变量 > config/app.json > 代码默认`。`host/port` 需重启 Web 生效；`proxy_listen_host` / `clash_api_addr` / `domain_resolve_strategy` 在下次生成配置时生效（运行时读取函数）。
-- **`app/parser.py`**：订阅/文本 → sing-box outbound 列表。支持 Clash YAML / Base64 订阅 / 单链接。坏行跳过 + warnings，绝不因一条坏链接丢掉整批。订阅下载流式限长 32MB（按解压后字节计），私网地址拦截覆盖重定向每一跳。
-- **`app/generator.py`**：纯函数，`AppState` → `sing-box.json` / `pool-router.json`。每个映射端口一个 `mixed` inbound + 一条 route rule；池内部分配 `18000+` 内部端口并避开已用端口。禁止在此启动进程。
+- **`app/parser.py`**：订阅/文本 → sing-box outbound 列表。支持 Clash YAML（含 `http`/`socks5`）/ Base64 订阅 / 协议链接（含 `http://`/`https://`/`socks5://`/`socks://`）及裸文本 `ip:port:user:pass` / `user:pass@ip:port`。坏行跳过 + warnings，订阅下载流式限长 32MB 并拦截重定向私有地址。
+- **`app/generator.py`**：纯函数，`AppState` → `sing-box.json` / `pool-router.json`。同时负责本地 `mixed` 端口、节点池 `18000+` 内部端口，以及 VPS 中转多协议入站（`vless`/`hysteria2`/`tuic`/`anytls`/`shadowsocks`/`vmess`/`trojan`）、`sing-box 1.14+` 共享 `certificate_providers`（`<1.14` 回退内联 `tls.acme`）、`selector`/`pool` 桥接与 HTTP/Pool 出口 `hijack-dns` + `udp:443 reject` 兼容规则。
 - **`app/engine.py` / `app/pool_router.py`**：唯一能 spawn/kill 子进程的模块。启动前必 `sing-box check`，启动后等端口就绪（最多约 8 秒）。进程归属按命令行中的配置文件路径判定，禁止按二进制路径粗暴匹配（曾误杀主引擎）。
 - **`app/tester.py` / `app/proxy_check.py`**：探测面。节点测速用临时引擎 + 动态空闲端口（不再固定 `19001`）；端口验证走已运行引擎；`proxycheck` 二进制做本地质量检测。测速与正式引擎禁止并发互踩（正式启动时测速运行中返回 409）。
 - **`app/traffic.py`**：`traffic.db` 累计计数器采样（约 15 秒），只存增量聚合，不存请求内容。router 重启后首个窗口少计属已知取舍。超过 35 天的桶/事件由流量采样循环每小时清理。
@@ -42,6 +42,7 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **`app/httpclient.py`**：共享 httpx SSL 上下文（Windows 证书库加载阻塞事件循环，禁止每请求新建 client）。
 - **`app/utils.py`**：无 `create_app()` 闭包依赖的纯工具（端口探测、doctor 命令、默认验证 URL）。
 - **`app/routes/auth.py`**：`admin_key`（`config/app.json` 或 `PPM_ADMIN_KEY`）为空即无鉴权；会话 8 小时 TTL，5 次失败锁定 60 秒。
+- **`app/relay.py` / `app/routes/relay.py`**：VPS 中转控制面与客户端导出（Reality/自签证书密钥生成、敏感凭据脱敏、Clash API 热切换、TCP/UDP 端口冲突检测，以及免管理员 Cookie 的独立高熵 Token 订阅 `/api/relay/subscribe/{token}`）。
 - **前端（`templates/index.html` + `static/`，无构建）**：4 Tab（`monitor` / `test` / `assign` / `dashboard`，`import` 已并入 test）。`app.js` 引用的 DOM id / `data-tab` / `/api/*` 路径由 `tests/test_frontend_contract.py` 锁定，改 UI 必先跑它。
 - **Go（`proxycheck-api/`）**：`proxycheck`（质量检测）与 `pool-router`（公网入口：普通/加权轮询、排空、拨号失败跳过）。`Dockerfile` 用 `golang:1.22` 构建，`go.mod` 声明 `go 1.21`。
 - **`proxy-port-api/`**：独立 Node TS 辅助，仅 `scan` 脚本，非运行时依赖，不要把它的依赖并入 Python 运行时。
@@ -69,7 +70,7 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 
 ## 5. 外部依赖与集成点
 
-- sing-box releases（`SagerNet/sing-box`，默认 `1.13.13`）：引擎 + `check` 校验 + Clash API（`experimental.clash_api`）。
+- sing-box releases（`SagerNet/sing-box`，默认 `1.14.8`）：引擎 + `check` 校验 + Clash API（`experimental.clash_api`）。
 - GeoIP 五源：`geojs → ipwho → freeipapi → ipinfo → ip-api`，失败项 1 小时后重试。
 - 出口/验证目标：`ipv4.webshare.io` / `api.ipify.org` / `google/gstatic generate_204` / `cloudflare trace`，均可被自定义 URL 替代（单 URL 模式不混入默认目标）。
 - 部署：`Dockerfile`（`python:3.12-slim` + Go 构建 + sing-box 下载）与 `docker-compose.yml`（控制台 `127.0.0.1:9100`，代理段 `8001-8300` 按需公开，反代示例见 `docs/operation.md`）。
