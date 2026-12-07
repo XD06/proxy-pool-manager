@@ -151,7 +151,15 @@ python main.py
 http://127.0.0.1:9000
 ```
 
-Windows 使用脚本：
+Windows 使用脚本（支持直接双击 `.bat` 或在命令行运行）：
+
+```bat
+.\scripts\start-service.bat
+.\scripts\status-service.bat
+.\scripts\stop-service.bat
+```
+
+或使用 PowerShell 脚本：
 
 ```powershell
 .\scripts\start-service.ps1
@@ -233,7 +241,7 @@ bin/                  # sing-box 各平台二进制（不提交，见 .gitignore
 static/ templates/    # 无构建前端（4 Tab：monitor / test / assign / dashboard）
 proxycheck-api/       # Go：proxycheck + pool-router
 tests/                # pytest（conftest 隔离真实 config/ 与进程，见 AGENTS.md）
-scripts/              # install / start / status / stop / doctor / update（分 .ps1 / .sh）
+scripts/              # install / start / status / stop / doctor / update（分 .ps1 / .bat / .sh）
 docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独立）
 ```
 

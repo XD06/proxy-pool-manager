@@ -52,7 +52,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZ
 
 安装脚本会创建 `.venv`、安装 `requirements.txt`、复制 `bin\sing-box.exe`、缺失时生成 `config\app.json`。如果项目 sing-box 正在运行，安装脚本会要求先停止服务，避免替换内核失败。
 
-本机使用：
+本机使用（可直接双击 `.bat`，或在 CMD / PowerShell 中执行）：
+
+```bat
+.\scripts\start-service.bat
+```
+
+或使用 PowerShell 脚本：
 
 ```powershell
 .\scripts\start-service.ps1
@@ -64,7 +70,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZ
 http://127.0.0.1:9000
 ```
 
-如果 PowerShell 拦截脚本执行，可以用：
+如果 PowerShell 拦截脚本执行，可以直接运行 `.bat`，或使用：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\start-service.ps1
@@ -72,19 +78,26 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start-service.ps1
 
 ## Windows 关闭
 
-关闭 Web 服务和本项目 sing-box：
+关闭 Web 服务和本项目 sing-box / pool-router：
 
-```powershell
-.\scripts\stop-service.ps1
+```bat
+.\scripts\stop-service.bat
 ```
 
-只关闭 Web 服务，保留 sing-box 引擎：
+只关闭 Web 服务，保留运行中的代理引擎（sing-box / pool-router）：
 
 ```powershell
+.\scripts\stop-service.bat -KeepEngine
 .\scripts\stop-service.ps1 -KeepEngine
 ```
 
 ## 查看状态
+
+```bat
+.\scripts\status-service.bat
+```
+
+或：
 
 ```powershell
 .\scripts\status-service.ps1

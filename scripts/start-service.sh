@@ -3,54 +3,121 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=_common.sh
+. "$ROOT/scripts/_common.sh"
+
+CLI_HOST=""
+CLI_PORT=""
+CLI_PROXY_LISTEN_HOST=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host)
+      CLI_HOST="${2:-}"
+      shift 2
+      ;;
+    --port)
+      CLI_PORT="${2:-}"
+      shift 2
+      ;;
+    --proxy-listen)
+      CLI_PROXY_LISTEN_HOST="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--host HOST] [--port PORT] [--proxy-listen HOST]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 mkdir -p tmp
 
-read_config() {
-  local key="$1"
-  local default_value="$2"
-  python3 - "$key" "$default_value" <<'PY'
-import json
-import sys
-from pathlib import Path
+HOST="${CLI_HOST:-${PPM_HOST:-$(ppm_read_config host 127.0.0.1)}}"
+PORT="${CLI_PORT:-${PPM_PORT:-$(ppm_read_config port 9000)}}"
+PROXY_LISTEN_HOST="${CLI_PROXY_LISTEN_HOST:-${PPM_PROXY_LISTEN_HOST:-$(ppm_read_config proxy_listen_host 127.0.0.1)}}"
+PROBE_HOST="$(ppm_probe_host "$HOST")"
 
-key, default = sys.argv[1], sys.argv[2]
-path = Path("config/app.json")
-if not path.exists():
-    print(default)
-    raise SystemExit
-try:
-    data = json.loads(path.read_text(encoding="utf-8"))
-except Exception:
-    data = {}
-print(data.get(key) or default)
-PY
-}
-
-HOST="${PPM_HOST:-$(read_config host 127.0.0.1)}"
-PORT="${PPM_PORT:-$(read_config port 9000)}"
-PROXY_LISTEN_HOST="${PPM_PROXY_LISTEN_HOST:-$(read_config proxy_listen_host 127.0.0.1)}"
-PROXY_PUBLIC_HOST="${PPM_PROXY_PUBLIC_HOST:-$(read_config proxy_public_host "")}"
-
-if [ -f tmp/server.pid ] && kill -0 "$(cat tmp/server.pid)" 2>/dev/null; then
-  echo "Proxy Pool Manager is already running, pid $(cat tmp/server.pid)"
-  exit 0
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  echo "Invalid port: $PORT (expected 1-65535)" >&2
+  exit 1
 fi
 
-export PPM_HOST="$HOST"
-export PPM_PORT="$PORT"
-export PPM_PROXY_LISTEN_HOST="$PROXY_LISTEN_HOST"
-export PPM_PROXY_PUBLIC_HOST="$PROXY_PUBLIC_HOST"
+EXISTING_PIDS=()
+while IFS= read -r _pid; do
+  [ -n "$_pid" ] && EXISTING_PIDS+=("$_pid")
+done < <(ppm_find_web_pids)
 
-PYTHON_BIN=".venv/bin/python"
-if [ ! -x "$PYTHON_BIN" ]; then
-  PYTHON_BIN="python3"
+if ppm_port_listening "$PROBE_HOST" "$PORT"; then
+  if ppm_probe_web "$PROBE_HOST" "$PORT" >/dev/null 2>&1; then
+    if [ "${#EXISTING_PIDS[@]}" -gt 0 ]; then
+      printf '%s\n' "${EXISTING_PIDS[0]}" > tmp/server.pid
+    fi
+    echo "Proxy Pool Manager is already listening on http://${PROBE_HOST}:${PORT} (pid ${EXISTING_PIDS[*]:-unknown})."
+    exit 0
+  fi
+  echo "Port $PORT is already in use by another process on ${PROBE_HOST}." >&2
+  exit 1
 fi
 
-nohup "$PYTHON_BIN" main.py > tmp/server.out.log 2> tmp/server.err.log &
-echo $! > tmp/server.pid
-sleep 2
+if [ "${#EXISTING_PIDS[@]}" -gt 0 ]; then
+  echo "Proxy Pool Manager is already running (pid ${EXISTING_PIDS[*]}). Run ./scripts/stop-service.sh first." >&2
+  exit 1
+fi
+
+rm -f tmp/server.pid
+
+PYTHON_BIN="$(ppm_runtime_python)"
+
+if [ -n "$CLI_HOST" ]; then
+  export PPM_HOST="$HOST"
+fi
+if [ -n "$CLI_PORT" ]; then
+  export PPM_PORT="$PORT"
+fi
+if [ -n "$CLI_PROXY_LISTEN_HOST" ]; then
+  export PPM_PROXY_LISTEN_HOST="$PROXY_LISTEN_HOST"
+fi
+
+nohup "$PYTHON_BIN" "$ROOT/main.py" > tmp/server.out.log 2> tmp/server.err.log &
+PID=$!
+printf '%s\n' "$PID" > tmp/server.pid
+
+READY_OUT=""
+for _ in $(seq 1 50); do
+  if ! kill -0 "$PID" 2>/dev/null; then
+    rm -f tmp/server.pid
+    echo "Proxy Pool Manager exited prematurely." >&2
+    ppm_print_log_tail
+    exit 1
+  fi
+  if READY_OUT="$(ppm_probe_web "$PROBE_HOST" "$PORT" 2>/dev/null)"; then
+    break
+  fi
+  READY_OUT=""
+  sleep 0.3
+done
+
+if [ -z "$READY_OUT" ]; then
+  ppm_stop_pids_gracefully TERM "$PID"
+  rm -f tmp/server.pid
+  echo "Proxy Pool Manager did not become ready within 15s on http://${PROBE_HOST}:${PORT}." >&2
+  ppm_print_log_tail
+  exit 1
+fi
 
 echo "Started Proxy Pool Manager: http://${HOST}:${PORT}"
-curl -fsS "http://127.0.0.1:${PORT}/api/status" || true
-echo
+if [ "$PROBE_HOST" != "$HOST" ]; then
+  echo "Local access URL: http://${PROBE_HOST}:${PORT}"
+fi
+echo "Proxy listen host: ${PROXY_LISTEN_HOST}"
+KIND="$(printf '%s\n' "$READY_OUT" | head -n 1)"
+BODY="$(printf '%s\n' "$READY_OUT" | tail -n +2)"
+if [ "$KIND" = "AUTH" ]; then
+  echo "Authentication enabled (admin_key set); /api/status requires login."
+fi
+echo "$BODY"
