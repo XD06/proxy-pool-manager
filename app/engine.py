@@ -89,33 +89,14 @@ class EngineManager:
                 )
             return managed
 
-        script = (
-            "$config = " + _ps_quote(config) + "; "
-            "Get-CimInstance Win32_Process -Filter \"name = 'sing-box.exe'\" | "
-            "Where-Object { $_.CommandLine -like \"*$config*\" } | "
-            "Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
-        )
-        try:
-            completed = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", script],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-        except Exception:
+        pids = _windows_pids_by_name("sing-box.exe")
+        if not pids:
             return []
-        if completed.returncode != 0 or not completed.stdout.strip():
-            return []
-        try:
-            data = json.loads(completed.stdout)
-        except json.JSONDecodeError:
-            return []
-        if isinstance(data, dict):
-            return [data]
-        if isinstance(data, list):
-            return [item for item in data if isinstance(item, dict)]
-        return []
+        return [
+            item
+            for item in _windows_process_details(pids)
+            if config in str(item.get("CommandLine") or "")
+        ]
 
     def _kill_managed_orphans(self, keep_pid: int | None = None, config_path: Path | None = None) -> None:
         for item in self._managed_processes(config_path):
@@ -509,7 +490,25 @@ class EngineManager:
                 )
             self.process = proc
             self.started_at = time.time()
-            await asyncio.sleep(settle_seconds)
+            if settle_seconds > 0:
+                tcp_ports, udp_ports = _config_protocol_ports(config_path)
+                probe_tcp = sorted(tcp_ports)[:3]
+                probe_udp = sorted(udp_ports)[:3]
+                deadline = time.monotonic() + settle_seconds
+                min_ready = time.monotonic() + min(settle_seconds, 0.08)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or proc.poll() is not None:
+                        break
+                    await asyncio.sleep(min(0.04, remaining))
+                    if proc.poll() is not None:
+                        break
+                    if time.monotonic() >= min_ready and (probe_tcp or probe_udp):
+                        # Exit settle wait early as soon as sing-box claims any configured socket.
+                        if any(not _can_bind_tcp_port(p) for p in probe_tcp) or any(
+                            not _can_bind_udp_port(p) for p in probe_udp
+                        ):
+                            break
             if proc.poll() is not None:
                 err = _tail_text(stderr_log)
                 self.last_error = err or "sing-box exited immediately"
@@ -666,6 +665,108 @@ class EngineManager:
 
 def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+_WINDOWS_CMDLINE_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+
+
+def _windows_pids_by_name(exe_name: str) -> list[int]:
+    """Return PIDs matching exe_name on Windows via Win32 snapshot (~1ms)."""
+    if platform.system().lower() != "windows":
+        return []
+    try:
+        import ctypes.wintypes as wt
+
+        class _ProcessEntry32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wt.DWORD),
+                ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wt.DWORD),
+                ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+        kernel32.Process32FirstW.restype = wt.BOOL
+        kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+        kernel32.Process32NextW.restype = wt.BOOL
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+
+        snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        invalid_handle = wt.HANDLE(-1).value
+        if not snap or snap == invalid_handle:
+            return []
+        target = exe_name.lower()
+        pids: list[int] = []
+        try:
+            entry = _ProcessEntry32W()
+            entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+            if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+                while True:
+                    if str(entry.szExeFile).lower() == target and entry.th32ProcessID:
+                        pids.append(int(entry.th32ProcessID))
+                    if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                        break
+        finally:
+            kernel32.CloseHandle(snap)
+        return pids
+    except Exception:
+        return []
+
+
+def _windows_process_details(pids: list[int]) -> list[dict[str, Any]]:
+    """Inspect Win32_Process details only for specific PIDs, with short TTL cache."""
+    if platform.system().lower() != "windows" or not pids:
+        return []
+    now = time.monotonic()
+    live_set = set(pids)
+    stale = [pid for pid, (exp, _) in _WINDOWS_CMDLINE_CACHE.items() if exp <= now or pid not in live_set]
+    for pid in stale:
+        _WINDOWS_CMDLINE_CACHE.pop(pid, None)
+
+    results: list[dict[str, Any]] = []
+    missing: list[int] = []
+    for pid in pids:
+        cached = _WINDOWS_CMDLINE_CACHE.get(pid)
+        if cached and cached[0] > now:
+            results.append(cached[1])
+        else:
+            missing.append(pid)
+
+    if missing:
+        pid_filter = " OR ".join(f"ProcessId = {int(pid)}" for pid in missing)
+        script = (
+            f"Get-CimInstance Win32_Process -Filter \"{pid_filter}\" | "
+            "Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
+        )
+        try:
+            completed = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if completed.returncode == 0 and completed.stdout.strip():
+                data = json.loads(completed.stdout)
+                items = [data] if isinstance(data, dict) else ([item for item in data if isinstance(item, dict)] if isinstance(data, list) else [])
+                for item in items:
+                    item_pid = item.get("ProcessId")
+                    if isinstance(item_pid, int):
+                        _WINDOWS_CMDLINE_CACHE[item_pid] = (now + 10.0, item)
+                    results.append(item)
+        except Exception:
+            pass
+    return results
 
 
 def _config_listen_ports(config_path: Path) -> list[int]:

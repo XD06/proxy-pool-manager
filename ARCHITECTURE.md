@@ -28,11 +28,11 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 ## 2. 模块划分与依赖边界
 
 - **`main.py`**：唯一入口。`create_app()` + `uvicorn.run`，默认单 worker。禁止加 `--workers`（状态/Job/会话/进程句柄全在进程内）。
-- **`app/api.py`**（组合根）：装配 `create_app()`、全部 REST 路由、后台循环（订阅刷新 / 定时清理 / 流量采样 / 引擎与路由自愈）、防抖落盘。路由只读 `app_state` + 调模块函数，禁止在路由里拼 sing-box JSON。
+- **`app/api.py`**（组合根）：装配 `create_app()`（含 `GZipMiddleware` 与 `?v=` 静态资源不可变缓存）、全部 REST 路由（含单次往返聚合首屏接口 `GET /api/bootstrap`）、并发停机（`pool-router` + `sing-box` `asyncio.gather`）、后台循环（订阅刷新 / 定时清理 / 流量采样 / 引擎与路由自愈）、防抖落盘。路由只读 `app_state` + 调模块函数，禁止在路由里拼 sing-box JSON。
 - **`app/settings.py`**：唯一配置源。路径常量（`config/` / `bin/` / `templates/` / `static/`）+ 读取优先级 `环境变量 > config/app.json > 代码默认`。`host/port` 需重启 Web 生效；`proxy_listen_host` / `clash_api_addr` / `domain_resolve_strategy` 在下次生成配置时生效（运行时读取函数）。
 - **`app/parser.py`**：订阅/文本 → sing-box outbound 列表。支持 Clash YAML（含 `http`/`socks5`）/ Base64 订阅 / 协议链接（含 `http://`/`https://`/`socks5://`/`socks://`）及裸文本 `ip:port:user:pass` / `user:pass@ip:port`。坏行跳过 + warnings，订阅下载流式限长 32MB 并拦截重定向私有地址。
 - **`app/generator.py`**：纯函数，`AppState` → `sing-box.json` / `pool-router.json`。同时负责本地 `mixed` 端口、节点池 `18000+` 内部端口，以及 VPS 中转多协议入站（`vless`/`hysteria2`/`tuic`/`anytls`/`shadowsocks`/`vmess`/`trojan`）、`sing-box 1.14+` 共享 `certificate_providers`（`<1.14` 回退内联 `tls.acme`）、`selector`/`pool` 桥接与 HTTP/Pool 出口 `hijack-dns` + `udp:443 reject` 兼容规则。
-- **`app/engine.py` / `app/pool_router.py`**：唯一能 spawn/kill 子进程的模块。启动前必 `sing-box check`，启动后等端口就绪（最多约 8 秒）。进程归属按命令行中的配置文件路径判定，禁止按二进制路径粗暴匹配（曾误杀主引擎）。
+- **`app/engine.py` / `app/pool_router.py`**：唯一能 spawn/kill 子进程的模块。启动前必 `sing-box check`，启动后以 40ms 快速端口/控制口探测就绪。Windows 下通过 Win32 `CreateToolhelp32Snapshot` 零开销筛选 `sing-box.exe`/`pool-router.exe` PID 并对命令行做短时 TTL 缓存；复用环回 `httpx.AsyncClient` 连接；进程归属严格按命令行配置文件路径判定，禁止按二进制路径粗暴匹配。
 - **`app/tester.py` / `app/proxy_check.py`**：探测面。节点测速用临时引擎 + 动态空闲端口（不再固定 `19001`）；端口验证走已运行引擎；`proxycheck` 二进制做本地质量检测。测速与正式引擎禁止并发互踩（正式启动时测速运行中返回 409）。
 - **`app/traffic.py`**：`traffic.db` 累计计数器采样（约 15 秒），只存增量聚合，不存请求内容。router 重启后首个窗口少计属已知取舍。超过 35 天的桶/事件由流量采样循环每小时清理。
 - **`app/geoip.py`**：出口 IP 地理缓存，失败 1 小时重试，后台信号量限流。过期条目由任务清理循环每小时淘汰，避免状态文件无限膨胀。
@@ -42,8 +42,8 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **`app/httpclient.py`**：共享 httpx SSL 上下文（Windows 证书库加载阻塞事件循环，禁止每请求新建 client）。
 - **`app/utils.py`**：无 `create_app()` 闭包依赖的纯工具（端口探测、doctor 命令、默认验证 URL）。
 - **`app/routes/auth.py`**：`admin_key`（`config/app.json` 或 `PPM_ADMIN_KEY`）为空即无鉴权；会话 8 小时 TTL，5 次失败锁定 60 秒。
-- **`app/relay.py` / `app/routes/relay.py`**：VPS 中转控制面与客户端导出（Reality/自签证书密钥生成、空闲端口探测 `/api/relay/suggest-port`、敏感凭据脱敏、Clash API 热切换、TCP/UDP 端口冲突检测与 `X-Forwarded-Proto` 反向代理识别，以及免管理员 Cookie 的独立高熵 Token 订阅 `/api/relay/subscribe/{token}`）。
-- **前端（`templates/index.html` + `static/`，无构建）**：4 Tab（`test` / `assign` / `dashboard` / `monitor`，`import` 已并入 `test`，`assign` 包含一键 VPS 链式中转向导），支持 `prefers-color-scheme: dark` 与 `prefers-reduced-motion`。`app.js` 引用的 DOM id / `data-tab` / `/api/*` 路径由 `tests/test_frontend_contract.py` 锁定，改 UI 必先跑它。
+- **`app/relay.py` / `app/routes/relay.py`**：VPS 中转控制面与客户端导出（Reality/自签证书密钥生成、随机非常用高端口探测 `/api/relay/suggest-port`（受 `PPM_RELAY_PORT_RANGE` 约束，默认 `20000-59999`）、UFW 放行命令生成、敏感凭据脱敏、Clash API 热切换、删除路由/入口/节点后立即重载引擎并 `wait_for_ports_released` 等待 TCP/UDP 端口释放、批量 `inspect_tcp_ports`/`inspect_udp_ports` 检测与 `X-Forwarded-Proto` 识别，以及独立高熵 Token 订阅 `/api/relay/subscribe/{token}`）。
+- **前端（`templates/index.html` + `static/`，无构建）**：统一 54px 单行顶栏 + 4 Tab（`test` / `assign` / `dashboard` / `monitor`，`import` 已并入 `test`，`assign` 包含一键 VPS 链式中转向导），支持 Vitals Bento 5 预设主题色盘（跟随系统 / 浅色 / 纸张 / 深色 / 终端）与 `prefers-reduced-motion`。默认采用 `GET /api/bootstrap` 单请求加载、非活动 Tab 懒渲染、Clash 风格紧凑节点卡片网格（支持网格/列表切换与 `content-visibility: auto`）、500ms 测速流式就地 DOM 补丁、单帧合并滑块及乐观状态切换。`app.js` 引用的 DOM id / `data-tab` / `/api/*` 路径由 `tests/test_frontend_contract.py` 锁定，改 UI 必先跑它。
 - **Go（`proxycheck-api/`）**：`proxycheck`（质量检测）与 `pool-router`（公网入口：普通/加权轮询、排空、拨号失败跳过）。`Dockerfile` 用 `golang:1.22` 构建，`go.mod` 声明 `go 1.21`。
 - **`proxy-port-api/`**：独立 Node TS 辅助，仅 `scan` 脚本，非运行时依赖，不要把它的依赖并入 Python 运行时。
 
@@ -55,7 +55,7 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **测速**：`POST /api/test/start` → 建 Job → 临时引擎（预检隔离坏配置）→ 逐节点 HTTP 延迟（默认 gstatic 204，可自定义单 URL）→ 每完成一个即写 Job + 排序（可用优先、延迟升序、失败随后）→ 可选按出口 IP 去重（只保留同 IP 最快）。
 - **分配**：`PUT /api/assign` → 校验（1024–65535、tag 存在、保留端口：Web/Clash-API/pool-router 控制口不可占）→ 保存 → 运行中则全量重启引擎 + 路由（已知取舍：会断开所有端口活动连接）。
 - **启动**：`POST /api/start` → `generate_config` → `sing-box check` → `stop` 旧进程 → `start` → 等 `runtime_ports()` 全部监听 → 返回 `expected/listening/ready`。
-- **状态**：`GET /api/status` 永不做阻塞式全端口扫描；监听集合由后台循环每 5 秒刷新，前端每 15 秒轮询（页面不可见暂停）。
+- **状态与首屏**：`GET /api/status` 永不做阻塞式全端口扫描；监听集合由后台循环每 5 秒刷新，前端仅在页面可见时每 15 秒轮询。首屏由 `GET /api/bootstrap` 合并为单次刷新读取，非当前 Tab 延后按需渲染。
 - **验证**：`POST /api/test-ports/start` → 逐端口 `validate_proxy_targets`（默认 webshare + google/gstatic + cloudflare，或单一自定义 URL）→ 出口 IP 提取 → GeoIP 富化 → 写 `latency_cache` / `exit_ip_cache`。
 - **流量**：router telemetry（15 秒）→ `traffic_store.sample` 按 `listener:` / `backend:` 聚合 → 按端口/池/节点查询。
 - **订阅**：后台 15 秒 tick，多源独立计时，到期自动刷新并重建对应节点组。

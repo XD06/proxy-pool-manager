@@ -397,3 +397,44 @@ def test_real_udp_port_bind_diagnose_and_protocol_ports(tmp_path):
     finally:
         sock.close()
     assert _can_bind_udp_port(port) is True
+
+
+def test_managed_processes_windows_skips_powershell_when_no_matching_exe(monkeypatch, tmp_path):
+    config_path = tmp_path / "sing-box.json"
+    manager = EngineManager(config_path)
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr("app.engine._windows_pids_by_name", lambda _name: [])
+    called = []
+    monkeypatch.setattr("app.engine.subprocess.run", lambda *args, **kwargs: called.append(args))
+
+    assert manager._managed_processes(config_path) == []
+    assert called == []
+
+
+def test_windows_process_details_filters_and_caches_per_pid(monkeypatch):
+    from app import engine as engine_module
+
+    engine_module._WINDOWS_CMDLINE_CACHE.clear()
+    calls = []
+
+    class Completed:
+        returncode = 0
+        stdout = json.dumps({
+            "ProcessId": 9991,
+            "ExecutablePath": "C:/bin/sing-box.exe",
+            "CommandLine": "sing-box.exe run -c config/sing-box.json",
+        })
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        return Completed()
+
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr("app.engine.subprocess.run", fake_run)
+
+    first = engine_module._windows_process_details([9991])
+    second = engine_module._windows_process_details([9991])
+    assert len(first) == 1 and first[0]["ProcessId"] == 9991
+    assert second == first
+    assert len(calls) == 1
+    engine_module._WINDOWS_CMDLINE_CACHE.clear()

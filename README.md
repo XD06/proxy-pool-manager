@@ -27,7 +27,9 @@
 
 ## 特性
 
-- **4 Tab 控制台**：节点（导入+测速+分组）/ 中转与端口（本地端口映射 + VPS 链式中转一键向导）/ 运行（引擎+验真+节点池）/ 监控（流量+事件），原生支持系统浅色/深色主题与统一交互动效
+- **高密度 Vitals Bento 5 主题控制台**：统一 54px 单行毛玻璃顶栏与顶部色盘切换（支持 **跟随系统 / 浅色 / 纸张 / 深色 / 终端** 5 套预设主题）；默认多列 Clash 风格紧凑节点卡片网格（可一键切换列表视图）+ 单节点快测 + 扁平工作集侧栏 + 横排订阅来源
+- **4 Tab 控制台**：节点（导入+测速+分组）/ 中转与端口（本地端口映射 + VPS 链式中转一键向导）/ 运行（引擎+验真+节点池）/ 监控（流量+事件），统一微动效并尊重 `prefers-reduced-motion`
+- **极致全栈响应**：`GET /api/bootstrap` 单请求聚合加载、`GZip` 与静态资源 `?v=` 长缓存、懒渲染按需刷新、测速就地增量 DOM 补丁、Win32 快照零衍生进程查存及 `sing-box`/`pool-router` 并发启停与毫秒级端口轮询
 - **多协议导入**：VLESS / VMess / Shadowsocks / Trojan / Hysteria2 / TUIC / AnyTLS / Clash YAML / Base64 订阅
 - **测速去重**：临时启动 sing-box 验证延迟和出口 IP，同 IP 自动保留最快节点
 - **端口固定映射**：一端口一节点，sing-box `mixed` inbound 同时支持 HTTP + SOCKS5
@@ -250,6 +252,7 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/` | Web UI |
+| `GET` | `/api/bootstrap` | 控制台聚合首屏数据（状态 / 分页节点 / 端口 / 池 / 分组 / 订阅 / 中转） |
 | `GET` | `/api/status` | 服务和引擎状态 |
 | `POST` | `/api/import` | 导入 URL 或文本 |
 | `GET` | `/api/nodes` | 节点列表 |
@@ -263,7 +266,7 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `POST` | `/api/start` | 启动 sing-box |
 | `POST` | `/api/stop` | 停止 sing-box |
 | `GET/POST` | `/api/relay/tls-profiles` | 管理 TLS 证书（自签 / Cloudflare DNS-01 ACME / 本地证书路径） |
-| `GET` | `/api/relay/suggest-port` | 探测并返回协议可用的空闲监听端口（避开系统、映射与第三方占用端口） |
+| `GET` | `/api/relay/suggest-port` | 随机/按起点探测非常用高端口（默认 `PPM_RELAY_PORT_RANGE=20000-59999`）并返回 `ufw_command` 放行命令 |
 | `GET/POST` | `/api/relay/listeners` | 管理公网协议接入入口（VLESS Reality / Hysteria2 / TUIC / AnyTLS / SS-2022 / VMess / Trojan） |
 | `GET/POST` | `/api/relay/routes` | 编排对外直连/链式节点（`direct` / 单节点 / `selector` 热切换 / `pool`） |
 | `POST` | `/api/relay/routes/{id}/switch-exit` | 通过 Clash API 零重启热切换 `selector` 出口 |

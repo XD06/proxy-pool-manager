@@ -34,6 +34,11 @@ let trafficDisplayLimit = 10;
 let trafficEntities = [];
 let _trafficReqSeq = 0;
 const ACTIVE_TAB_KEY = "proxyPoolManager.activeTab";
+const THEME_KEY = "proxyPoolManager.theme";
+const NODE_LAYOUT_KEY = "proxyPoolManager.nodeLayout";
+let nodeLayoutMode = localStorage.getItem(NODE_LAYOUT_KEY) === "table" ? "table" : "grid";
+const dirtyTabs = new Set(["monitor", "test", "assign", "dashboard"]);
+let _bootstrapped = false;
 let authState = { enabled: false, authenticated: true };
 const PORT_CHECK_CACHE_TTL_MS = 2000;
 let portAvailabilityCache = {};
@@ -109,6 +114,8 @@ function syncIndicatorIn(container, activeSelector, indicatorSelector) {
   indicator.style.opacity = w > 0 ? "1" : "0";
 }
 
+let _indicatorRaf = 0;
+
 function syncSlidingIndicators() {
   syncIndicatorIn(document.querySelector(".tabs"), ".tab.active", ".tab-indicator");
   syncIndicatorIn(document.querySelector(".assign-subtabs"), ".assign-subtab.active", ".seg-indicator");
@@ -118,14 +125,91 @@ function syncSlidingIndicators() {
   syncIndicatorIn(document.querySelector(".entity-switch"), ".traffic-entity.active", ".seg-indicator");
 }
 
-window.addEventListener("resize", () => requestAnimationFrame(syncSlidingIndicators));
+function scheduleIndicatorSync() {
+  if (_indicatorRaf) return;
+  _indicatorRaf = requestAnimationFrame(() => {
+    _indicatorRaf = 0;
+    syncSlidingIndicators();
+  });
+}
+
+window.addEventListener("resize", scheduleIndicatorSync);
 if (typeof ResizeObserver === "function") {
-  const _tabRo = new ResizeObserver(() => requestAnimationFrame(syncSlidingIndicators));
+  const _tabRo = new ResizeObserver(scheduleIndicatorSync);
   [".tabs", ".assign-subtabs", ".run-subtabs", ".node-view-tabs", ".range-switch", ".entity-switch"].forEach((sel) => {
     const el = document.querySelector(sel);
     if (el) _tabRo.observe(el);
   });
 }
+
+const THEME_OPTIONS = ["auto", "light", "paper", "dark", "terminal"];
+const THEME_LABELS = {
+  auto: "跟随系统",
+  light: "Vitals 浅色",
+  paper: "暖纸张 Paper",
+  dark: "午夜 Midnight",
+  terminal: "终端 Terminal"
+};
+
+function getThemePreference() {
+  const raw = localStorage.getItem(THEME_KEY);
+  return THEME_OPTIONS.includes(raw) ? raw : "auto";
+}
+
+function updateThemeButtonUi(mode) {
+  const btn = $("themeToggleBtn");
+  if (!btn) return;
+  const label = `主题风格（当前：${THEME_LABELS[mode] || "跟随系统"}）`;
+  const svg = mode === "dark" || mode === "terminal"
+    ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>'
+    : mode === "auto"
+      ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>'
+      : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8"/><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6l1.4 1.4m10 10 1.4 1.4m0-12.8L17 7M7 17l-1.4 1.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.innerHTML = svg;
+  document.querySelectorAll("#themeSwatchMenu [data-theme-pick]").forEach((opt) => {
+    opt.setAttribute("aria-checked", String(opt.dataset.themePick === mode));
+  });
+}
+
+function applyThemePreference(mode, persist = true) {
+  const normalized = THEME_OPTIONS.includes(mode) ? mode : "auto";
+  if (normalized === "auto") {
+    delete document.documentElement.dataset.theme;
+    if (persist) localStorage.removeItem(THEME_KEY);
+  } else {
+    document.documentElement.dataset.theme = normalized;
+    if (persist) localStorage.setItem(THEME_KEY, normalized);
+  }
+  updateThemeButtonUi(normalized);
+}
+
+function toggleThemeSwatchMenu(open) {
+  const menu = $("themeSwatchMenu");
+  const btn = $("themeToggleBtn");
+  if (!menu || !btn) return;
+  const show = typeof open === "boolean" ? open : menu.classList.contains("hidden");
+  menu.classList.toggle("hidden", !show);
+  btn.setAttribute("aria-expanded", String(show));
+}
+
+applyThemePreference(getThemePreference(), false);
+$("themeToggleBtn")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  toggleThemeSwatchMenu();
+});
+$("themeSwatchMenu")?.addEventListener("click", (event) => {
+  const pick = event.target.closest("[data-theme-pick]")?.dataset.themePick;
+  if (!pick) return;
+  applyThemePreference(pick, true);
+  toggleThemeSwatchMenu(false);
+  showNotice(`已切换为「${THEME_LABELS[pick] || pick}」主题`, "info");
+});
+document.addEventListener("pointerdown", (event) => {
+  if (event.target instanceof Element && event.target.closest(".theme-picker")) return;
+  toggleThemeSwatchMenu(false);
+});
 
 function animateNumber(el, targetVal, formatter) {
   if (!el) return;
@@ -239,6 +323,70 @@ function updateNodeLatency(tag, result) {
   if (node) node.latency = result;
   const visibleNode = nodePageItems.find((item) => item.tag === tag);
   if (visibleNode) visibleNode.latency = result;
+}
+
+function nodeLatencyCompactHtml(node) {
+  if (testingTags.has(node.tag)) {
+    return `<span class="node-card-latency testing" data-node-slot="latency">测速中</span>`;
+  }
+  return `<span class="node-card-latency ${latencyClass(node.latency)}" data-node-slot="latency" title="${escapeHtml(latencyTitle(node.latency))}">${escapeHtml(latencyText(node.latency))}</span>`;
+}
+
+function nodeCardRegionText(node) {
+  const geo = geoIpText(geoContextForNode(node));
+  if (geo && geo !== "-") return geo;
+  return node.latency?.exit_ip || (node.latency?.alive ? "204 OK" : node.latency ? "不可用" : "未测");
+}
+
+function nodeCardHtml(node) {
+  const testing = testingTags.has(node.tag);
+  const aliveAttr = node.latency ? String(Boolean(node.latency.alive)) : "unknown";
+  const serverPort = `${node.server}:${Number(node.server_port)}`;
+  const region = nodeCardRegionText(node);
+  return `
+    <article class="node-card" data-node-tag="${escapeHtml(node.tag)}" data-alive="${aliveAttr}" data-testing="${testing ? "true" : "false"}">
+      <div class="node-card-top">
+        <input type="checkbox" name="node_select" class="node-check" data-tag="${escapeHtml(node.tag)}" aria-label="选择节点 ${escapeHtml(node.name)}" ${selectedNodePageTags.has(node.tag) ? "checked" : ""}>
+        <span class="node-identity" title="${escapeHtml(node.name)} (${escapeHtml(node.tag)})">${escapeHtml(node.name)}</span>
+        ${protocolChip(node.type)}
+      </div>
+      <div class="node-card-bottom">
+        <span class="mono server-address" title="${escapeHtml(serverPort)}">${escapeHtml(serverPort)}</span>
+        <span class="node-card-region node-target-result" data-node-slot="region" title="${escapeHtml(targetResponseText(node.latency))}">${escapeHtml(region)}</span>
+        ${nodeLatencyCompactHtml(node)}
+        <button type="button" class="node-card-test-btn" data-test-single-node="${escapeHtml(node.tag)}" title="仅测速此节点">测速</button>
+      </div>
+    </article>`;
+}
+
+function patchNodeElement(tag) {
+  const container = $("nodeTable");
+  const node = nodePageItems.find((item) => item.tag === tag) || nodes.find((item) => item.tag === tag);
+  if (!container || !node) return;
+  const escaped = CSS.escape(tag);
+  const el = container.querySelector(`[data-node-tag="${escaped}"]`);
+  if (!el) return;
+  if (el.tagName === "TR") {
+    const h = el.querySelector('[data-node-cell="health"]');
+    const e = el.querySelector('[data-node-cell="egress"]');
+    const t = el.querySelector('[data-node-cell="target"]');
+    if (h) h.innerHTML = nodeHealthCellHtml(node);
+    if (e) e.innerHTML = nodeEgressCellHtml(node);
+    if (t) {
+      t.innerHTML = nodeTargetResultCellHtml(node);
+      t.title = targetResponseText(node.latency);
+    }
+    return;
+  }
+  el.dataset.alive = node.latency ? String(Boolean(node.latency.alive)) : "unknown";
+  el.dataset.testing = testingTags.has(tag) ? "true" : "false";
+  const regEl = el.querySelector('[data-node-slot="region"]');
+  if (regEl) {
+    regEl.textContent = nodeCardRegionText(node);
+    regEl.title = targetResponseText(node.latency);
+  }
+  const latEl = el.querySelector('[data-node-slot="latency"]');
+  if (latEl) latEl.outerHTML = nodeLatencyCompactHtml(node);
 }
 
 function localProxyCheckForNodeTag(tag) {
@@ -550,15 +698,35 @@ function groupHealthText(group) {
   return `${availability} · ${delay}`;
 }
 
+function syncGroupSelectionHighlight() {
+  const allItem = document.querySelector('#nodeCollections .node-collection-item[data-node-group=""]');
+  if (allItem) allItem.classList.toggle("active", !activeNodeGroupId);
+  document.querySelectorAll("#nodeGroupList .node-group-flat").forEach((row) => {
+    const id = row.querySelector("[data-node-group]")?.dataset.nodeGroup || "";
+    row.classList.toggle("active", Boolean(id) && id === activeNodeGroupId);
+  });
+}
+
 function renderNodeGroups() {
   const target = $("nodeGroupList");
   if (!target) return;
   $("nodeGroupTotal").textContent = String(nodes.length);
-  target.innerHTML = nodeGroups.length ? nodeGroups.map((group) => `
-    <details class="node-group-item" ${group.id === activeNodeGroupId ? "open" : ""}>
-      <summary><span><b>${escapeHtml(group.name)}</b><small>${groupKindLabel(group.kind)} · ${group.node_count}</small></span><i>${escapeHtml(groupHealthText(group))}</i></summary>
-      <div class="node-group-item-body"><span>${group.failed_count ? `${group.failed_count} 失败` : "无失败记录"}${group.pool_count ? ` · ${group.pool_count} 个节点池` : ""}</span><div><button data-node-group-open="${escapeHtml(group.id)}">查看</button>${group.kind !== "subscription" ? `<button data-node-group-delete="${escapeHtml(group.id)}">删除</button>` : ""}</div></div>
-    </details>`).join("") : `<div class="node-group-empty">导入或选择节点后可建立工作集。</div>`;
+  const allItem = document.querySelector('#nodeCollections .node-collection-item[data-node-group=""]');
+  if (allItem) allItem.classList.toggle("active", !activeNodeGroupId);
+  target.innerHTML = nodeGroups.length ? nodeGroups.map((group) => {
+    const active = group.id === activeNodeGroupId;
+    const delayLabel = group.average_delay === null || group.average_delay === undefined
+      ? `${group.node_count}`
+      : `${group.node_count} · ${group.average_delay}ms`;
+    return `
+      <div class="node-group-flat${active ? " active" : ""}">
+        <button type="button" class="node-group-flat-btn" data-node-group="${escapeHtml(group.id)}" data-node-group-open="${escapeHtml(group.id)}" title="${escapeHtml(group.name)} (${escapeHtml(groupKindLabel(group.kind))} · ${escapeHtml(groupHealthText(group))})">
+          <span>${escapeHtml(group.name)}</span>
+          <small>${escapeHtml(delayLabel)}</small>
+        </button>
+        ${group.kind !== "subscription" ? `<button type="button" class="node-group-del-icon" data-node-group-delete="${escapeHtml(group.id)}" aria-label="删除分组 ${escapeHtml(group.name)}" title="删除分组">×</button>` : ""}
+      </div>`;
+  }).join("") : `<div class="node-group-empty">导入后自动生成分组</div>`;
 }
 
 function renderNodePagination() {
@@ -574,6 +742,7 @@ function renderNodePagination() {
 }
 
 function renderGroupManager() {
+  _nodeTableFingerprint = "";
   const target = $("nodeTable");
   target.innerHTML = nodeGroups.length ? `<div class="group-manager-list">${nodeGroups.map((group) => `
     <details class="group-manager-row" open>
@@ -583,11 +752,12 @@ function renderGroupManager() {
 }
 
 function renderSubscriptionSources() {
+  _nodeTableFingerprint = "";
   const target = $("nodeTable");
   target.innerHTML = subscriptionSources.length ? `<div class="source-list">${subscriptionSources.map((source) => {
     const next = source.next_refresh_in_seconds === null || source.next_refresh_in_seconds === undefined ? "手动刷新" : `${Math.ceil(source.next_refresh_in_seconds / 60)} 分钟后`;
     const status = source.last_error ? "失败" : source.last_refresh_at ? "正常" : "未刷新";
-    return `<article class="source-row"><div><strong>${escapeHtml(source.name)}</strong><span class="mono" title="${escapeHtml(source.url)}">${escapeHtml(source.url)}</span></div><div><b>${source.last_count || 0}</b><span>最近节点</span></div><div><b>${source.refresh_interval_minutes ? `${source.refresh_interval_minutes}m` : "—"}</b><span>${escapeHtml(next)}</span></div><div><span class="badge ${source.last_error ? "bad" : source.last_refresh_at ? "ok" : "idle"}">${status}</span><button data-source-refresh="${escapeHtml(source.id)}">刷新</button><button data-source-open="${escapeHtml(source.group_id || "")}">查看节点</button><button data-source-delete="${escapeHtml(source.id)}">移除</button></div></article>`;
+    return `<article class="source-row"><div class="source-main"><strong>${escapeHtml(source.name)}</strong><span class="mono" title="${escapeHtml(source.url)}">${escapeHtml(source.url)}</span></div><div class="source-stat"><b>${source.last_count || 0}</b><span>节点</span></div><div class="source-stat"><b>${source.refresh_interval_minutes ? `${source.refresh_interval_minutes}m` : "—"}</b><span>${escapeHtml(next)}</span></div><div class="source-actions"><span class="badge ${source.last_error ? "bad" : source.last_refresh_at ? "ok" : "idle"}">${status}</span><button type="button" data-source-refresh="${escapeHtml(source.id)}">刷新</button><button type="button" data-source-open="${escapeHtml(source.group_id || "")}">查看节点</button><button type="button" data-source-delete="${escapeHtml(source.id)}">移除</button></div></article>`;
   }).join("")}</div>` : `<div class="empty"><strong>还没有订阅来源</strong><span>通过上方导入订阅 URL 后，它会单独保存、刷新并形成一个分组。</span></div>`;
 }
 
@@ -632,11 +802,20 @@ function syncNodeWorkspaceChrome() {
   syncNodePrimaryActionButton();
 }
 
+function syncNodeLayoutButtons() {
+  document.querySelectorAll("#nodeLayoutToggle .node-layout-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.nodeLayout === nodeLayoutMode);
+  });
+}
+
+syncNodeLayoutButtons();
+
 function renderNodeTable() {
   const table = $("nodeTable");
   const filters = document.querySelector(".node-filter-bar");
   const overview = $("nodeTestOverview");
   syncNodeWorkspaceChrome();
+  syncNodeLayoutButtons();
   if (nodeWorkspaceView === "groups") {
     filters?.classList.add("hidden");
     overview?.classList.add("hidden");
@@ -662,14 +841,22 @@ function renderNodeTable() {
     renderNodePagination();
     return;
   }
-  const fingerprint = `${nodeWorkspaceView}|${activeNodeGroupId}|${nodePagination.page}|${visible.map((n) => `${n.tag}:${n.latency?.alive ?? ""}:${n.latency?.delay ?? ""}:${n.latency?.exit_ip ?? ""}`).join(",")}`;
+  const fingerprint = `${nodeLayoutMode}|${nodeWorkspaceView}|${activeNodeGroupId}|${nodePagination.page}|${visible.map((n) => `${n.tag}:${n.latency?.alive ?? ""}:${n.latency?.delay ?? ""}:${n.latency?.exit_ip ?? ""}:${testingTags.has(n.tag) ? "1" : "0"}`).join(",")}`;
   if (fingerprint === _nodeTableFingerprint) return;
   _nodeTableFingerprint = fingerprint;
-  // Do not auto-select visible nodes on render: live speed-test polling re-renders
-  // this table ~1x/sec, and re-adding every tag would revive rows the user just
-  // unchecked — then "delete selected" would remove them. Selection is owned by
-  // the checkbox change handlers and cleared on page change.
+  // Do not auto-select visible nodes on render: selection is owned by the
+  // checkbox change handlers and cleared on page change.
   const allChecked = visible.every((node) => selectedNodePageTags.has(node.tag));
+  if (nodeLayoutMode === "grid") {
+    table.innerHTML = `
+      <div class="node-grid-bar">
+        <label class="node-grid-select-all"><input id="checkAllNodes" type="checkbox" aria-label="选择本页全部节点" ${allChecked ? "checked" : ""}><span>全选本页 (${visible.length})</span></label>
+        <span>点击节点卡片「测速」可单测 · 悬停查看出口与完整响应</span>
+      </div>
+      <div class="node-grid">${visible.map(nodeCardHtml).join("")}</div>`;
+    renderNodePagination();
+    return;
+  }
   table.innerHTML = `
     <table class="node-data-table">
       <thead><tr><th><input id="checkAllNodes" type="checkbox" aria-label="选择本页全部节点" ${allChecked ? "checked" : ""}></th><th>节点</th><th>协议</th><th>服务器</th><th>健康</th><th>出口与地区</th><th>测试结果</th></tr></thead>
@@ -796,15 +983,14 @@ function renderPortsTable() {
     _portsTableHtml = "";
     if (relayRoutes.length) {
       $("portsTable").innerHTML = `
-        <table>
+        <table class="ports-data-table">
           <thead>
             <tr>
-              <th>中转端口</th>
-              <th>节点名称</th>
-              <th>接入协议</th>
+              <th>中转端口与名称</th>
+              <th>协议</th>
               <th>出口去向</th>
               <th>最近验真</th>
-              <th>操作</th>
+              <th class="ports-col-actions">操作</th>
             </tr>
           </thead>
           <tbody>${relayRoutes.map((route) => {
@@ -814,15 +1000,20 @@ function renderPortsTable() {
               : live
                 ? (live.alive ? `<span class="badge ok">${Number(live.delay || 0)}ms · ${escapeHtml(live.exit_ip || "-")}</span>` : `<span class="badge bad" title="${escapeHtml(live.error || "失败")}">失败</span>`)
                 : '<span class="badge idle">未验真</span>';
+            const pubPort = route.public_port || route.listener_port || "-";
             return `
             <tr>
-              <td class="mono copyable" data-copy="${escapeHtml(route.share_uri || "")}" data-copy-label="分享链接">:${escapeHtml(String(route.public_port || route.listener_port || "-"))}</td>
-              <td><strong>${escapeHtml(route.name)}</strong></td>
-              <td>${protocolChip(route.listener_protocol || "-")}</td>
-              <td>${escapeHtml(route.target_summary)}</td>
-              <td>${badge}</td>
-              <td>
-                <div class="table-actions">
+              <td data-label="中转端口">
+                <div class="port-main-cell">
+                  <button type="button" class="port-pill mono" data-copy="${escapeHtml(route.share_uri || "")}" data-copy-label="分享链接" title="点击复制分享链接">:${escapeHtml(String(pubPort))}</button>
+                  <div class="port-node-meta"><div class="port-node-name" title="${escapeHtml(route.name)}">${escapeHtml(route.name)}</div></div>
+                </div>
+              </td>
+              <td data-label="协议">${protocolChip(route.listener_protocol || "-")}</td>
+              <td data-label="出口去向">${escapeHtml(route.target_summary)}</td>
+              <td data-label="最近验真">${badge}</td>
+              <td data-label="操作" class="ports-col-actions">
+                <div class="port-btn-group">
                   <button type="button" data-relay-dash-check="${escapeHtml(route.id)}">验真</button>
                   <button type="button" data-copy="${escapeHtml(route.share_uri || "")}" data-copy-label="${escapeHtml(route.name)}">复制链接</button>
                   <button type="button" data-go-relay="1">管理中转</button>
@@ -837,20 +1028,15 @@ function renderPortsTable() {
     return;
   }
   const html = `
-    <table>
+    <table class="ports-data-table">
       <thead>
         <tr>
-          <th>端口</th>
-          <th>节点</th>
-          <th>协议</th>
-          <th>状态</th>
-          <th>延迟</th>
-          <th>响应</th>
-          <th>本地检测</th>
-          <th>出口 IP</th>
-          <th>地区</th>
-          <th>curl 验证</th>
-          <th>操作</th>
+          <th>端口与节点</th>
+          <th>连通与延迟</th>
+          <th>出口与地区</th>
+          <th>AI / 质量</th>
+          <th>代理复制</th>
+          <th class="ports-col-actions">操作</th>
         </tr>
       </thead>
       <tbody>${entries.map(([port, item]) => {
@@ -858,26 +1044,45 @@ function renderPortsTable() {
         const httpProxy = `http://${authority}/`;
         const socksProxy = `socks5://${authority}`;
         const curlCommand = `curl --proxy "http://${authority}/" https://ipv4.webshare.io`;
+        const nodeLabel = item.node_name || item.node_tag || "-";
+        const respPreview = item.latency ? targetResponsePreview(item.latency) : "";
+        const respHtml = respPreview && respPreview !== "-"
+          ? `<span class="port-resp-tag mono" title="${escapeHtml(targetResponseText(item.latency))}">${escapeHtml(respPreview)}</span>`
+          : "";
+        const ipValue = item.exit_ip || item.latency?.exit_ip || localProxyCheckResults[String(port)]?.exit_ip || "-";
+        const healthHtml = validatingPorts.has(String(port))
+          ? '<span class="badge testing">验证中</span>'
+          : `${statusBadge(item.latency)}${latencyBarHtml(item.latency)}`;
         return `
         <tr>
-          <td data-label="端口" class="mono copyable" data-copy="${escapeHtml(httpProxy)}" data-copy-label="HTTP 代理" title="copy ${escapeHtml(httpProxy)}">${port}</td>
-          <td data-label="节点">${escapeHtml(item.node_name || item.node_tag)}</td>
-          <td data-label="协议">${protocolChip(item.type || "-")}</td>
-          <td data-label="状态">${validatingPorts.has(String(port)) ? '<span class="badge testing">验证中</span>' : statusBadge(item.latency)}</td>
-          <td data-label="延迟">${latencyBarHtml(item.latency)}</td>
-          <td data-label="响应" class="result-preview" title="${escapeHtml(targetResponseText(item.latency))}">${escapeHtml(targetResponsePreview(item.latency))}</td>
-          <td data-label="本地检测">${localProxyPortSummary(port) || '<span class="muted">-</span>'}</td>
-          <td data-label="出口 IP" class="mono" id="ip-${port}">${escapeHtml(item.exit_ip || item.latency?.exit_ip || localProxyCheckResults[String(port)]?.exit_ip || "-")}</td>
-          <td data-label="地区"><span id="geo-${port}">${geoChipHtml(geoContextForPort(port, item))}</span></td>
-          <td data-label="curl">
-            <button class="copy-command" data-copy="${escapeHtml(curlCommand)}" data-copy-label="curl 命令" title="${escapeHtml(curlCommand)}" aria-label="复制端口 ${port} 的 curl 验证命令">复制 curl</button>
+          <td data-label="端口与节点">
+            <div class="port-main-cell">
+              <button type="button" class="port-pill mono" data-copy="${escapeHtml(httpProxy)}" data-copy-label="HTTP 代理" title="点击复制 HTTP 代理：${escapeHtml(httpProxy)}">:${port}</button>
+              <div class="port-node-meta">
+                <div class="port-node-name" title="${escapeHtml(nodeLabel)}">${escapeHtml(nodeLabel)}</div>
+                <div class="port-node-sub">${protocolChip(item.type || "-")}${respHtml}</div>
+              </div>
+            </div>
           </td>
-          <td data-label="操作">
-            <div class="table-actions">
-              <button data-ip-port="${port}" title="查询出口 IP" aria-label="查询端口 ${port} 出口 IP">出口</button>
-              <button data-validate-port="${port}" title="验证端口 ${port}">验证</button>
-              <button data-copy="${escapeHtml(socksProxy)}" data-copy-label="标准 SOCKS5" title="复制 SOCKS5 代理" aria-label="复制端口 ${port} 的 SOCKS5 代理">SOCKS</button>
-              <button data-remove-port="${port}" title="移除端口 ${port} 映射" aria-label="移除端口 ${port} 映射">移除</button>
+          <td data-label="连通与延迟"><div class="port-health-stack">${healthHtml}</div></td>
+          <td data-label="出口与地区">
+            <div class="port-egress-stack">
+              <span class="mono copyable port-ip-text" id="ip-${port}" data-copy="${escapeHtml(ipValue)}" data-copy-label="出口 IP">${escapeHtml(ipValue)}</span>
+              <span id="geo-${port}" class="port-geo-line">${geoChipHtml(geoContextForPort(port, item))}</span>
+            </div>
+          </td>
+          <td data-label="AI / 质量">${localProxyPortSummary(port) || '<span class="muted">未检测</span>'}</td>
+          <td data-label="代理复制">
+            <div class="port-btn-group">
+              <button type="button" class="copy-command" data-copy="${escapeHtml(curlCommand)}" data-copy-label="curl 命令" title="${escapeHtml(curlCommand)}" aria-label="复制端口 ${port} 的 curl 验证命令">复制 curl</button>
+              <button type="button" class="copy-command" data-copy="${escapeHtml(socksProxy)}" data-copy-label="标准 SOCKS5" title="复制 SOCKS5 代理 ${escapeHtml(socksProxy)}" aria-label="复制端口 ${port} 的 SOCKS5 代理">SOCKS</button>
+            </div>
+          </td>
+          <td data-label="操作" class="ports-col-actions">
+            <div class="port-btn-group">
+              <button type="button" data-validate-port="${port}" title="验证端口 ${port}">验证</button>
+              <button type="button" data-ip-port="${port}" title="查询端口 ${port} 出口 IP" aria-label="查询端口 ${port} 出口 IP">出口</button>
+              <button type="button" class="btn-del-ghost" data-remove-port="${port}" title="移除端口 ${port} 映射" aria-label="移除端口 ${port} 映射">移除</button>
             </div>
           </td>
         </tr>`;
@@ -1222,8 +1427,10 @@ function renderSingBoxInfo(info) {
   const latest = info.latest_version ? ` · 最新 v${info.latest_version}` : "";
   const backup = info.backup_version ? ` · 备份 v${info.backup_version}` : "";
   const platform = `${info.platform || "-"}/${info.architecture || "-"}`;
-  $("singBoxVersionSummary").textContent = `${current}${latest}${backup} · ${platform}`;
-  $("singBoxVersionSummary").title = info.path || "";
+  const summaryText = `${current}${latest}${backup} · ${platform}`;
+  const summaryEl = $("singBoxVersionSummary");
+  summaryEl.textContent = summaryText;
+  summaryEl.title = info.path ? `${summaryText}\n${info.path}` : summaryText;
   $("updateSingBoxBtn").disabled = !info.managed || !info.update_available;
   $("rollbackSingBoxBtn").disabled = !info.rollback_available;
 }
@@ -1328,7 +1535,12 @@ function renderTrafficTable(items = []) {
   }
   const labels = { port: "端口", pool: "节点池", node: "节点" };
   const visible = filtered.slice(0, trafficDisplayLimit);
-  target.innerHTML = `<table><thead><tr><th>${labels[trafficEntityType]}</th><th>下载</th><th>上传</th><th>活跃连接</th><th>最后活动</th><th>查看</th></tr></thead><tbody>${visible.map((item) => `<tr><td data-label="${labels[trafficEntityType]}"><strong>${escapeHtml(item.name || item.entity_id)}</strong><small class="mono">${escapeHtml(item.entity_id)}</small></td><td data-label="下载">${formatTraffic(item.download)}</td><td data-label="上传">${formatTraffic(item.upload)}</td><td data-label="活跃连接">${Number(item.active || 0)}</td><td data-label="最后活动">${item.last_activity ? new Date(Number(item.last_activity) * 1000).toLocaleString() : "—"}</td><td data-label="查看"><button data-traffic-detail="${escapeHtml(item.entity_id)}">详情</button></td></tr>`).join("")}</tbody></table>${filtered.length > trafficDisplayLimit ? `<div class="traffic-table-more"><span>显示前 ${trafficDisplayLimit} 条活跃记录</span><button data-traffic-show-more>展开全部 ${filtered.length} 条</button></div>` : ""}`;
+  const maxTraffic = Math.max(1, ...visible.map((item) => Number(item.download || 0)));
+  target.innerHTML = `<table><thead><tr><th>${labels[trafficEntityType]}</th><th>下载</th><th>上传</th><th>活跃连接</th><th>最后活动</th><th>查看</th></tr></thead><tbody>${visible.map((item) => {
+    const pct = Math.max(4, Math.min(100, Math.round((Number(item.download || 0) / maxTraffic) * 100)));
+    const bar = Number(item.download || 0) > 0 ? `<span class="traffic-prop-bar"><i style="width:${pct}%"></i></span>` : "";
+    return `<tr><td data-label="${labels[trafficEntityType]}"><strong>${escapeHtml(item.name || item.entity_id)}</strong><small class="mono">${escapeHtml(item.entity_id)}</small></td><td data-label="下载">${formatTraffic(item.download)}${bar}</td><td data-label="上传">${formatTraffic(item.upload)}</td><td data-label="活跃连接">${Number(item.active || 0)}</td><td data-label="最后活动">${item.last_activity ? new Date(Number(item.last_activity) * 1000).toLocaleString() : "—"}</td><td data-label="查看"><button data-traffic-detail="${escapeHtml(item.entity_id)}">详情</button></td></tr>`;
+  }).join("")}</tbody></table>${filtered.length > trafficDisplayLimit ? `<div class="traffic-table-more"><span>显示前 ${trafficDisplayLimit} 条活跃记录</span><button data-traffic-show-more>展开全部 ${filtered.length} 条</button></div>` : ""}`;
 }
 
 async function openTrafficDetail(entityId) {
@@ -1539,44 +1751,76 @@ async function refreshNodeWorkspace() {
   renderNodeTable();
 }
 
+function activeTabId() {
+  return document.querySelector(".panel.active")?.id || localStorage.getItem(ACTIVE_TAB_KEY) || "monitor";
+}
+
+function markAllTabsDirty() {
+  dirtyTabs.add("monitor");
+  dirtyTabs.add("test");
+  dirtyTabs.add("assign");
+  dirtyTabs.add("dashboard");
+}
+
+async function renderTabPanel(tabId) {
+  dirtyTabs.delete(tabId);
+  if (tabId === "test") {
+    renderSubscription(statusSnapshot.subscription);
+    renderNodeGroups();
+    renderNodeTable();
+    scheduleIndicatorSync();
+    return;
+  }
+  if (tabId === "assign") {
+    renderAssignTable();
+    renderRelayWorkspace();
+    scheduleIndicatorSync();
+    return;
+  }
+  if (tabId === "dashboard") {
+    renderLocalProxyCheckPorts();
+    renderPortsTable();
+    renderPools();
+    scheduleIndicatorSync();
+    if (!singBoxInfoLoaded) {
+      loadSingBoxInfo(false).catch((error) => {
+        const el = $("singBoxVersionSummary");
+        if (el) {
+          el.textContent = `检测失败：${error.message}`;
+          el.title = `检测失败：${error.message}`;
+        }
+      });
+    }
+    return;
+  }
+  if (tabId === "monitor") {
+    await refreshTraffic();
+    scheduleIndicatorSync();
+  }
+}
+
 async function refresh() {
-  const [status, nodeData, portData, poolData, groupData, sourceData, nodePageData, tlsData, listenerData, routeData] = await Promise.all([
-    request("/api/status"),
-    request("/api/nodes"),
-    request("/api/ports"),
-    request("/api/pools"),
-    request("/api/groups"),
-    request("/api/subscriptions"),
-    request(`/api/nodes?${nodeWorkspaceQuery()}`),
-    request("/api/relay/tls-profiles"),
-    request("/api/relay/listeners"),
-    request("/api/relay/routes")
-  ]);
-  statusSnapshot = status;
-  nodes = nodeData.nodes;
-  ports = portData.ports;
+  const snap = await request(`/api/bootstrap?${nodeWorkspaceQuery()}`);
+  statusSnapshot = snap.status || {};
+  nodes = snap.nodes?.nodes || [];
+  ports = snap.ports?.ports || {};
   if (Object.keys(ports).length > 0) {
     autoSelectAliveForAssign = false;
   }
   clearPortAvailabilityCache();
-  localProxyCheckResults = portData.local_proxy_checks || {};
-  pools = poolData.pools || [];
-  relayTlsProfiles = tlsData.profiles || [];
-  relayListeners = listenerData.listeners || [];
-  relayRoutes = routeData.routes || [];
-  nodeGroups = groupData.groups || [];
-  subscriptionSources = sourceData.sources || [];
-  nodePageItems = nodePageData.nodes || [];
-  nodePagination = { ...nodePagination, ...(nodePageData.pagination || {}) };
+  localProxyCheckResults = snap.ports?.local_proxy_checks || {};
+  pools = snap.pools?.pools || [];
+  relayTlsProfiles = snap.relay?.tls_profiles || [];
+  relayListeners = snap.relay?.listeners || [];
+  relayRoutes = snap.relay?.routes || [];
+  nodeGroups = snap.groups?.groups || [];
+  subscriptionSources = snap.subscriptions?.sources || [];
+  nodePageItems = snap.node_page?.nodes || [];
+  nodePagination = { ...nodePagination, ...(snap.node_page?.pagination || {}) };
+  _nodeTableFingerprint = "";
+  _bootstrapped = true;
   renderSummary();
-  renderSubscription(status.subscription);
-  renderNodeGroups();
-  renderNodeTable();
-  renderAssignTable();
-  renderLocalProxyCheckPorts();
-  renderPortsTable();
-  renderPools();
-  renderRelayWorkspace();
+  markAllTabsDirty();
   if (!localStorage.getItem(ASSIGN_VIEW_KEY)) {
     const preferRelay = (relayRoutes.length > 0 || relayListeners.length > 0) && Object.keys(ports).length === 0;
     activateAssignView(preferRelay ? "relay" : "local", false);
@@ -1584,21 +1828,54 @@ async function refresh() {
   if (!localStorage.getItem(ACTIVE_TAB_KEY) && !nodes.length && !Object.keys(ports).length && !relayRoutes.length && !pools.length) {
     activateTab("test", false);
   }
-  await refreshTraffic();
-  if (!singBoxInfoLoaded) {
-    try {
-      await loadSingBoxInfo(false);
-    } catch (error) {
-      $("singBoxVersionSummary").textContent = `检测失败：${error.message}`;
-    }
+  await renderTabPanel(activeTabId());
+}
+
+async function refreshRelayScoped() {
+  const [status, tlsData, listenerData, routeData] = await Promise.all([
+    request("/api/status"),
+    request("/api/relay/tls-profiles"),
+    request("/api/relay/listeners"),
+    request("/api/relay/routes")
+  ]);
+  statusSnapshot = status;
+  relayTlsProfiles = tlsData.profiles || [];
+  relayListeners = listenerData.listeners || [];
+  relayRoutes = routeData.routes || [];
+  renderSummary();
+  dirtyTabs.add("dashboard");
+  if (activeTabId() === "assign") {
+    dirtyTabs.delete("assign");
+    renderRelayWorkspace();
+  } else {
+    dirtyTabs.add("assign");
+  }
+}
+
+async function refreshPoolsScoped() {
+  const [status, poolData] = await Promise.all([
+    request("/api/status"),
+    request("/api/pools")
+  ]);
+  statusSnapshot = status;
+  pools = poolData.pools || [];
+  renderSummary();
+  dirtyTabs.add("assign");
+  if (activeTabId() === "dashboard") {
+    dirtyTabs.delete("dashboard");
+    renderPools();
+  } else {
+    dirtyTabs.add("dashboard");
   }
 }
 
 async function refreshStatusOnly() {
   statusSnapshot = await request("/api/status");
   renderSummary();
-  renderRelayStatusBar();
-  if ($("monitor")?.classList.contains("active")) await refreshTraffic();
+  if (activeTabId() === "assign") renderRelayStatusBar();
+  else dirtyTabs.add("assign");
+  if (activeTabId() === "monitor") await refreshTraffic();
+  else dirtyTabs.add("monitor");
 }
 
 const _runningTaskLabels = new Set();
@@ -1701,15 +1978,25 @@ function selectedNodeTestUrls() {
 async function pollTestJob(jobId) {
   while (true) {
     const job = await requestJobWithRetry(`/api/test/jobs/${jobId}?since=${nodeTestRevision}`);
+    const updatedTags = [];
     Object.entries(job.results || {}).forEach(([tag, result]) => {
       updateNodeLatency(tag, result);
       testingTags.delete(tag);
+      updatedTags.push(tag);
     });
     nodeTestRevision = Number(job.revision || nodeTestRevision);
     nodeTestProgress = { completed: job.completed, total: job.total };
-    renderNodeTable();
+    if ($("test")?.classList.contains("active") && nodeWorkspaceView === "nodes") {
+      if (updatedTags.length) {
+        updatedTags.forEach(patchNodeElement);
+        _nodeTableFingerprint = "";
+      }
+      renderNodeTestOverview();
+    } else {
+      dirtyTabs.add("test");
+    }
     if ($("assign")?.classList.contains("active")) renderAssignTable();
-    renderNodeTestOverview();
+    else dirtyTabs.add("assign");
     if (job.status === "done") {
       testingTags.clear();
       nodeTestProgress = null;
@@ -1741,7 +2028,7 @@ async function pollTestJob(jobId) {
       showNotice(job.error || "测速失败", "bad");
       return;
     }
-    await pollDelay(1000);
+    await pollDelay(500);
   }
 }
 function selectedNodeTags() {
@@ -2011,9 +2298,13 @@ function activateTab(tabId, persist = true) {
   document.querySelectorAll(".panel").forEach((item) => item.classList.remove("active"));
   button.classList.add("active");
   panel.classList.add("active");
-  if (tabId === "assign" && activeNodeTestJobId) renderAssignTable();
+  if (_bootstrapped && dirtyTabs.has(tabId)) {
+    renderTabPanel(tabId).catch(() => {});
+  } else if (_bootstrapped && tabId === "assign" && activeNodeTestJobId) {
+    renderAssignTable();
+  }
   if (persist) localStorage.setItem(ACTIVE_TAB_KEY, tabId);
-  requestAnimationFrame(syncSlidingIndicators);
+  scheduleIndicatorSync();
   return true;
 }
 
@@ -2183,9 +2474,17 @@ $("poolList").addEventListener("click", (event) => {
     // PUT is supported by both the running legacy backend and the upgraded
     // backend, so the quick switch remains usable during a rolling update.
     const enabled = !pool.enabled;
-    await request(`/api/pools/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(poolUpdatePayload(pool, enabled)) });
-    await refresh();
-    return enabled ? `节点池「${pool.name}」已启用` : `节点池「${pool.name}」已停用`;
+    button.classList.toggle("on", enabled);
+    button.setAttribute("aria-checked", String(enabled));
+    try {
+      await request(`/api/pools/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(poolUpdatePayload(pool, enabled)) });
+      await refreshPoolsScoped();
+      return enabled ? `节点池「${pool.name}」已启用` : `节点池「${pool.name}」已停用`;
+    } catch (error) {
+      button.classList.toggle("on", Boolean(pool.enabled));
+      button.setAttribute("aria-checked", String(Boolean(pool.enabled)));
+      throw error;
+    }
   });
   if (button.dataset.poolEdit) openPoolEditor(pool);
   if (button.dataset.poolAdvance) runTask("切换下一节点", async () => {
@@ -2358,6 +2657,17 @@ $("nodePageSize").addEventListener("change", () => {
   refreshNodeWorkspace().catch((error) => showNotice(error.message, "bad"));
 });
 
+document.querySelectorAll("#nodeLayoutToggle .node-layout-btn").forEach((button) => {
+  button.addEventListener("click", () => {
+    const next = button.dataset.nodeLayout === "table" ? "table" : "grid";
+    if (next === nodeLayoutMode) return;
+    nodeLayoutMode = next;
+    localStorage.setItem(NODE_LAYOUT_KEY, nodeLayoutMode);
+    _nodeTableFingerprint = "";
+    renderNodeTable();
+  });
+});
+
 document.querySelectorAll(".node-view-tab").forEach((button) => {
   button.addEventListener("click", () => {
     nodeWorkspaceView = button.dataset.nodeView;
@@ -2367,20 +2677,24 @@ document.querySelectorAll(".node-view-tab").forEach((button) => {
       item.setAttribute("aria-selected", String(active));
     });
     renderNodeTable();
-    requestAnimationFrame(syncSlidingIndicators);
+    scheduleIndicatorSync();
   });
 });
 
 $("nodeCollections").addEventListener("click", (event) => {
   const groupButton = event.target.closest("[data-node-group]");
-  if (groupButton) {
-    activeNodeGroupId = groupButton.dataset.nodeGroup || "";
-    nodePagination.page = 1;
-    document.querySelectorAll(".node-collection-item").forEach((item) => item.classList.toggle("active", item === groupButton));
-    nodeWorkspaceView = "nodes";
-    document.querySelector('[data-node-view="nodes"]')?.click();
-    refreshNodeWorkspace().catch((error) => showNotice(error.message, "bad"));
-  }
+  if (!groupButton) return;
+  activeNodeGroupId = groupButton.dataset.nodeGroup || "";
+  nodePagination.page = 1;
+  nodeWorkspaceView = "nodes";
+  document.querySelectorAll(".node-view-tab").forEach((item) => {
+    const active = item.dataset.nodeView === "nodes";
+    item.classList.toggle("active", active);
+    item.setAttribute("aria-selected", String(active));
+  });
+  syncGroupSelectionHighlight();
+  scheduleIndicatorSync();
+  refreshNodeWorkspace().catch((error) => showNotice(error.message, "bad"));
 });
 
 function openNodeGroup(groupId) {
@@ -2393,7 +2707,8 @@ function openNodeGroup(groupId) {
     item.classList.toggle("active", active);
     item.setAttribute("aria-selected", String(active));
   });
-  document.querySelectorAll(".node-collection-item").forEach((item) => item.classList.toggle("active", item.dataset.nodeGroup === groupId));
+  syncGroupSelectionHighlight();
+  scheduleIndicatorSync();
   refreshNodeWorkspace().catch((error) => showNotice(error.message, "bad"));
 }
 
@@ -2447,6 +2762,10 @@ $("nodeGroupList").addEventListener("click", (event) => {
 });
 
 $("nodeTable").addEventListener("click", (event) => {
+  const singleTestBtn = event.target.closest("[data-test-single-node]");
+  if (singleTestBtn) {
+    return runNodeTest(false, [singleTestBtn.dataset.testSingleNode]);
+  }
   const open = event.target.closest("[data-node-group-open]");
   if (open) return openNodeGroup(open.dataset.nodeGroupOpen);
   const assignGroup = event.target.closest("[data-node-group-assign]");
@@ -2967,12 +3286,23 @@ $("engineToggleBtn").addEventListener("click", () => {
     || (statusSnapshot.failed_listeners || []).length > 0
   );
   const btn = $("engineToggleBtn");
+  const hint = $("engineActionHint");
+  const targetOn = needsRecovery || !running;
   return runTask(needsRecovery ? "修复引擎" : running ? "暂停引擎" : "启动引擎", async () => {
+    btn.classList.toggle("on", targetOn);
+    btn.setAttribute("aria-checked", String(targetOn));
     btn.setAttribute("aria-busy", "true");
+    if (hint) {
+      hint.textContent = needsRecovery ? "修复中…" : running ? "正在停止…" : "正在启动…";
+      hint.className = "engine-hint";
+    }
     try {
       clearPortAvailabilityCache();
       await request(needsRecovery ? "/api/start" : (running ? "/api/stop" : "/api/start"), { method: "POST", body: "{}" });
       await refresh();
+    } catch (error) {
+      renderSummary();
+      throw error;
     } finally {
       btn.setAttribute("aria-busy", "false");
     }
@@ -3125,15 +3455,30 @@ document.querySelectorAll(".assign-subtab").forEach((button) => {
 });
 activateAssignView(localStorage.getItem(ASSIGN_VIEW_KEY) || "local", false);
 
-function nextFreeRelayPort(startPort = 8443) {
+function nextFreeRelayPort(startPort = null) {
   const used = new Set([
     ...Object.keys(ports || {}).map(Number),
     ...pools.map((p) => Number(p.listen_port)),
     ...relayListeners.map((l) => Number(l.listen_port))
   ]);
+  if (startPort === null || startPort === undefined) {
+    for (let i = 0; i < 120; i += 1) {
+      const candidate = 20000 + Math.floor(Math.random() * 40000);
+      if (!used.has(candidate)) return candidate;
+    }
+    startPort = 20100;
+  }
   let candidate = startPort;
   while (used.has(candidate) && candidate < 65535) candidate += 1;
   return candidate;
+}
+
+function ufwCommandForProtocol(protocol, port) {
+  const p = Number(port);
+  if (!Number.isInteger(p) || p < 1024 || p > 65535) return "";
+  if (protocol === "hysteria2" || protocol === "tuic") return `sudo ufw allow ${p}/udp`;
+  if (protocol === "shadowsocks") return `sudo ufw allow ${p}/tcp && sudo ufw allow ${p}/udp`;
+  return `sudo ufw allow ${p}/tcp`;
 }
 
 function renderRelayStatusBar() {
@@ -3300,6 +3645,7 @@ function renderRelayRouteTable() {
           <td data-label="接入入口">
             ${protocolChip(route.listener_protocol || "-")}
             <span class="mono">${escapeHtml(route.public_host || "-")}:${escapeHtml(String(route.public_port || route.listener_port || "-"))}</span>
+            ${route.ufw_command ? `<button type="button" class="relay-ufw-chip" data-copy-ufw="${escapeHtml(route.ufw_command)}" title="VPS 防火墙放行命令：${escapeHtml(route.ufw_command)}">放行:${escapeHtml(String(route.listener_port || ""))}</button>` : ""}
           </td>
           <td data-label="出口控盘">
             ${exitControlHtml}
@@ -3563,7 +3909,22 @@ let _wizardPortReqSeq = 0;
 let _wizardPortTouched = false;
 let _wizardSubmitting = false;
 
-async function applyWizardSuggestedPort({ protocol, startPort = 8443, force = false } = {}) {
+function renderWizardFirewallHint() {
+  const box = $("relayWizardFirewallHint");
+  if (!box) return;
+  const proto = $("relayWizardProtocol")?.value || "vless";
+  const port = Number($("relayWizardPort")?.value || 0);
+  const cmd = ufwCommandForProtocol(proto, port);
+  if (!cmd) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = `<span>若服务端开启了 UFW 防火墙，创建后请放行端口：<code class="mono">${escapeHtml(cmd)}</code></span><button type="button" data-copy-ufw="${escapeHtml(cmd)}">复制命令</button>`;
+}
+
+async function applyWizardSuggestedPort({ protocol, startPort = null, force = false } = {}) {
   const seq = ++_wizardPortReqSeq;
   const port = await fetchSuggestedRelayPort(protocol, startPort);
   if (seq !== _wizardPortReqSeq) return null;
@@ -3572,12 +3933,16 @@ async function applyWizardSuggestedPort({ protocol, startPort = 8443, force = fa
   if ($("relayWizardProtocol")?.value !== protocol) return null;
   if (!force && _wizardPortTouched) return null;
   $("relayWizardPort").value = String(port);
+  renderWizardFirewallHint();
   return port;
 }
 
-async function fetchSuggestedRelayPort(protocol = "vless", startPort = 8443) {
+async function fetchSuggestedRelayPort(protocol = "vless", startPort = null) {
   try {
-    const res = await request(`/api/relay/suggest-port?protocol=${encodeURIComponent(protocol)}&start_port=${Number(startPort || 8443)}`);
+    const query = startPort !== null && startPort !== undefined
+      ? `/api/relay/suggest-port?protocol=${encodeURIComponent(protocol)}&start_port=${Number(startPort)}`
+      : `/api/relay/suggest-port?protocol=${encodeURIComponent(protocol)}`;
+    const res = await request(query);
     if (res?.port) return Number(res.port);
   } catch (e) {
     /* fallback cleanly */
@@ -3670,9 +4035,10 @@ async function openRelayWizard(preset = "vless") {
   $("relayWizardApplyNow").checked = true;
   syncWizardSelectorDefaultOptions("direct");
   syncWizardVisibility();
+  renderWizardFirewallHint();
 
   _wizardPortTouched = false;
-  await applyWizardSuggestedPort({ protocol: proto, startPort: 8443, force: true });
+  await applyWizardSuggestedPort({ protocol: proto, startPort: null, force: true });
 }
 
 function renderSubscriptionModalBody(info) {
@@ -3804,18 +4170,23 @@ $("relayWizardCancelBtn").addEventListener("click", () => {
 });
 $("relayWizardPort").addEventListener("input", () => {
   _wizardPortTouched = true;
+  renderWizardFirewallHint();
 });
 $("relayWizardProtocol").addEventListener("change", () => {
   syncWizardVisibility();
+  renderWizardFirewallHint();
   _wizardPortTouched = false;
-  applyWizardSuggestedPort({ protocol: $("relayWizardProtocol").value, startPort: 8443, force: false });
+  applyWizardSuggestedPort({ protocol: $("relayWizardProtocol").value, startPort: null, force: false });
 });
 $("relayWizardSuggestPortBtn").addEventListener("click", async () => {
   const proto = $("relayWizardProtocol").value;
-  const currentPort = Number($("relayWizardPort").value || 8443);
   _wizardPortTouched = false;
-  const next = await applyWizardSuggestedPort({ protocol: proto, startPort: currentPort + 1, force: true });
-  if (next) showNotice(`已推荐可用空闲端口 :${next}`, "ok");
+  const next = await applyWizardSuggestedPort({ protocol: proto, startPort: null, force: true });
+  if (next) showNotice(`已随机生成可用高端口 :${next}`, "ok");
+});
+$("relayWizardFirewallHint")?.addEventListener("click", (event) => {
+  const ufwBtn = event.target.closest("[data-copy-ufw]");
+  if (ufwBtn) copyText(ufwBtn.dataset.copyUfw, "UFW 防火墙放行命令", ufwBtn);
 });
 $("relayWizardTargetType").addEventListener("change", syncWizardVisibility);
 $("relayWizardSelectorIncludeDirect").addEventListener("change", () => syncWizardSelectorDefaultOptions());
@@ -4044,13 +4415,29 @@ $("relayRouteTable").addEventListener("change", (event) => {
   const select = event.target.closest("[data-relay-switch-route]");
   if (!select) return;
   const routeId = select.dataset.relaySwitchRoute;
+  const route = relayRoutes.find((r) => r.id === routeId);
+  const prevTag = route?.active_exit_tag || "";
   runTask("热切换节点出口", async () => {
-    await request(`/api/relay/routes/${encodeURIComponent(routeId)}/switch-exit`, {
-      method: "POST",
-      body: JSON.stringify({ target_tag: select.value })
-    });
-    await refresh();
-    return "出口已热切换生效";
+    try {
+      const res = await request(`/api/relay/routes/${encodeURIComponent(routeId)}/switch-exit`, {
+        method: "POST",
+        body: JSON.stringify({ target_tag: select.value })
+      });
+      if (res.route) {
+        const idx = relayRoutes.findIndex((r) => r.id === routeId);
+        if (idx >= 0) relayRoutes[idx] = res.route;
+        _flashRouteId = routeId;
+        renderRelayRouteTable();
+        _flashRouteId = "";
+        refreshStatusOnly().catch(() => {});
+      } else {
+        await refreshRelayScoped();
+      }
+      return "出口已热切换生效";
+    } catch (error) {
+      if (prevTag) select.value = prevTag;
+      throw error;
+    }
   });
 });
 
@@ -4062,6 +4449,10 @@ $("relayRouteTable").addEventListener("click", (event) => {
   }
   const btn = event.target.closest("button");
   if (!btn) return;
+  if (btn.dataset.copyUfw) {
+    copyText(btn.dataset.copyUfw, "UFW 放行命令", btn);
+    return;
+  }
   if (btn.dataset.routeCopy) {
     const route = relayRoutes.find((r) => r.id === btn.dataset.routeCopy);
     if (route?.share_uri) copyText(route.share_uri, `${route.name} 分享链接`, btn);
@@ -4103,10 +4494,11 @@ $("relayRouteTable").addEventListener("click", (event) => {
       try { openRouteForm(route); } catch (err) { showNotice(err.message, "bad"); }
     }
   } else if (btn.dataset.routeDel) {
-    confirmTask("删除对外节点", "删除后客户端对应凭据即刻失效，确认删除？", async () => {
-      await request(`/api/relay/routes/${encodeURIComponent(btn.dataset.routeDel)}`, { method: "DELETE", body: "{}" });
+    confirmTask("删除对外节点", "删除后客户端对应凭据即刻失效；若入口无其他路由将自动清理并立即释放端口，确认删除？", async () => {
+      clearPortAvailabilityCache();
+      await request(`/api/relay/routes/${encodeURIComponent(btn.dataset.routeDel)}?cleanup_empty_listener=true`, { method: "DELETE", body: "{}" });
       await refresh();
-      return "节点已删除";
+      return "节点已删除并已释放端口";
     });
   }
 });

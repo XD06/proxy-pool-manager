@@ -132,6 +132,21 @@ class PerformanceSettings:
     max_jobs_per_type: int
 
 
+def current_relay_port_range() -> tuple[int, int]:
+    """Return configured (min_port, max_port) for randomized relay port suggestions."""
+    config = _load_app_config()
+    raw = str(_setting(config, "relay_port_range", "PPM_RELAY_PORT_RANGE", "20000-59999")).strip()
+    if "-" in raw:
+        parts = raw.split("-", 1)
+        try:
+            lo = max(1024, min(65000, int(parts[0].strip())))
+            hi = max(lo + 100, min(65535, int(parts[1].strip())))
+            return lo, hi
+        except ValueError:
+            pass
+    return 20000, 59999
+
+
 def current_performance_settings() -> PerformanceSettings:
     config = _load_app_config()
     profile = _setting(config, "performance_profile", "PPM_PERFORMANCE_PROFILE", "normal").lower()

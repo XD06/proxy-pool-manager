@@ -480,3 +480,108 @@ def test_router_runtime_tick_stops_idle_router_and_respects_restart_lock(tmp_pat
     asyncio.run(app.state.proxy_pool_router_tick())
     assert stop_calls == 1
     assert router_running is False
+
+
+def test_bootstrap_endpoint_gzip_and_static_cache_headers(tmp_path):
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    client.post(
+        "/api/relay/listeners",
+        json={"name": "Boot-VLESS", "protocol": "vless", "listen_port": 18461},
+    )
+    resp = client.get("/api/bootstrap?page=1&page_size=25")
+    assert resp.status_code == 200
+    body = resp.json()
+    for key in ("status", "nodes", "node_page", "ports", "pools", "groups", "subscriptions", "relay"):
+        assert key in body
+    assert body["status"]["service"] == "ok"
+    assert len(body["relay"]["listeners"]) == 1
+    assert body["relay"]["listeners"][0]["name"] == "Boot-VLESS"
+    assert body["node_page"]["pagination"]["page_size"] == 25
+
+    html_resp = client.get("/")
+    assert html_resp.status_code == 200
+    assert html_resp.headers.get("cache-control") == "no-store"
+
+    css_resp = client.get("/static/style.css?v=test-cache")
+    assert css_resp.status_code == 200
+    assert "immutable" in (css_resp.headers.get("cache-control") or "")
+
+
+def test_random_suggest_port_ufw_command_and_immediate_delete_release(tmp_path):
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    # 1. Suggest-port without start_port returns random uncommon port in [20000, 59999] + UFW command
+    sug_tcp = client.get("/api/relay/suggest-port", params={"protocol": "vless"}).json()
+    assert 20000 <= sug_tcp["port"] <= 59999
+    assert sug_tcp["ufw_command"] == f"sudo ufw allow {sug_tcp['port']}/tcp"
+
+    sug_udp = client.get("/api/relay/suggest-port", params={"protocol": "hysteria2"}).json()
+    assert 20000 <= sug_udp["port"] <= 59999
+    assert sug_udp["ufw_command"] == f"sudo ufw allow {sug_udp['port']}/udp"
+
+    sug_dual = client.get("/api/relay/suggest-port", params={"protocol": "shadowsocks"}).json()
+    assert sug_dual["ufw_command"] == f"sudo ufw allow {sug_dual['port']}/tcp && sudo ufw allow {sug_dual['port']}/udp"
+
+    # 2. Create self-signed TLS profile + Hysteria2 listener + route, start engine, then delete route
+    self_prof = client.post(
+        "/api/relay/tls-profiles",
+        json={"name": "Rand-TLS", "mode": "self_signed", "domain": "localhost"},
+    ).json()["profile"]
+    l_resp = client.post(
+        "/api/relay/listeners",
+        json={
+            "name": "Rand-Hy2",
+            "protocol": "hysteria2",
+            "listen_port": sug_udp["port"],
+            "tls_mode": "tls",
+            "tls_profile_id": self_prof["id"],
+        },
+    ).json()
+    assert l_resp["listener"]["listen_port"] == sug_udp["port"]
+    r_resp = client.post(
+        "/api/relay/routes",
+        json={"name": "Hy2-Direct", "listener_id": l_resp["listener"]["id"], "target_type": "direct"},
+    ).json()
+    assert r_resp["route"]["ufw_command"] == f"sudo ufw allow {sug_udp['port']}/udp"
+
+    assert client.post("/api/relay/apply").status_code == 200
+    assert engine.running is True
+
+    # Deleting the route stops the now-empty running engine AND cleans orphaned listener
+    del_resp = client.delete(
+        f"/api/relay/routes/{r_resp['route']['id']}",
+        params={"cleanup_empty_listener": "true"},
+    )
+    assert del_resp.status_code == 200
+    assert del_resp.json()["removed_listener"] is True
+    assert del_resp.json()["engine_reloaded"] is True
+    assert engine.running is False
+    assert client.get("/api/relay/listeners").json()["listeners"] == []
+
+
+def test_delete_nodes_reloads_and_stops_running_engine_immediately(tmp_path):
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    imported = client.post(
+        "/api/import",
+        json={"text": "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#N1"},
+    ).json()
+    tag = imported["nodes"][0]["tag"]
+    assert client.put("/api/assign", json={"mappings": {"18011": tag}}).status_code == 200
+    assert client.post("/api/start").status_code == 200
+    assert engine.running is True
+
+    deleted = client.post("/api/nodes/delete", json={"node_tags": [tag]})
+    assert deleted.status_code == 200
+    assert deleted.json()["removed"] == 1
+    assert engine.running is False

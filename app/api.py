@@ -17,6 +17,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -35,7 +36,7 @@ from .engine import (
 from .jobs import JobManager
 from .relay import listener_uses_tcp, listener_uses_udp
 from .routes.auth import AUTH_SESSION_TTL_SECONDS, AuthContext, create_auth_router
-from .routes.relay import RelayContext, create_relay_router
+from .routes.relay import RelayContext, build_relay_snapshot, create_relay_router
 from .generator import ConfigError, generate_config, generate_pool_router_config
 from .geoip import geoip_compact_summary, geoip_summary, lookup_geoip, prune_expired_geoip
 from .models import (
@@ -227,6 +228,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         redoc_url=None,
         openapi_url=None,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=512)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -281,7 +283,13 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         if not public and not is_authenticated(request):
             if path.startswith("/api/"):
                 return JSONResponse({"detail": "Authentication required"}, status_code=401)
-        return await call_next(request)
+        response = await call_next(request)
+        if response.status_code == 200:
+            if path.startswith("/static/") and "v" in request.query_params:
+                response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+            elif path == "/":
+                response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     pending_save_task: dict[str, asyncio.Task | None] = {"task": None}
     save_dirty: dict[str, bool] = {"value": False}
@@ -1212,18 +1220,27 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         )
         listening_ports_cache["checked_at"] = time.time()
 
-    async def wait_for_ports_released(ports: list[int], timeout_seconds: float = 1.5) -> None:
-        targets = sorted({int(port) for port in ports if 1024 <= int(port) <= 65535})
-        if not targets:
+    async def wait_for_ports_released(
+        ports: list[int],
+        timeout_seconds: float = 1.5,
+        *,
+        udp_ports: list[int] | None = None,
+    ) -> None:
+        tcp_targets = sorted({int(port) for port in ports if 1024 <= int(port) <= 65535})
+        udp_targets = sorted({int(port) for port in (udp_ports or []) if 1024 <= int(port) <= 65535})
+        if not tcp_targets and not udp_targets:
             return
         deadline = asyncio.get_running_loop().time() + timeout_seconds
         while True:
-            pending = await asyncio.to_thread(
-                lambda: [port for port in targets if not _can_bind_tcp_port(port)]
+            pending_tcp, pending_udp = await asyncio.to_thread(
+                lambda: (
+                    [port for port in tcp_targets if not _can_bind_tcp_port(port)],
+                    [port for port in udp_targets if not _can_bind_udp_port(port)],
+                )
             )
-            if not pending or asyncio.get_running_loop().time() >= deadline:
+            if (not pending_tcp and not pending_udp) or asyncio.get_running_loop().time() >= deadline:
                 return
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.02)
 
     async def wait_for_runtime_ports(timeout_seconds: float = 8.0) -> None:
         expected = runtime_ports()
@@ -1256,7 +1273,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             listening_ports_cache["checked_at"] = time.time()
             if len(listening) == len(expected) and len(udp_listening) == len(r_udp):
                 return
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.04)
 
     async def refresh_router_listener_ports() -> dict:
         nonlocal router_listener_ports, router_failed_listeners
@@ -1544,10 +1561,8 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     )
     app.include_router(create_relay_router(relay_ctx))
 
-    @app.get("/api/status")
-    async def status(request: Request):
-        refresh_state_from_disk()
-        engine_status = engine_status_payload(request)
+    def _status_payload(request: Request | None = None, *, engine_status: dict | None = None) -> dict:
+        resolved_engine_status = engine_status if engine_status is not None else engine_status_payload(request)
         return {
             "service": "ok",
             "store_warning": state_store.warning,
@@ -1561,8 +1576,133 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 "asset_version": ASSET_VERSION,
             },
             "performance": performance.__dict__,
-            "engine": engine_status,
-            **engine_status,
+            "engine": resolved_engine_status,
+            **resolved_engine_status,
+        }
+
+    def _ports_payload() -> dict:
+        by_tag = node_by_tag()
+        response = {}
+        for port, mapping in app_state.port_mappings.items():
+            node = by_tag.get(mapping.node_tag)
+            latency = app_state.latency_cache.get(mapping.node_tag)
+            exit_cache = app_state.exit_ip_cache.get(port)
+            exit_ip = exit_cache.ip if exit_cache else None
+            geoip = exit_cache.geoip if exit_cache else None
+            if exit_ip and not geoip:
+                geoip = geoip_payload_with_summaries(exit_ip)
+                if geoip and exit_cache:
+                    exit_cache.geoip = geoip
+                else:
+                    schedule_geoip_lookup(exit_ip)
+            response[port] = {
+                "node_tag": mapping.node_tag,
+                "node_name": node.name if node else None,
+                "type": node.type if node else None,
+                "exit_ip": exit_ip,
+                "geoip": geoip,
+                "latency": attach_geoip_to_result(latency).model_dump() if latency else None,
+                "local_proxy_check": app_state.local_proxy_check_results.get(port),
+            }
+        local_checks = {
+            port: app_state.local_proxy_check_results.get(port)
+            for port in response
+            if app_state.local_proxy_check_results.get(port)
+        }
+        return {"ports": response, "local_proxy_checks": local_checks}
+
+    def _serialize_nodes(values: list) -> list[dict]:
+        return [
+            {
+                **node.model_dump(exclude={"outbound"}),
+                "latency": attach_geoip_to_result(app_state.latency_cache.get(node.tag)).model_dump()
+                if node.tag in app_state.latency_cache
+                else None,
+            }
+            for node in values
+        ]
+
+    @app.get("/api/status")
+    async def status(request: Request):
+        refresh_state_from_disk()
+        engine_status = engine_status_payload(request)
+        return _status_payload(request, engine_status=engine_status)
+
+    @app.get("/api/bootstrap")
+    async def bootstrap_snapshot(
+        request: Request,
+        page: int = 1,
+        page_size: int = 50,
+        group_id: str | None = None,
+        status: str | None = None,
+        query: str | None = None,
+        sort: str = "quality",
+    ):
+        refresh_state_from_disk()
+        status_data = _status_payload(request)
+        all_nodes = list(app_state.nodes)
+        serialized_by_tag = {item["tag"]: item for item in _serialize_nodes(all_nodes)}
+
+        filtered = all_nodes
+        if group_id:
+            group = next((item for item in app_state.node_groups if item.id == group_id), None)
+            allowed = set(group.node_tags) if group else set()
+            filtered = [node for node in filtered if node.tag in allowed]
+        if status in {"alive", "failed", "untested"}:
+            def _status_ok(node):
+                result = app_state.latency_cache.get(node.tag)
+                return (
+                    (status == "alive" and bool(result and result.alive))
+                    or (status == "failed" and bool(result and not result.alive))
+                    or (status == "untested" and result is None)
+                )
+            filtered = [node for node in filtered if _status_ok(node)]
+        normalized_query = (query or "").strip().lower()
+        if normalized_query:
+            filtered = [
+                node
+                for node in filtered
+                if normalized_query in f"{node.name} {node.tag} {node.type} {node.server} {node.server_port}".lower()
+            ]
+        if sort == "name":
+            filtered.sort(key=lambda node: node.name.lower())
+        else:
+            filtered = sort_nodes_by_test_result(filtered, app_state.latency_cache)
+        page = max(1, page)
+        page_size = max(10, min(page_size, 100))
+        total_filtered = len(filtered)
+        start_idx = (page - 1) * page_size
+        page_slice = filtered[start_idx:start_idx + page_size]
+
+        relay_data = await build_relay_snapshot(relay_ctx, request, status_payload=status_data)
+        return {
+            "status": status_data,
+            "nodes": {
+                "nodes": [serialized_by_tag[node.tag] for node in all_nodes],
+                "pagination": {
+                    "page": 1,
+                    "page_size": len(all_nodes),
+                    "total": len(all_nodes),
+                    "total_pages": 1,
+                },
+            },
+            "node_page": {
+                "nodes": [serialized_by_tag[node.tag] for node in page_slice],
+                "pagination": {
+                    "page": page,
+                    "page_size": page_size,
+                    "total": total_filtered,
+                    "total_pages": max(1, (total_filtered + page_size - 1) // page_size),
+                },
+            },
+            "ports": _ports_payload(),
+            "pools": {
+                "router": pool_router.payload(),
+                "pools": [pool_payload(pool, request) for pool in app_state.pools],
+            },
+            "groups": {"groups": [group_payload(group) for group in app_state.node_groups]},
+            "subscriptions": {"sources": [source_payload(source) for source in app_state.subscription_sources]},
+            "relay": relay_data,
         }
 
     @app.get("/api/engine/version")
@@ -1867,6 +2007,14 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         if not remove_tags:
             return {"ok": True, "removed": 0}
         before = len(app_state.nodes)
+        listener_by_id = {item.id: item for item in app_state.relay_listeners}
+        released_tcp: set[int] = {
+            int(port)
+            for port, mapping in app_state.port_mappings.items()
+            if mapping.node_tag in remove_tags
+        }
+        released_udp: set[int] = set()
+        was_running = engine_manager.status().running or bool(pool_router.payload().get("running"))
         app_state.nodes = [node for node in app_state.nodes if node.tag not in remove_tags]
         app_state.port_mappings = {
             port: mapping
@@ -1874,15 +2022,21 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             if mapping.node_tag not in remove_tags
         }
         for pool in app_state.pools:
+            was_pool_enabled = pool.enabled
             pool.members = [member for member in pool.members if member.node_tag not in remove_tags]
             if not any(member.enabled and not member.draining for member in pool.members):
                 pool.enabled = False
                 pool.updated_at = utc_now_iso()
+                if was_pool_enabled:
+                    released_tcp.add(pool.listen_port)
         for route in app_state.relay_routes:
+            was_route_enabled = route.enabled
+            disabled_here = False
             if route.target_type == "node" and route.target_node_tag in remove_tags:
                 route.target_node_tag = ""
                 route.enabled = False
                 route.updated_at = utc_now_iso()
+                disabled_here = was_route_enabled
             elif route.target_type == "selector":
                 filtered = [t for t in route.selector_node_tags if t not in remove_tags]
                 if len(filtered) != len(route.selector_node_tags):
@@ -1892,7 +2046,18 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                         route.selector_default_tag = candidates[0] if candidates else ""
                     if not candidates:
                         route.enabled = False
+                        disabled_here = was_route_enabled
                     route.updated_at = utc_now_iso()
+            if disabled_here:
+                listener = listener_by_id.get(route.listener_id)
+                still_active = any(
+                    r.enabled and r.listener_id == route.listener_id for r in app_state.relay_routes
+                )
+                if listener and listener.enabled and not still_active:
+                    if listener_uses_tcp(listener):
+                        released_tcp.add(listener.listen_port)
+                    if listener_uses_udp(listener):
+                        released_udp.add(listener.listen_port)
         for group in app_state.node_groups:
             group.node_tags = [tag for tag in group.node_tags if tag not in remove_tags]
             group.updated_at = utc_now_iso()
@@ -1908,6 +2073,21 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             if app_state.port_mappings.get(port) and app_state.port_mappings[port].node_tag in assigned_tags
         }
         await save_async()
+        if was_running and (released_tcp or released_udp) and not node_test_running():
+            if runtime_ports():
+                try:
+                    await restart_runtime()
+                except (ConfigError, EngineError, PoolRouterError) as exc:
+                    logger.warning("Runtime reload after deleting nodes failed: %s", exc)
+            else:
+                await asyncio.gather(pool_router.stop(), engine_manager.stop())
+                clear_runtime_port_caches(expected_ports=[])
+            remaining_tcp = set(runtime_ports())
+            remaining_udp = set(relay_udp_ports())
+            await wait_for_ports_released(
+                sorted(released_tcp - remaining_tcp),
+                udp_ports=sorted(released_udp - remaining_udp),
+            )
         return {"ok": True, "removed": before - len(app_state.nodes)}
 
     @app.post("/api/test")
@@ -2585,35 +2765,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     @app.get("/api/ports")
     async def ports():
         refresh_state_from_disk()
-        by_tag = node_by_tag()
-        response = {}
-        for port, mapping in app_state.port_mappings.items():
-            node = by_tag.get(mapping.node_tag)
-            latency = app_state.latency_cache.get(mapping.node_tag)
-            exit_cache = app_state.exit_ip_cache.get(port)
-            exit_ip = exit_cache.ip if exit_cache else None
-            geoip = exit_cache.geoip if exit_cache else None
-            if exit_ip and not geoip:
-                geoip = geoip_payload_with_summaries(exit_ip)
-                if geoip and exit_cache:
-                    exit_cache.geoip = geoip
-                else:
-                    schedule_geoip_lookup(exit_ip)
-            response[port] = {
-                "node_tag": mapping.node_tag,
-                "node_name": node.name if node else None,
-                "type": node.type if node else None,
-                "exit_ip": exit_ip,
-                "geoip": geoip,
-                "latency": attach_geoip_to_result(latency).model_dump() if latency else None,
-                "local_proxy_check": app_state.local_proxy_check_results.get(port),
-            }
-        local_checks = {
-            port: app_state.local_proxy_check_results.get(port)
-            for port in response
-            if app_state.local_proxy_check_results.get(port)
-        }
-        return {"ports": response, "local_proxy_checks": local_checks}
+        return _ports_payload()
 
     @app.post("/api/ports/check")
     async def check_ports(payload: PortAvailabilityRequest):
@@ -2960,17 +3112,18 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
     @app.post("/api/stop")
     async def stop():
-        previously_listening = sorted(
+        previous_tcp = sorted(
             set(router_listener_ports)
             | set(listening_ports_cache.get("ports") or set())
-            | set(runtime_ports())
+            | set(router_expected_ports())
+            | set(relay_tcp_ports())
         )
+        previous_udp = sorted(set(relay_udp_ports()))
         was_running = engine_manager.status().running or bool(pool_router.payload().get("running"))
-        await pool_router.stop()
-        await engine_manager.stop()
+        await asyncio.gather(pool_router.stop(), engine_manager.stop())
         clear_runtime_port_caches()
-        if was_running and previously_listening:
-            await wait_for_ports_released(previously_listening)
+        if was_running and (previous_tcp or previous_udp):
+            await wait_for_ports_released(previous_tcp, udp_ports=previous_udp)
         return {"ok": True, "engine": engine_manager.status().model_dump()}
 
     @app.post("/api/doctor")

@@ -50,7 +50,7 @@ from ..schemas import (
     RelaySwitchExitRequest,
     TlsProfileUpsertRequest,
 )
-from ..settings import current_clash_api_addr
+from ..settings import current_clash_api_addr, current_relay_port_range
 from ..tester import test_nodes_with_temporary_engine
 from ..traffic import TrafficStore
 
@@ -79,24 +79,279 @@ class RelayContext:
     enrich_geoip_now: Callable[[str | None], Awaitable[dict | None]]
 
 
+_COMMON_WELL_KNOWN_PORTS = frozenset({
+    20000, 22222, 25565, 27017, 28017, 30000, 32400, 33060, 33890, 40000, 50000, 51413, 51820, 54321,
+})
+
+
+def ufw_command_for_listener(protocol: str, port: int, *, use_tcp: bool | None = None, use_udp: bool | None = None) -> str:
+    """Return exact UFW allow command matching the listener's transport stacks."""
+    if use_tcp is None or use_udp is None:
+        probe = RelayListener(name="ufw-probe", protocol=protocol, listen_port=port)  # type: ignore[arg-type]
+        use_tcp = listener_uses_tcp(probe)
+        use_udp = listener_uses_udp(probe)
+    if use_tcp and use_udp:
+        return f"sudo ufw allow {port}/tcp && sudo ufw allow {port}/udp"
+    if use_udp:
+        return f"sudo ufw allow {port}/udp"
+    return f"sudo ufw allow {port}/tcp"
+
+
+def _tls_ref_counts(state: AppState) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for listener in state.relay_listeners:
+        if listener.tls_profile_id:
+            counts[listener.tls_profile_id] = counts.get(listener.tls_profile_id, 0) + 1
+    return counts
+
+
+def _route_counts(state: AppState) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for route in state.relay_routes:
+        counts[route.listener_id] = counts.get(route.listener_id, 0) + 1
+    return counts
+
+
+def _relay_lookups(state: AppState) -> tuple[dict[str, RelayListener], dict[str, TlsProfile], dict[str, ProxyNode], dict[str, Any]]:
+    return (
+        {item.id: item for item in state.relay_listeners},
+        {item.id: item for item in state.tls_profiles},
+        {item.tag: item for item in state.nodes},
+        {item.id: item for item in state.pools},
+    )
+
+
+def build_relay_tls_profiles(state: AppState) -> list[dict[str, Any]]:
+    refs = _tls_ref_counts(state)
+    return [
+        redact_tls_profile(item, ref_count=refs.get(item.id, 0))
+        for item in state.tls_profiles
+    ]
+
+
+def build_relay_listeners(
+    ctx: RelayContext,
+    state: AppState,
+    *,
+    status_payload: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    counts = _route_counts(state)
+    tls_by_id = {item.id: item for item in state.tls_profiles}
+    resolved_status = status_payload if status_payload is not None else ctx.engine_status_payload(None)
+    engine_running = bool(resolved_status.get("running"))
+    listening_ports_set = set(resolved_status.get("listening_ports") or [])
+    active_listener_ids = {route.listener_id for route in state.relay_routes if route.enabled}
+
+    probes: dict[str, tuple[bool, bool]] = {}
+    failed_tcp_ports: set[int] = set()
+    failed_udp_ports: set[int] = set()
+    for listener in state.relay_listeners:
+        has_route = listener.id in active_listener_ids
+        if not listener.enabled or (engine_running and has_route and listener.listen_port in listening_ports_set):
+            continue
+        port = listener.listen_port
+        tcp_ok = (not listener_uses_tcp(listener)) or ctx.can_bind_tcp(port)
+        udp_ok = (not listener_uses_udp(listener)) or ctx.can_bind_udp(port)
+        probes[listener.id] = (tcp_ok, udp_ok)
+        if not tcp_ok:
+            failed_tcp_ports.add(port)
+        elif not udp_ok:
+            failed_udp_ports.add(port)
+
+    # Batch OS socket table inspection across all blocked listeners instead of once per row.
+    tcp_info_map = inspect_tcp_ports(sorted(failed_tcp_ports)) if failed_tcp_ports else {}
+    udp_info_map = inspect_udp_ports(sorted(failed_udp_ports)) if failed_udp_ports else {}
+
+    items: list[dict[str, Any]] = []
+    for listener in state.relay_listeners:
+        data = redact_relay_listener(
+            listener,
+            route_count=counts.get(listener.id, 0),
+            tls_profile=tls_by_id.get(listener.tls_profile_id),
+        )
+        port = listener.listen_port
+        has_route = listener.id in active_listener_ids
+        if not listener.enabled:
+            port_status = {"ok": True, "label": "已停用"}
+        elif engine_running and has_route and port in listening_ports_set:
+            port_status = {"ok": True, "label": "运行中"}
+        else:
+            tcp_ok, udp_ok = probes.get(listener.id, (True, True))
+            if tcp_ok and udp_ok:
+                if not has_route:
+                    port_status = {"ok": True, "label": "待挂载节点"}
+                elif engine_running:
+                    port_status = {"ok": True, "label": "待重载生效"}
+                else:
+                    port_status = {"ok": True, "label": "端口可用"}
+            elif not tcp_ok:
+                port_status = {"ok": False, "label": diagnose_bind_failure(port, tcp_info=tcp_info_map).get("label", "TCP 占用")}
+            else:
+                port_status = {"ok": False, "label": diagnose_udp_bind_failure(port, udp_info=udp_info_map).get("label", "UDP 占用")}
+        data["port_status"] = port_status
+        data["ufw_command"] = ufw_command_for_listener(
+            listener.protocol,
+            port,
+            use_tcp=listener_uses_tcp(listener),
+            use_udp=listener_uses_udp(listener),
+        )
+        items.append(data)
+    return items
+
+
+def enrich_relay_route(
+    ctx: RelayContext,
+    route: RelayRoute,
+    state: AppState,
+    request: Request,
+    *,
+    lookups: tuple[dict[str, RelayListener], dict[str, TlsProfile], dict[str, ProxyNode], dict[str, Any]] | None = None,
+    connect_host: str | None = None,
+) -> dict[str, Any]:
+    listener_by_id, tls_by_id, node_by_tag, pool_by_id = lookups or _relay_lookups(state)
+    listener = listener_by_id.get(route.listener_id)
+    tls_profile = tls_by_id.get(listener.tls_profile_id) if listener else None
+    resolved_host = connect_host if connect_host is not None else ctx.proxy_connect_host(request)
+
+    target_summary = ""
+    exit_ip = ""
+    geoip = None
+    http_warning = False
+    selector_candidates: list[dict[str, Any]] = []
+    active_exit_tag = ""
+
+    if route.target_type == "direct":
+        target_summary = "VPS 直连本机 IP"
+        active_exit_tag = "direct"
+    elif route.target_type == "node":
+        node = node_by_tag.get(route.target_node_tag)
+        if node:
+            target_summary = f"[{node.type.upper()}] {node.name}"
+            http_warning = node.type == "http"
+            latency = state.latency_cache.get(node.tag)
+            if latency and latency.exit_ip:
+                exit_ip = latency.exit_ip
+                geoip = ctx.geoip_payload_with_summaries(exit_ip) or latency.geoip
+            active_exit_tag = node.tag
+        else:
+            target_summary = f"节点缺失 ({route.target_node_tag})"
+    elif route.target_type == "pool":
+        pool = pool_by_id.get(route.target_pool_id)
+        if pool:
+            target_summary = f"节点池「{pool.name}」(:{pool.listen_port})"
+            http_warning = True
+            active_exit_tag = f"pool:{pool.id}"
+        else:
+            target_summary = f"节点池缺失 ({route.target_pool_id})"
+    elif route.target_type == "selector":
+        if route.selector_include_direct:
+            selector_candidates.append({"tag": "direct", "label": "VPS 直连 (direct)", "type": "direct"})
+        for ntag in route.selector_node_tags:
+            node = node_by_tag.get(ntag)
+            if not node:
+                continue
+            if node.type == "http":
+                http_warning = True
+            lat = state.latency_cache.get(node.tag)
+            delay_suffix = f" · {lat.delay}ms" if lat and lat.alive and lat.delay is not None else ""
+            ip_suffix = f" · {lat.exit_ip}" if lat and lat.exit_ip else ""
+            selector_candidates.append(
+                {
+                    "tag": node.tag,
+                    "label": f"[{node.type.upper()}] {node.name}{ip_suffix}{delay_suffix}",
+                    "type": node.type,
+                    "exit_ip": lat.exit_ip if lat else "",
+                }
+            )
+        cand_tags = [item["tag"] for item in selector_candidates]
+        active_exit_tag = (
+            route.selector_default_tag
+            if route.selector_default_tag in cand_tags
+            else (cand_tags[0] if cand_tags else "")
+        )
+        if active_exit_tag == "direct":
+            target_summary = f"热切换组 ({len(cand_tags)}项 · 当前: VPS 直连)"
+        elif active_exit_tag in node_by_tag:
+            active_node = node_by_tag[active_exit_tag]
+            target_summary = f"热切换组 ({len(cand_tags)}项 · 当前: {active_node.name})"
+            lat = state.latency_cache.get(active_exit_tag)
+            if lat and lat.exit_ip:
+                exit_ip = lat.exit_ip
+                geoip = ctx.geoip_payload_with_summaries(exit_ip) or lat.geoip
+        else:
+            target_summary = "热切换组 (无候选)"
+
+    share_uri = ""
+    public_host = ""
+    public_port = None
+    if listener:
+        public_host = resolve_listener_public_host(listener, tls_profile, resolved_host)
+        public_port = resolve_listener_public_port(listener)
+        try:
+            share_uri = build_relay_share_uri(
+                route,
+                listener,
+                tls_profile=tls_profile,
+                connect_host=resolved_host,
+            )
+        except Exception:
+            share_uri = ""
+
+    return {
+        **route.model_dump(),
+        "listener_name": listener.name if listener else "",
+        "listener_protocol": listener.protocol if listener else "",
+        "listener_port": listener.listen_port if listener else None,
+        "listener_enabled": listener.enabled if listener else False,
+        "listener_tls_mode": listener.tls_mode if listener else "",
+        "ufw_command": ufw_command_for_listener(
+            listener.protocol,
+            listener.listen_port,
+            use_tcp=listener_uses_tcp(listener),
+            use_udp=listener_uses_udp(listener),
+        ) if listener else "",
+        "effective_single_user": effective_single_user(listener) if listener else False,
+        "public_host": public_host,
+        "public_port": public_port,
+        "target_summary": target_summary,
+        "active_exit_tag": active_exit_tag,
+        "selector_candidates": selector_candidates,
+        "exit_ip": exit_ip,
+        "geoip": geoip,
+        "http_udp_protected": http_warning,
+        "share_uri": share_uri,
+    }
+
+
+def build_relay_routes(ctx: RelayContext, state: AppState, request: Request) -> list[dict[str, Any]]:
+    lookups = _relay_lookups(state)
+    connect_host = ctx.proxy_connect_host(request)
+    return [
+        enrich_relay_route(ctx, route, state, request, lookups=lookups, connect_host=connect_host)
+        for route in state.relay_routes
+    ]
+
+
+async def build_relay_snapshot(
+    ctx: RelayContext,
+    request: Request,
+    *,
+    status_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    state = ctx.get_state()
+    listeners = await asyncio.to_thread(build_relay_listeners, ctx, state, status_payload=status_payload)
+    return {
+        "tls_profiles": build_relay_tls_profiles(state),
+        "listeners": listeners,
+        "routes": build_relay_routes(ctx, state, request),
+    }
+
+
 def create_relay_router(ctx: RelayContext) -> APIRouter:
     router = APIRouter(tags=["relay"])
 
     def _state() -> AppState:
         return ctx.get_state()
-
-    def _tls_ref_counts(state: AppState) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for listener in state.relay_listeners:
-            if listener.tls_profile_id:
-                counts[listener.tls_profile_id] = counts.get(listener.tls_profile_id, 0) + 1
-        return counts
-
-    def _route_counts(state: AppState) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for route in state.relay_routes:
-            counts[route.listener_id] = counts.get(route.listener_id, 0) + 1
-        return counts
 
     async def _ensure_subscription_token(state: AppState) -> str:
         if not state.relay_subscription_token:
@@ -144,141 +399,8 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
             diag = diagnose_udp_bind_failure(port, udp_info=udp_info)
             raise HTTPException(status_code=409, detail=f"UDP 端口 {port} 不可用（{diag['label']}）")
 
-    def _listener_port_status(
-        listener: RelayListener,
-        *,
-        engine_running: bool,
-        has_enabled_route: bool,
-        is_listening: bool,
-    ) -> dict[str, Any]:
-        port = listener.listen_port
-        if not listener.enabled:
-            return {"ok": True, "label": "已停用"}
-        if engine_running and has_enabled_route and is_listening:
-            return {"ok": True, "label": "运行中"}
-        tcp_ok = (not listener_uses_tcp(listener)) or ctx.can_bind_tcp(port)
-        udp_ok = (not listener_uses_udp(listener)) or ctx.can_bind_udp(port)
-        if tcp_ok and udp_ok:
-            if not has_enabled_route:
-                return {"ok": True, "label": "待挂载节点"}
-            if engine_running:
-                return {"ok": True, "label": "待重载生效"}
-            return {"ok": True, "label": "端口可用"}
-        if not tcp_ok:
-            return {"ok": False, "label": diagnose_bind_failure(port).get("label", "TCP 占用")}
-        return {"ok": False, "label": diagnose_udp_bind_failure(port).get("label", "UDP 占用")}
-
     def _enrich_route(route: RelayRoute, state: AppState, request: Request) -> dict[str, Any]:
-        listener_by_id = {item.id: item for item in state.relay_listeners}
-        tls_by_id = {item.id: item for item in state.tls_profiles}
-        node_by_tag = {item.tag: item for item in state.nodes}
-        pool_by_id = {item.id: item for item in state.pools}
-        listener = listener_by_id.get(route.listener_id)
-        tls_profile = tls_by_id.get(listener.tls_profile_id) if listener else None
-        connect_host = ctx.proxy_connect_host(request)
-
-        target_summary = ""
-        exit_ip = ""
-        geoip = None
-        http_warning = False
-        selector_candidates: list[dict[str, Any]] = []
-        active_exit_tag = ""
-
-        if route.target_type == "direct":
-            target_summary = "VPS 直连本机 IP"
-            active_exit_tag = "direct"
-        elif route.target_type == "node":
-            node = node_by_tag.get(route.target_node_tag)
-            if node:
-                target_summary = f"[{node.type.upper()}] {node.name}"
-                http_warning = node.type == "http"
-                latency = state.latency_cache.get(node.tag)
-                if latency and latency.exit_ip:
-                    exit_ip = latency.exit_ip
-                    geoip = ctx.geoip_payload_with_summaries(exit_ip) or latency.geoip
-                active_exit_tag = node.tag
-            else:
-                target_summary = f"节点缺失 ({route.target_node_tag})"
-        elif route.target_type == "pool":
-            pool = pool_by_id.get(route.target_pool_id)
-            if pool:
-                target_summary = f"节点池「{pool.name}」(:{pool.listen_port})"
-                http_warning = True
-                active_exit_tag = f"pool:{pool.id}"
-            else:
-                target_summary = f"节点池缺失 ({route.target_pool_id})"
-        elif route.target_type == "selector":
-            if route.selector_include_direct:
-                selector_candidates.append({"tag": "direct", "label": "VPS 直连 (direct)", "type": "direct"})
-            for ntag in route.selector_node_tags:
-                node = node_by_tag.get(ntag)
-                if not node:
-                    continue
-                if node.type == "http":
-                    http_warning = True
-                lat = state.latency_cache.get(node.tag)
-                delay_suffix = f" · {lat.delay}ms" if lat and lat.alive and lat.delay is not None else ""
-                ip_suffix = f" · {lat.exit_ip}" if lat and lat.exit_ip else ""
-                selector_candidates.append(
-                    {
-                        "tag": node.tag,
-                        "label": f"[{node.type.upper()}] {node.name}{ip_suffix}{delay_suffix}",
-                        "type": node.type,
-                        "exit_ip": lat.exit_ip if lat else "",
-                    }
-                )
-            cand_tags = [item["tag"] for item in selector_candidates]
-            active_exit_tag = (
-                route.selector_default_tag
-                if route.selector_default_tag in cand_tags
-                else (cand_tags[0] if cand_tags else "")
-            )
-            if active_exit_tag == "direct":
-                target_summary = f"热切换组 ({len(cand_tags)}项 · 当前: VPS 直连)"
-            elif active_exit_tag in node_by_tag:
-                active_node = node_by_tag[active_exit_tag]
-                target_summary = f"热切换组 ({len(cand_tags)}项 · 当前: {active_node.name})"
-                lat = state.latency_cache.get(active_exit_tag)
-                if lat and lat.exit_ip:
-                    exit_ip = lat.exit_ip
-                    geoip = ctx.geoip_payload_with_summaries(exit_ip) or lat.geoip
-            else:
-                target_summary = "热切换组 (无候选)"
-
-        share_uri = ""
-        public_host = ""
-        public_port = None
-        if listener:
-            public_host = resolve_listener_public_host(listener, tls_profile, connect_host)
-            public_port = resolve_listener_public_port(listener)
-            try:
-                share_uri = build_relay_share_uri(
-                    route,
-                    listener,
-                    tls_profile=tls_profile,
-                    connect_host=connect_host,
-                )
-            except Exception:
-                share_uri = ""
-
-        return {
-            **route.model_dump(),
-            "listener_name": listener.name if listener else "",
-            "listener_protocol": listener.protocol if listener else "",
-            "listener_port": listener.listen_port if listener else None,
-            "listener_enabled": listener.enabled if listener else False,
-            "listener_tls_mode": listener.tls_mode if listener else "",
-            "effective_single_user": effective_single_user(listener) if listener else False,
-            "public_host": public_host,
-            "public_port": public_port,
-            "target_summary": target_summary,
-            "active_exit_tag": active_exit_tag,
-            "selector_candidates": selector_candidates,
-            "exit_ip": exit_ip,
-            "geoip": geoip,
-            "http_udp_protected": http_warning,
-            "share_uri": share_uri,
-        }
+        return enrich_relay_route(ctx, route, state, request)
 
     # ── TLS Profiles ────────────────────────────────────────────────────────
 
@@ -450,60 +572,76 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
             if token.isdigit():
                 used.add(int(token))
 
-        base = start_port if (start_port is not None and 1024 <= start_port <= 65535) else 8443
+        range_lo, range_hi = current_relay_port_range()
 
         def _find_free() -> int | None:
+            probe = RelayListener(name="probe", protocol=protocol, listen_port=28443)  # type: ignore[arg-type]
+            need_tcp = listener_uses_tcp(probe)
+            need_udp = listener_uses_udp(probe)
+
+            def _port_free(candidate: int, *, avoid_common: bool) -> bool:
+                if candidate in used:
+                    return False
+                if avoid_common and candidate in _COMMON_WELL_KNOWN_PORTS:
+                    return False
+                if need_tcp and not ctx.can_bind_tcp(candidate):
+                    return False
+                if need_udp and not ctx.can_bind_udp(candidate):
+                    return False
+                return True
+
+            if start_port is None:
+                span = range_hi - range_lo + 1
+                tried: set[int] = set()
+                for _ in range(240):
+                    candidate = range_lo + secrets.randbelow(span)
+                    if candidate in tried:
+                        continue
+                    tried.add(candidate)
+                    if _port_free(candidate, avoid_common=True):
+                        return candidate
+                offset = secrets.randbelow(span)
+                for idx in range(span):
+                    candidate = range_lo + ((offset + idx) % span)
+                    if candidate in tried:
+                        continue
+                    if _port_free(candidate, avoid_common=True):
+                        return candidate
+                return None
+
+            base = start_port if 1024 <= start_port <= 65535 else range_lo
             ranges = [range(base, min(base + 300, 65535) + 1)]
             if base < 18443:
                 ranges.append(range(18443, 18744))
-            probe = RelayListener(name="probe", protocol=protocol, listen_port=base)  # type: ignore[arg-type]
-            need_tcp = listener_uses_tcp(probe)
-            need_udp = listener_uses_udp(probe)
             for port_range in ranges:
                 for candidate in port_range:
-                    if candidate in used:
-                        continue
-                    if need_tcp and not ctx.can_bind_tcp(candidate):
-                        continue
-                    if need_udp and not ctx.can_bind_udp(candidate):
-                        continue
-                    return candidate
+                    if _port_free(candidate, avoid_common=False):
+                        return candidate
             return None
 
         port = await asyncio.to_thread(_find_free)
         if port is None:
             raise HTTPException(status_code=409, detail="未找到可用的空闲监听端口，请手动指定")
-        return {"port": port, "protocol": protocol}
+        return {
+            "port": port,
+            "protocol": protocol,
+            "port_range": [range_lo, range_hi],
+            "ufw_command": ufw_command_for_listener(protocol, port),
+        }
 
     @router.get("/api/relay/listeners")
     async def list_relay_listeners():
         ctx.refresh_state_from_disk()
         state = _state()
-        counts = _route_counts(state)
-        tls_by_id = {item.id: item for item in state.tls_profiles}
         status_payload = ctx.engine_status_payload(None)
-        engine_running = bool(status_payload.get("running"))
-        listening_ports_set = set(status_payload.get("listening_ports") or [])
-        active_listener_ids = {route.listener_id for route in state.relay_routes if route.enabled}
-
-        def _build() -> list[dict[str, Any]]:
-            items: list[dict[str, Any]] = []
-            for listener in state.relay_listeners:
-                data = redact_relay_listener(
-                    listener,
-                    route_count=counts.get(listener.id, 0),
-                    tls_profile=tls_by_id.get(listener.tls_profile_id),
-                )
-                data["port_status"] = _listener_port_status(
-                    listener,
-                    engine_running=engine_running,
-                    has_enabled_route=listener.id in active_listener_ids,
-                    is_listening=listener.listen_port in listening_ports_set,
-                )
-                items.append(data)
-            return items
-
-        return {"listeners": await asyncio.to_thread(_build)}
+        return {
+            "listeners": await asyncio.to_thread(
+                build_relay_listeners,
+                ctx,
+                state,
+                status_payload=status_payload,
+            )
+        }
 
     async def _build_or_update_listener(
         state: AppState,
@@ -662,6 +800,30 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
             ),
         }
 
+    async def _release_deleted_ports(
+        released_tcp: list[int],
+        released_udp: list[int],
+    ) -> bool:
+        was_running = ctx.engine_manager.status().running or bool(ctx.pool_router.payload().get("running"))
+        if not was_running or ctx.node_test_running():
+            return False
+        if not released_tcp and not released_udp:
+            return False
+        if ctx.runtime_ports():
+            try:
+                await ctx.restart_runtime()
+            except (ConfigError, EngineError, PoolRouterError):
+                return False
+        else:
+            await asyncio.gather(ctx.pool_router.stop(), ctx.engine_manager.stop())
+            ctx.clear_runtime_port_caches(expected_ports=[])
+        active_ports = set(ctx.runtime_ports())
+        await ctx.wait_for_ports_released(
+            [p for p in released_tcp if p not in active_ports],
+            udp_ports=[p for p in released_udp if p not in active_ports],
+        )
+        return True
+
     @router.delete("/api/relay/listeners/{listener_id}")
     async def delete_relay_listener(listener_id: str, cascade: bool = False):
         state = _state()
@@ -674,10 +836,14 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
                 status_code=409,
                 detail=f"该入口下仍有 {len(bound)} 条对外节点路由，请先删除或使用 cascade=true 级联清理",
             )
+        had_active_route = listener.enabled and any(r.enabled for r in bound)
+        rel_tcp = [listener.listen_port] if (had_active_route and listener_uses_tcp(listener)) else []
+        rel_udp = [listener.listen_port] if (had_active_route and listener_uses_udp(listener)) else []
         state.relay_routes = [item for item in state.relay_routes if item.listener_id != listener_id]
         state.relay_listeners = [item for item in state.relay_listeners if item.id != listener_id]
         await ctx.save_async()
-        return {"ok": True, "removed_routes": len(bound)}
+        reloaded = await _release_deleted_ports(rel_tcp, rel_udp)
+        return {"ok": True, "removed_routes": len(bound), "engine_reloaded": reloaded}
 
     # ── Relay Routes ────────────────────────────────────────────────────────
 
@@ -785,8 +951,7 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
     @router.get("/api/relay/routes")
     async def list_relay_routes(request: Request):
         ctx.refresh_state_from_disk()
-        state = _state()
-        return {"routes": [_enrich_route(route, state, request) for route in state.relay_routes]}
+        return {"routes": build_relay_routes(ctx, _state(), request)}
 
     @router.post("/api/relay/routes")
     async def create_relay_route(payload: RelayRouteUpsertRequest, request: Request):
@@ -808,14 +973,24 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
         return {"ok": True, "route": _enrich_route(route, state, request)}
 
     @router.delete("/api/relay/routes/{route_id}")
-    async def delete_relay_route(route_id: str):
+    async def delete_relay_route(route_id: str, cleanup_empty_listener: bool = False):
         state = _state()
-        before = len(state.relay_routes)
-        state.relay_routes = [item for item in state.relay_routes if item.id != route_id]
-        if len(state.relay_routes) == before:
+        route = next((item for item in state.relay_routes if item.id == route_id), None)
+        if not route:
             raise HTTPException(status_code=404, detail="Relay route not found")
+        listener = next((item for item in state.relay_listeners if item.id == route.listener_id), None)
+        state.relay_routes = [item for item in state.relay_routes if item.id != route_id]
+        still_used = any(r.listener_id == route.listener_id for r in state.relay_routes)
+        still_active = any(r.enabled and r.listener_id == route.listener_id for r in state.relay_routes)
+        removed_listener = False
+        if cleanup_empty_listener and listener and not still_used:
+            state.relay_listeners = [item for item in state.relay_listeners if item.id != listener.id]
+            removed_listener = True
         await ctx.save_async()
-        return {"ok": True}
+        rel_tcp = [listener.listen_port] if (listener and listener.enabled and route.enabled and not still_active and listener_uses_tcp(listener)) else []
+        rel_udp = [listener.listen_port] if (listener and listener.enabled and route.enabled and not still_active and listener_uses_udp(listener)) else []
+        reloaded = await _release_deleted_ports(rel_tcp, rel_udp)
+        return {"ok": True, "removed_listener": removed_listener, "engine_reloaded": reloaded}
 
     @router.post("/api/relay/routes/{route_id}/switch-exit")
     async def switch_relay_route_exit(route_id: str, payload: RelaySwitchExitRequest, request: Request):
@@ -944,9 +1119,12 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
     async def apply_relay_config(request: Request):
         state = _state()
         if not ctx.runtime_ports():
-            await ctx.pool_router.stop()
-            await ctx.engine_manager.stop()
+            previous_listeners = [item for item in state.relay_listeners if item.enabled]
+            tcp_rel = [item.listen_port for item in previous_listeners if listener_uses_tcp(item)]
+            udp_rel = [item.listen_port for item in previous_listeners if listener_uses_udp(item)]
+            await asyncio.gather(ctx.pool_router.stop(), ctx.engine_manager.stop())
             ctx.clear_runtime_port_caches(expected_ports=[])
+            await ctx.wait_for_ports_released(tcp_rel, udp_ports=udp_rel)
             return {"ok": True, "engine_stopped": True, "engine": ctx.engine_status_payload(request)}
         if ctx.node_test_running():
             raise HTTPException(status_code=409, detail="A node test is running. Wait for it to finish before applying relay config.")

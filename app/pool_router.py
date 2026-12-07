@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from .engine import _windows_pids_by_name, _windows_process_details
 from .httpclient import shared_ssl_context
 from .settings import ROOT_DIR, current_pool_router_control_addr
 
@@ -35,6 +36,21 @@ class PoolRouterManager:
         # Serialize start(); concurrent starts spawn duplicate processes that
         # fight over the same listener ports.
         self._start_lock = asyncio.Lock()
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop: asyncio.AbstractEventLoop | None = None
+
+    async def _control_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._http_client is not None and not self._http_client.is_closed and self._http_client_loop is loop:
+            return self._http_client
+        if self._http_client is not None and not self._http_client.is_closed:
+            try:
+                await self._http_client.aclose()
+            except Exception:
+                pass
+        self._http_client = httpx.AsyncClient(timeout=2.0, verify=shared_ssl_context())
+        self._http_client_loop = loop
+        return self._http_client
 
     def binary_path(self) -> Path:
         configured = os.environ.get("PPM_POOL_ROUTER_PATH")
@@ -73,28 +89,15 @@ class PoolRouterManager:
                 except ValueError:
                     continue
             return pids
-        config = str(self.config_path).replace("'", "''")
-        script = (
-            f"$config = '{config}'; "
-            "Get-CimInstance Win32_Process -Filter \"name = 'pool-router.exe'\" | "
-            "Where-Object { $_.CommandLine -like \"*$config*\" } | "
-            "Select-Object -ExpandProperty ProcessId | ConvertTo-Json -Compress"
-        )
-        try:
-            completed = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", script],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            if completed.returncode != 0 or not completed.stdout.strip():
-                return []
-            data = json.loads(completed.stdout)
-            values = data if isinstance(data, list) else [data]
-            return [int(value) for value in values if value]
-        except Exception:
+        pids = _windows_pids_by_name("pool-router.exe")
+        if not pids:
             return []
+        config = str(self.config_path)
+        return [
+            int(item["ProcessId"])
+            for item in _windows_process_details(pids)
+            if item.get("ProcessId") and config in str(item.get("CommandLine") or "")
+        ]
 
     def _stop_managed_orphans(self, keep_pid: int | None = None) -> None:
         for pid in self._managed_processes():
@@ -170,8 +173,8 @@ class PoolRouterManager:
         self.process = process
         self.started_at = time.monotonic()
         self.last_error = None
-        for _ in range(20):
-            await asyncio.sleep(0.1)
+        for _ in range(50):
+            await asyncio.sleep(0.04)
             if self.process is not process:
                 raise PoolRouterError("Pool router start was interrupted")
             if process.poll() is not None:
@@ -220,7 +223,7 @@ class PoolRouterManager:
                     "Pool router listener ports unavailable (will be skipped): %s", details
                 )
                 return
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.04)
 
     async def stop(self) -> None:
         process = self.process
@@ -237,13 +240,24 @@ class PoolRouterManager:
             process.kill()
             await asyncio.to_thread(process.wait, 3)
         await asyncio.to_thread(self._stop_managed_orphans, keep_pid=process.pid)
+        if (
+            self._http_client is not None
+            and not self._http_client.is_closed
+            and self._http_client_loop is asyncio.get_running_loop()
+        ):
+            try:
+                await self._http_client.aclose()
+            except Exception:
+                pass
+            self._http_client = None
+            self._http_client_loop = None
 
     async def status(self) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=1.5, verify=shared_ssl_context()) as client:
-                response = await client.get(f"{self.control_url()}/status")
-                response.raise_for_status()
-                return response.json()
+            client = await self._control_client()
+            response = await client.get(f"{self.control_url()}/status", timeout=1.5)
+            response.raise_for_status()
+            return response.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise PoolRouterError(f"Pool router status unavailable: {exc}") from exc
 
@@ -259,10 +273,10 @@ class PoolRouterManager:
 
     async def advance(self, listener_id: str) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=3, verify=shared_ssl_context()) as client:
-                response = await client.post(f"{self.control_url()}/listeners/{listener_id}/advance")
-                response.raise_for_status()
-                return response.json()
+            client = await self._control_client()
+            response = await client.post(f"{self.control_url()}/listeners/{listener_id}/advance", timeout=3.0)
+            response.raise_for_status()
+            return response.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise PoolRouterError(f"Could not advance pool: {exc}") from exc
 
