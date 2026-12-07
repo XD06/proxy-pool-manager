@@ -154,7 +154,7 @@ function statusBadge(latency) {
 
 function protocolChip(type) {
   const raw = String(type || "-").toLowerCase();
-  const known = ["vless", "vmess", "ss", "shadowsocks", "trojan", "hysteria2", "hysteria", "tuic", "anytls", "wireguard"];
+  const known = ["vless", "vmess", "ss", "shadowsocks", "trojan", "hysteria2", "hysteria", "tuic", "anytls", "wireguard", "http", "socks"];
   const cls = raw === "shadowsocks" ? "ss" : (known.includes(raw) ? raw : "other");
   return `<span class="proto ${escapeHtml(cls)}">${escapeHtml(type || "-")}</span>`;
 }

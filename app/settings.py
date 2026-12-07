@@ -19,6 +19,7 @@ SING_BOX_TEST_CONFIG_PATH = CONFIG_DIR / "sing-box-test.json"
 SING_BOX_LOG_PATH = CONFIG_DIR / "sing-box.log"
 POOL_ROUTER_CONFIG_PATH = CONFIG_DIR / "pool-router.json"
 TRAFFIC_DB_PATH = CONFIG_DIR / "traffic.db"
+RELAY_ACME_DIR = CONFIG_DIR / "acme"
 
 def _load_app_config() -> dict:
     if not APP_CONFIG_PATH.exists():

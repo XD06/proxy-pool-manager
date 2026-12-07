@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from .models import PoolMember
@@ -15,6 +17,7 @@ from .models import PoolMember
 class ImportRequest(BaseModel):
     url: str | None = None
     text: str | None = None
+    raw_proxy_protocol: Literal["http", "socks5"] = "http"
 
 
 class LoginRequest(BaseModel):
@@ -109,6 +112,62 @@ class GeoIpConfig(BaseModel):
 
 class DoctorRequest(BaseModel):
     timeout: int = 30
+
+
+class TlsProfileUpsertRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    mode: Literal["acme_cloudflare", "self_signed", "custom_files"] = "self_signed"
+    domain: str = ""
+    cloudflare_api_token: str = ""
+    acme_email: str = ""
+    cert_path: str = ""
+    key_path: str = ""
+
+
+class RelayListenerUpsertRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    enabled: bool = True
+    protocol: Literal["vless", "hysteria2", "tuic", "anytls", "shadowsocks", "vmess", "trojan"]
+    listen_host: str = ""
+    listen_port: int = Field(ge=1024, le=65535)
+    public_host: str = ""
+    public_port: int | None = Field(default=None, ge=1, le=65535)
+    single_user: bool = False
+    tls_mode: Literal["none", "reality", "tls"] | None = None
+    tls_profile_id: str = ""
+    reality_server_name: str = "www.microsoft.com"
+    reality_handshake_port: int = Field(default=443, ge=1, le=65535)
+    flow: str = "xtls-rprx-vision"
+    transport_type: Literal["tcp", "ws", "grpc"] = "tcp"
+    ws_path: str = "/ws"
+    ws_host: str = ""
+    grpc_service_name: str = "grpc"
+    up_mbps: int = Field(default=100, ge=0, le=100_000)
+    down_mbps: int = Field(default=200, ge=0, le=100_000)
+    obfs_type: Literal["none", "salamander"] = "none"
+    obfs_password: str = ""
+    congestion_control: Literal["bbr", "cubic", "new_reno"] = "bbr"
+    zero_rtt_handshake: bool = False
+    ss_method: str = "2022-blake3-aes-128-gcm"
+
+
+class RelayRouteUpsertRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    enabled: bool = True
+    listener_id: str
+    uuid: str = ""
+    password: str = ""
+    target_type: Literal["direct", "node", "pool", "selector"] = "direct"
+    target_node_tag: str = ""
+    target_pool_id: str = ""
+    selector_node_tags: list[str] = Field(default_factory=list)
+    selector_include_direct: bool = False
+    selector_default_tag: str = ""
+    remark: str = ""
+
+
+class RelaySwitchExitRequest(BaseModel):
+    target_tag: str = Field(min_length=1)
 
 
 # ── Job models ──────────────────────────────────────────────────────────────

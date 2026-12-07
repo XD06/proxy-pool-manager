@@ -18,7 +18,13 @@ from .httpclient import shared_ssl_context
 from .models import ImportDiagnostic, ImportResult, ProxyNode
 
 
-SUPPORTED_LINK_SCHEMES = {"vless", "vmess", "ss", "trojan", "hysteria2", "hy2", "tuic", "anytls"}
+SUPPORTED_LINK_SCHEMES = {
+    "vless", "vmess", "ss", "trojan", "hysteria2", "hy2", "tuic", "anytls",
+    "http", "https", "socks", "socks5",
+}
+_PROXY_DETECTION_SCHEMES = {"vless", "vmess", "ss", "trojan", "hysteria2", "hy2", "tuic", "anytls", "socks", "socks5"}
+_HTTP_PROXY_LINK_RE = re.compile(r"https?://(?:[^\s/@]+@)?(?:\[[^\]]+\]|[^\s/:?#]+):\d+(?:[/?#]|$)", re.IGNORECASE)
+_HOST_LIKE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 BASE64_SUBSCRIPTION_RE = re.compile(r"[A-Za-z0-9+/_-]{80,}={0,2}")
 SUBSCRIPTION_INFO_RE = re.compile(
     r"(remaining|expire|reset|traffic|\u5269\u4f59\u6d41\u91cf|\u5230\u671f|\u5957\u9910|\u91cd\u7f6e)",
@@ -59,7 +65,7 @@ def _clean_name(name: str | None, fallback: str) -> str:
 
 
 def _node_tag(protocol: str, outbound: dict[str, Any]) -> str:
-    credential = outbound.get("uuid") or outbound.get("password") or outbound.get("method") or ""
+    credential = outbound.get("uuid") or outbound.get("password") or outbound.get("username") or outbound.get("method") or ""
     return f"node-{protocol}-{_short_hash(outbound.get('server'), outbound.get('server_port'), credential)}"
 
 
@@ -443,6 +449,176 @@ def parse_ss(link: str) -> ProxyNode:
     return _build_node(_clean_name(fragment, host or "ss"), "ss", outbound)
 
 
+def parse_http_proxy(link: str) -> ProxyNode:
+    parsed = urlparse(link)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    if not host or parsed.port is None:
+        raise ValueError("HTTP proxy URI requires explicit host and port")
+    if parsed.path not in {"", "/"}:
+        raise ValueError("HTTP URL with non-root path is not a proxy URI")
+    port = int(parsed.port)
+    if not 1 <= port <= 65535:
+        raise ValueError("HTTP proxy port must be between 1 and 65535")
+    outbound: dict[str, Any] = {
+        "type": "http",
+        "server": host,
+        "server_port": port,
+    }
+    if parsed.username is not None:
+        outbound["username"] = unquote(parsed.username)
+    if parsed.password is not None:
+        outbound["password"] = unquote(parsed.password)
+    params = _query(parsed)
+    if scheme == "https":
+        tls: dict[str, Any] = {
+            "enabled": True,
+            "server_name": params.get("sni") or params.get("peer") or host,
+        }
+        if _truthy(params.get("insecure") or params.get("allowInsecure") or params.get("skip-cert-verify")):
+            tls["insecure"] = True
+        outbound["tls"] = tls
+    return _build_node(_clean_name(parsed.fragment, f"{host}:{port}"), "http", outbound)
+
+
+def parse_socks_proxy(link: str) -> ProxyNode:
+    parsed = urlparse(link)
+    fragment = parsed.fragment
+    host = parsed.hostname or ""
+    port = parsed.port
+    username = unquote(parsed.username) if parsed.username is not None else ""
+    password = unquote(parsed.password) if parsed.password is not None else ""
+
+    if host and port is not None:
+        if username and parsed.password is None and ":" not in username:
+            try:
+                decoded_user = _decode_base64(username)
+                if ":" in decoded_user and decoded_user.isprintable():
+                    username, password = decoded_user.split(":", 1)
+            except Exception:
+                pass
+    else:
+        body = link.split("://", 1)[1]
+        if "#" in body:
+            body, fragment = body.split("#", 1)
+        body = body.split("?", 1)[0].strip().rstrip("/")
+        decoded = _decode_base64(body)
+        reparsed = urlparse(f"socks5://{decoded}")
+        host = reparsed.hostname or ""
+        port = reparsed.port
+        username = unquote(reparsed.username) if reparsed.username is not None else ""
+        password = unquote(reparsed.password) if reparsed.password is not None else ""
+
+    if not host or port is None:
+        raise ValueError("SOCKS5 proxy URI requires host and port")
+    port_num = int(port)
+    if not 1 <= port_num <= 65535:
+        raise ValueError("SOCKS5 proxy port must be between 1 and 65535")
+    outbound: dict[str, Any] = {
+        "type": "socks",
+        "server": host,
+        "server_port": port_num,
+        "version": "5",
+    }
+    if username:
+        outbound["username"] = username
+    if password:
+        outbound["password"] = password
+    return _build_node(_clean_name(fragment, f"{host}:{port_num}"), "socks", outbound)
+
+
+def _is_valid_raw_host(host: str) -> bool:
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    return "." in host and bool(_HOST_LIKE_RE.fullmatch(host)) and not host.startswith(".") and not host.endswith(".")
+
+
+def _split_raw_host_port_suffix(value: str) -> tuple[str, int] | None:
+    raw = value.strip()
+    if raw.startswith("["):
+        if "]:" not in raw:
+            return None
+        host, port_text = raw[1:].split("]:", 1)
+        if not port_text.isdigit():
+            return None
+        return host, int(port_text)
+    if raw.count(":") != 1:
+        return None
+    host, port_text = raw.split(":", 1)
+    if not port_text.isdigit():
+        return None
+    return host, int(port_text)
+
+
+def parse_raw_proxy_line(line: str, default_protocol: str = "http") -> ProxyNode | None:
+    cleaned = line.strip()
+    if not cleaned or cleaned.startswith("#") or cleaned.startswith("//") or "://" in cleaned:
+        return None
+    body, _, remark = cleaned.partition("#")
+    body = body.strip()
+    if not body or any(ch.isspace() for ch in body) or any(ch in body for ch in "<>{};,"):
+        return None
+
+    host = ""
+    port: int | None = None
+    username = ""
+    password = ""
+
+    if "@" in body:
+        cred_part, host_part = body.rsplit("@", 1)
+        hp = _split_raw_host_port_suffix(host_part)
+        if hp is None:
+            return None
+        host, port = hp
+        if ":" in cred_part:
+            username, password = cred_part.split(":", 1)
+        else:
+            username = cred_part
+    elif body.startswith("[") and "]:" in body:
+        addr_part, rest = body[1:].split("]:", 1)
+        rest_parts = rest.split(":", 2)
+        if len(rest_parts) == 1 and rest_parts[0].isdigit():
+            host, port = addr_part, int(rest_parts[0])
+        elif len(rest_parts) == 3 and rest_parts[0].isdigit():
+            host, port = addr_part, int(rest_parts[0])
+            username, password = rest_parts[1], rest_parts[2]
+        else:
+            return None
+    else:
+        parts = body.split(":", 3)
+        if len(parts) == 2 and parts[1].isdigit():
+            host, port = parts[0], int(parts[1])
+        elif len(parts) == 4 and parts[1].isdigit():
+            host, port, username, password = parts[0], int(parts[1]), parts[2], parts[3]
+        else:
+            return None
+
+    if port is None or not _is_valid_raw_host(host):
+        return None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"Proxy port out of range: {port}")
+
+    proto = "socks" if (default_protocol or "").strip().lower() in {"socks", "socks5"} else "http"
+    outbound: dict[str, Any] = {
+        "type": proto,
+        "server": host,
+        "server_port": port,
+    }
+    if proto == "socks":
+        outbound["version"] = "5"
+    if username:
+        outbound["username"] = username
+    if password:
+        outbound["password"] = password
+    name = _clean_name(remark, f"{host}:{port}")
+    return _build_node(name, proto, outbound)
+
+
 def parse_link(link: str) -> ProxyNode:
     scheme = link.split("://", 1)[0].lower()
     if scheme == "vless":
@@ -459,6 +635,10 @@ def parse_link(link: str) -> ProxyNode:
         return parse_tuic(link)
     if scheme == "anytls":
         return parse_anytls(link)
+    if scheme in {"http", "https"}:
+        return parse_http_proxy(link)
+    if scheme in {"socks", "socks5"}:
+        return parse_socks_proxy(link)
     raise ValueError(f"Unsupported link scheme: {scheme}")
 
 
@@ -665,6 +845,31 @@ def parse_clash_yaml(text: str) -> tuple[list[ProxyNode], list[str]]:
                 min_idle = proxy.get("min-idle-session", proxy.get("min_idle_session"))
                 if min_idle is not None:
                     outbound["min_idle_session"] = _nonnegative_int(min_idle, "min_idle_session")
+            elif ptype == "http":
+                outbound = {
+                    "type": "http",
+                    "server": proxy["server"],
+                    "server_port": int(proxy["port"]),
+                }
+                if proxy.get("username") is not None:
+                    outbound["username"] = str(proxy["username"])
+                if proxy.get("password") is not None:
+                    outbound["password"] = str(proxy["password"])
+                if proxy.get("tls"):
+                    tls = _clash_tls(proxy)
+                    if tls:
+                        outbound["tls"] = tls
+            elif ptype in {"socks5", "socks"}:
+                outbound = {
+                    "type": "socks",
+                    "server": proxy["server"],
+                    "server_port": int(proxy["port"]),
+                    "version": "5",
+                }
+                if proxy.get("username") is not None:
+                    outbound["username"] = str(proxy["username"])
+                if proxy.get("password") is not None:
+                    outbound["password"] = str(proxy["password"])
             else:
                 warnings.append(f"Skipped unsupported Clash node type at #{index}: {ptype}")
                 continue
@@ -728,7 +933,9 @@ def _decode_base64_subscription_text(text: str) -> str | None:
 
 def _contains_supported_link(text: str) -> bool:
     lowered = text.lower()
-    return any(f"{scheme}://" in lowered for scheme in SUPPORTED_LINK_SCHEMES)
+    if any(f"{scheme}://" in lowered for scheme in _PROXY_DETECTION_SCHEMES):
+        return True
+    return bool(_HTTP_PROXY_LINK_RE.search(text))
 
 
 def _should_skip_subscription_line(line: str) -> bool:
@@ -739,7 +946,7 @@ def _should_skip_subscription_line(line: str) -> bool:
     return bool(SUBSCRIPTION_INFO_RE.search(name))
 
 
-def parse_text(text: str) -> ImportResult:
+def parse_text(text: str, *, raw_proxy_protocol: str = "http") -> ImportResult:
     warnings: list[str] = []
     diagnostics: list[ImportDiagnostic] = []
     nodes: list[ProxyNode] = []
@@ -754,7 +961,17 @@ def parse_text(text: str) -> ImportResult:
             working_text = decoded_subscription
         for raw_line in working_text.splitlines():
             line = raw_line.strip()
-            if not line or "://" not in line:
+            if not line:
+                continue
+            if "://" not in line:
+                try:
+                    raw_node = parse_raw_proxy_line(line, default_protocol=raw_proxy_protocol)
+                    if raw_node is not None:
+                        nodes.append(raw_node)
+                except Exception as exc:
+                    message = str(exc)
+                    warnings.append(f"Skipped invalid proxy line: {message}")
+                    diagnostics.append(ImportDiagnostic(kind="invalid_node", scheme=raw_proxy_protocol, message=message))
                 continue
             scheme = line.split("://", 1)[0].lower()
             if scheme not in SUPPORTED_LINK_SCHEMES:
@@ -850,7 +1067,12 @@ async def _download_subscription(url: str) -> str:
             return b"".join(chunks).decode(response.charset_encoding or "utf-8", errors="replace")
 
 
-async def import_nodes(url: str | None = None, text: str | None = None) -> ImportResult:
+async def import_nodes(
+    url: str | None = None,
+    text: str | None = None,
+    *,
+    raw_proxy_protocol: str = "http",
+) -> ImportResult:
     if not url and not text:
         raise ValueError("Either url or text is required")
     if url:
@@ -859,7 +1081,7 @@ async def import_nodes(url: str | None = None, text: str | None = None) -> Impor
             raise ValueError(f"Unsupported subscription URL scheme: {parsed.scheme or '(none)'}")
         text = await _download_subscription(url)
     assert text is not None
-    return parse_text(text)
+    return parse_text(text, raw_proxy_protocol=raw_proxy_protocol)
 
 
 

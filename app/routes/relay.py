@@ -1,0 +1,955 @@
+from __future__ import annotations
+
+import asyncio
+import hmac
+import secrets
+import uuid
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import PlainTextResponse, Response
+
+from ..engine import (
+    EngineError,
+    EngineManager,
+    diagnose_bind_failure,
+    diagnose_udp_bind_failure,
+    inspect_tcp_ports,
+    inspect_udp_ports,
+)
+from ..generator import ConfigError
+from ..models import AppState, ProxyNode, RelayListener, RelayRoute, TlsProfile, utc_now_iso
+from ..pool_router import PoolRouterError, PoolRouterManager
+from ..relay import (
+    SUPPORTED_SS_METHODS,
+    build_relay_clash_proxy,
+    build_relay_share_uri,
+    build_relay_singbox_outbound,
+    compute_cert_sha256_from_pem,
+    default_tls_mode_for_protocol,
+    effective_single_user,
+    generate_reality_keypair,
+    generate_short_id,
+    generate_ss2022_key,
+    generate_tls_keypair,
+    is_ss_2022_method,
+    listener_uses_tcp,
+    listener_uses_udp,
+    redact_relay_listener,
+    redact_tls_profile,
+    render_relay_subscription,
+    resolve_listener_public_host,
+    resolve_listener_public_port,
+    validate_listener_tls_mode,
+)
+from ..schemas import (
+    RelayListenerUpsertRequest,
+    RelayRouteUpsertRequest,
+    RelaySwitchExitRequest,
+    TlsProfileUpsertRequest,
+)
+from ..settings import current_clash_api_addr
+from ..tester import test_nodes_with_temporary_engine
+from ..traffic import TrafficStore
+
+
+@dataclass
+class RelayContext:
+    get_state: Callable[[], AppState]
+    refresh_state_from_disk: Callable[[], bool]
+    save_async: Callable[[], Awaitable[None]]
+    engine_manager: EngineManager
+    pool_router: PoolRouterManager
+    traffic_store: TrafficStore
+    reserved_ports: Callable[[], dict[int, tuple[str, str]]]
+    mapped_ports: Callable[[], list[int]]
+    proxy_connect_host: Callable[[Request | None], str]
+    node_test_running: Callable[[], bool]
+    test_job_lock: asyncio.Lock
+    restart_runtime: Callable[[], Awaitable[tuple[bool, bool]]]
+    engine_status_payload: Callable[[Request | None], dict]
+    wait_for_ports_released: Callable[..., Awaitable[None]]
+    clear_runtime_port_caches: Callable[..., None]
+    can_bind_tcp: Callable[[int], bool]
+    can_bind_udp: Callable[[int], bool]
+    runtime_ports: Callable[[], list[int]]
+    geoip_payload_with_summaries: Callable[[str | None], dict | None]
+    enrich_geoip_now: Callable[[str | None], Awaitable[dict | None]]
+
+
+def create_relay_router(ctx: RelayContext) -> APIRouter:
+    router = APIRouter(tags=["relay"])
+
+    def _state() -> AppState:
+        return ctx.get_state()
+
+    def _tls_ref_counts(state: AppState) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for listener in state.relay_listeners:
+            if listener.tls_profile_id:
+                counts[listener.tls_profile_id] = counts.get(listener.tls_profile_id, 0) + 1
+        return counts
+
+    def _route_counts(state: AppState) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for route in state.relay_routes:
+            counts[route.listener_id] = counts.get(route.listener_id, 0) + 1
+        return counts
+
+    async def _ensure_subscription_token(state: AppState) -> str:
+        if not state.relay_subscription_token:
+            state.relay_subscription_token = secrets.token_urlsafe(24)
+            await ctx.save_async()
+        return state.relay_subscription_token
+
+    async def _validate_listener_port_available(
+        state: AppState,
+        port: int,
+        protocol: str,
+        *,
+        ignore_listener_id: str | None = None,
+    ) -> None:
+        reserved = ctx.reserved_ports()
+        if port in reserved:
+            raise HTTPException(status_code=409, detail=f"端口 {port} 已被系统组件占用（{reserved[port][1]}）")
+        if port in set(ctx.mapped_ports()):
+            raise HTTPException(status_code=409, detail=f"端口 {port} 已被本地固定映射占用")
+        for pool in state.pools:
+            if pool.listen_port == port:
+                raise HTTPException(status_code=409, detail=f"端口 {port} 已被节点池「{pool.name}」占用")
+        for existing in state.relay_listeners:
+            if existing.id != ignore_listener_id and existing.listen_port == port:
+                raise HTTPException(status_code=409, detail=f"端口 {port} 已被中转入口「{existing.name}」占用")
+
+        old_listener = next(
+            (item for item in state.relay_listeners if item.id == ignore_listener_id),
+            None,
+        )
+        engine_running = ctx.engine_manager.status().running
+        already_held_by_this_listener = bool(
+            engine_running and old_listener is not None and old_listener.enabled and old_listener.listen_port == port
+        )
+        if already_held_by_this_listener:
+            return
+
+        temp_listener = RelayListener(name="probe", protocol=protocol, listen_port=port)  # type: ignore[arg-type]
+        if listener_uses_tcp(temp_listener) and not await asyncio.to_thread(ctx.can_bind_tcp, port):
+            tcp_info = await asyncio.to_thread(inspect_tcp_ports, [port])
+            diag = diagnose_bind_failure(port, tcp_info=tcp_info)
+            raise HTTPException(status_code=409, detail=f"TCP 端口 {port} 不可用（{diag['label']}）")
+        if listener_uses_udp(temp_listener) and not await asyncio.to_thread(ctx.can_bind_udp, port):
+            udp_info = await asyncio.to_thread(inspect_udp_ports, [port])
+            diag = diagnose_udp_bind_failure(port, udp_info=udp_info)
+            raise HTTPException(status_code=409, detail=f"UDP 端口 {port} 不可用（{diag['label']}）")
+
+    def _listener_port_status(listener: RelayListener, *, engine_running: bool) -> dict[str, Any]:
+        port = listener.listen_port
+        if engine_running and listener.enabled:
+            return {"ok": True, "label": "已接管"}
+        tcp_ok = (not listener_uses_tcp(listener)) or ctx.can_bind_tcp(port)
+        udp_ok = (not listener_uses_udp(listener)) or ctx.can_bind_udp(port)
+        if tcp_ok and udp_ok:
+            return {"ok": True, "label": "可用"}
+        if not tcp_ok:
+            return {"ok": False, "label": diagnose_bind_failure(port).get("label", "TCP 占用")}
+        return {"ok": False, "label": diagnose_udp_bind_failure(port).get("label", "UDP 占用")}
+
+    def _enrich_route(route: RelayRoute, state: AppState, request: Request) -> dict[str, Any]:
+        listener_by_id = {item.id: item for item in state.relay_listeners}
+        tls_by_id = {item.id: item for item in state.tls_profiles}
+        node_by_tag = {item.tag: item for item in state.nodes}
+        pool_by_id = {item.id: item for item in state.pools}
+        listener = listener_by_id.get(route.listener_id)
+        tls_profile = tls_by_id.get(listener.tls_profile_id) if listener else None
+        connect_host = ctx.proxy_connect_host(request)
+
+        target_summary = ""
+        exit_ip = ""
+        geoip = None
+        http_warning = False
+        selector_candidates: list[dict[str, Any]] = []
+        active_exit_tag = ""
+
+        if route.target_type == "direct":
+            target_summary = "VPS 直连本机 IP"
+            active_exit_tag = "direct"
+        elif route.target_type == "node":
+            node = node_by_tag.get(route.target_node_tag)
+            if node:
+                target_summary = f"[{node.type.upper()}] {node.name}"
+                http_warning = node.type == "http"
+                latency = state.latency_cache.get(node.tag)
+                if latency and latency.exit_ip:
+                    exit_ip = latency.exit_ip
+                    geoip = ctx.geoip_payload_with_summaries(exit_ip) or latency.geoip
+                active_exit_tag = node.tag
+            else:
+                target_summary = f"节点缺失 ({route.target_node_tag})"
+        elif route.target_type == "pool":
+            pool = pool_by_id.get(route.target_pool_id)
+            if pool:
+                target_summary = f"节点池「{pool.name}」(:{pool.listen_port})"
+                http_warning = True
+                active_exit_tag = f"pool:{pool.id}"
+            else:
+                target_summary = f"节点池缺失 ({route.target_pool_id})"
+        elif route.target_type == "selector":
+            if route.selector_include_direct:
+                selector_candidates.append({"tag": "direct", "label": "VPS 直连 (direct)", "type": "direct"})
+            for ntag in route.selector_node_tags:
+                node = node_by_tag.get(ntag)
+                if not node:
+                    continue
+                if node.type == "http":
+                    http_warning = True
+                lat = state.latency_cache.get(node.tag)
+                delay_suffix = f" · {lat.delay}ms" if lat and lat.alive and lat.delay is not None else ""
+                ip_suffix = f" · {lat.exit_ip}" if lat and lat.exit_ip else ""
+                selector_candidates.append(
+                    {
+                        "tag": node.tag,
+                        "label": f"[{node.type.upper()}] {node.name}{ip_suffix}{delay_suffix}",
+                        "type": node.type,
+                        "exit_ip": lat.exit_ip if lat else "",
+                    }
+                )
+            cand_tags = [item["tag"] for item in selector_candidates]
+            active_exit_tag = (
+                route.selector_default_tag
+                if route.selector_default_tag in cand_tags
+                else (cand_tags[0] if cand_tags else "")
+            )
+            if active_exit_tag == "direct":
+                target_summary = f"热切换组 ({len(cand_tags)}项 · 当前: VPS 直连)"
+            elif active_exit_tag in node_by_tag:
+                active_node = node_by_tag[active_exit_tag]
+                target_summary = f"热切换组 ({len(cand_tags)}项 · 当前: {active_node.name})"
+                lat = state.latency_cache.get(active_exit_tag)
+                if lat and lat.exit_ip:
+                    exit_ip = lat.exit_ip
+                    geoip = ctx.geoip_payload_with_summaries(exit_ip) or lat.geoip
+            else:
+                target_summary = "热切换组 (无候选)"
+
+        share_uri = ""
+        public_host = ""
+        public_port = None
+        if listener:
+            public_host = resolve_listener_public_host(listener, tls_profile, connect_host)
+            public_port = resolve_listener_public_port(listener)
+            try:
+                share_uri = build_relay_share_uri(
+                    route,
+                    listener,
+                    tls_profile=tls_profile,
+                    connect_host=connect_host,
+                )
+            except Exception:
+                share_uri = ""
+
+        return {
+            **route.model_dump(),
+            "listener_name": listener.name if listener else "",
+            "listener_protocol": listener.protocol if listener else "",
+            "listener_port": listener.listen_port if listener else None,
+            "listener_enabled": listener.enabled if listener else False,
+            "listener_tls_mode": listener.tls_mode if listener else "",
+            "effective_single_user": effective_single_user(listener) if listener else False,
+            "public_host": public_host,
+            "public_port": public_port,
+            "target_summary": target_summary,
+            "active_exit_tag": active_exit_tag,
+            "selector_candidates": selector_candidates,
+            "exit_ip": exit_ip,
+            "geoip": geoip,
+            "http_udp_protected": http_warning,
+            "share_uri": share_uri,
+        }
+
+    # ── TLS Profiles ────────────────────────────────────────────────────────
+
+    @router.get("/api/relay/tls-profiles")
+    async def list_tls_profiles():
+        ctx.refresh_state_from_disk()
+        state = _state()
+        refs = _tls_ref_counts(state)
+        return {
+            "profiles": [
+                redact_tls_profile(item, ref_count=refs.get(item.id, 0))
+                for item in state.tls_profiles
+            ]
+        }
+
+    @router.post("/api/relay/tls-profiles")
+    async def create_tls_profile(payload: TlsProfileUpsertRequest):
+        state = _state()
+        now = utc_now_iso()
+        cert_pem = ""
+        key_pem = ""
+        fingerprint = ""
+        domain = payload.domain.strip()
+        token = payload.cloudflare_api_token.strip()
+        cert_path = payload.cert_path.strip()
+        key_path = payload.key_path.strip()
+
+        if payload.mode == "acme_cloudflare":
+            if not domain:
+                raise HTTPException(status_code=400, detail="Cloudflare ACME 模式必须填写域名")
+            if not token:
+                raise HTTPException(status_code=400, detail="Cloudflare ACME 模式必须填写 API Token")
+        elif payload.mode == "custom_files":
+            if not cert_path or not key_path:
+                raise HTTPException(status_code=400, detail="自定义证书模式必须填写 cert_path 和 key_path")
+        else:
+            binary = await ctx.engine_manager.ensure_binary()
+            try:
+                cert_pem, key_pem, fingerprint = await asyncio.to_thread(
+                    generate_tls_keypair, binary, domain or "localhost", 120
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"生成自签证书失败: {exc}") from exc
+
+        profile = TlsProfile(
+            name=payload.name.strip(),
+            mode=payload.mode,
+            domain=domain,
+            cloudflare_api_token=token,
+            acme_email=payload.acme_email.strip(),
+            cert_pem=cert_pem,
+            key_pem=key_pem,
+            cert_path=cert_path,
+            key_path=key_path,
+            fingerprint_sha256=fingerprint,
+            created_at=now,
+            updated_at=now,
+        )
+        state.tls_profiles.append(profile)
+        await ctx.save_async()
+        return {"ok": True, "profile": redact_tls_profile(profile)}
+
+    @router.put("/api/relay/tls-profiles/{profile_id}")
+    async def update_tls_profile(profile_id: str, payload: TlsProfileUpsertRequest):
+        state = _state()
+        index = next((i for i, item in enumerate(state.tls_profiles) if item.id == profile_id), None)
+        if index is None:
+            raise HTTPException(status_code=404, detail="TLS profile not found")
+        old = state.tls_profiles[index]
+        now = utc_now_iso()
+        domain = payload.domain.strip()
+        token = payload.cloudflare_api_token.strip() or (old.cloudflare_api_token if payload.mode == "acme_cloudflare" else "")
+        cert_pem = old.cert_pem
+        key_pem = old.key_pem
+        fingerprint = old.fingerprint_sha256 or compute_cert_sha256_from_pem(cert_pem)
+        cert_path = payload.cert_path.strip()
+        key_path = payload.key_path.strip()
+
+        if payload.mode == "acme_cloudflare":
+            if not domain:
+                raise HTTPException(status_code=400, detail="Cloudflare ACME 模式必须填写域名")
+            if not token:
+                raise HTTPException(status_code=400, detail="Cloudflare ACME 模式必须填写 API Token")
+        elif payload.mode == "custom_files":
+            if not cert_path or not key_path:
+                raise HTTPException(status_code=400, detail="自定义证书模式必须填写 cert_path 和 key_path")
+        elif not cert_pem or not key_pem or old.mode != "self_signed":
+            binary = await ctx.engine_manager.ensure_binary()
+            try:
+                cert_pem, key_pem, fingerprint = await asyncio.to_thread(
+                    generate_tls_keypair, binary, domain or "localhost", 120
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"生成自签证书失败: {exc}") from exc
+
+        updated = TlsProfile(
+            id=old.id,
+            name=payload.name.strip(),
+            mode=payload.mode,
+            domain=domain,
+            cloudflare_api_token=token,
+            acme_email=payload.acme_email.strip(),
+            cert_pem=cert_pem,
+            key_pem=key_pem,
+            cert_path=cert_path,
+            key_path=key_path,
+            fingerprint_sha256=fingerprint,
+            created_at=old.created_at,
+            updated_at=now,
+        )
+        state.tls_profiles[index] = updated
+        await ctx.save_async()
+        refs = _tls_ref_counts(state)
+        return {"ok": True, "profile": redact_tls_profile(updated, ref_count=refs.get(updated.id, 0))}
+
+    @router.post("/api/relay/tls-profiles/{profile_id}/regenerate")
+    async def regenerate_tls_profile(profile_id: str):
+        state = _state()
+        profile = next((item for item in state.tls_profiles if item.id == profile_id), None)
+        if not profile:
+            raise HTTPException(status_code=404, detail="TLS profile not found")
+        if profile.mode != "self_signed":
+            raise HTTPException(status_code=400, detail="仅自签证书支持重新签发")
+        binary = await ctx.engine_manager.ensure_binary()
+        try:
+            cert_pem, key_pem, fingerprint = await asyncio.to_thread(
+                generate_tls_keypair, binary, profile.domain or "localhost", 120
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"重新签发自签证书失败: {exc}") from exc
+        profile.cert_pem = cert_pem
+        profile.key_pem = key_pem
+        profile.fingerprint_sha256 = fingerprint
+        profile.updated_at = utc_now_iso()
+        await ctx.save_async()
+        refs = _tls_ref_counts(state)
+        return {"ok": True, "profile": redact_tls_profile(profile, ref_count=refs.get(profile.id, 0))}
+
+    @router.delete("/api/relay/tls-profiles/{profile_id}")
+    async def delete_tls_profile(profile_id: str):
+        state = _state()
+        profile = next((item for item in state.tls_profiles if item.id == profile_id), None)
+        if not profile:
+            raise HTTPException(status_code=404, detail="TLS profile not found")
+        refs = _tls_ref_counts(state)
+        if refs.get(profile_id, 0) > 0:
+            raise HTTPException(status_code=409, detail="该证书仍被中转入口引用，请先切换或删除对应入口")
+        state.tls_profiles = [item for item in state.tls_profiles if item.id != profile_id]
+        await ctx.save_async()
+        return {"ok": True}
+
+    # ── Relay Listeners ─────────────────────────────────────────────────────
+
+    @router.get("/api/relay/listeners")
+    async def list_relay_listeners():
+        ctx.refresh_state_from_disk()
+        state = _state()
+        counts = _route_counts(state)
+        tls_by_id = {item.id: item for item in state.tls_profiles}
+        engine_running = ctx.engine_manager.status().running
+
+        def _build() -> list[dict[str, Any]]:
+            items: list[dict[str, Any]] = []
+            for listener in state.relay_listeners:
+                data = redact_relay_listener(
+                    listener,
+                    route_count=counts.get(listener.id, 0),
+                    tls_profile=tls_by_id.get(listener.tls_profile_id),
+                )
+                data["port_status"] = _listener_port_status(listener, engine_running=engine_running)
+                items.append(data)
+            return items
+
+        return {"listeners": await asyncio.to_thread(_build)}
+
+    async def _build_or_update_listener(
+        state: AppState,
+        payload: RelayListenerUpsertRequest,
+        *,
+        existing: RelayListener | None = None,
+    ) -> RelayListener:
+        tls_mode = payload.tls_mode or default_tls_mode_for_protocol(payload.protocol)
+        try:
+            validate_listener_tls_mode(payload.protocol, tls_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if payload.protocol == "shadowsocks" and payload.ss_method not in SUPPORTED_SS_METHODS:
+            raise HTTPException(status_code=400, detail=f"Unsupported Shadowsocks method: {payload.ss_method}")
+
+        if tls_mode == "tls":
+            if not payload.tls_profile_id or not any(p.id == payload.tls_profile_id for p in state.tls_profiles):
+                raise HTTPException(status_code=400, detail="TLS 模式必须选择已配置的 TLS 证书")
+        tls_profile_id = payload.tls_profile_id if tls_mode == "tls" else ""
+
+        await _validate_listener_port_available(
+            state,
+            payload.listen_port,
+            payload.protocol,
+            ignore_listener_id=existing.id if existing else None,
+        )
+
+        forced_single = payload.protocol == "shadowsocks" and not is_ss_2022_method(payload.ss_method)
+        single_user = True if forced_single else bool(payload.single_user)
+        if existing and single_user:
+            route_count = sum(1 for r in state.relay_routes if r.listener_id == existing.id)
+            if route_count > 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail="该入口下当前绑定了多条路由，无法切换为单用户模式或传统 SS 协议",
+                )
+
+        reality_private_key = existing.reality_private_key if existing else ""
+        reality_public_key = existing.reality_public_key if existing else ""
+        reality_short_ids = list(existing.reality_short_ids) if existing else []
+        if payload.protocol == "vless" and tls_mode == "reality":
+            if not reality_private_key or not reality_public_key:
+                binary = await ctx.engine_manager.ensure_binary()
+                try:
+                    reality_private_key, reality_public_key = await asyncio.to_thread(
+                        generate_reality_keypair, binary
+                    )
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"生成 Reality 密钥对失败: {exc}") from exc
+            if not reality_short_ids:
+                reality_short_ids = [generate_short_id()]
+
+        ss_server_password = existing.ss_server_password if existing else ""
+        if payload.protocol == "shadowsocks" and is_ss_2022_method(payload.ss_method) and not single_user:
+            expected_len = len(generate_ss2022_key(payload.ss_method))
+            if not ss_server_password or len(ss_server_password) != expected_len:
+                ss_server_password = generate_ss2022_key(payload.ss_method)
+
+        now = utc_now_iso()
+        return RelayListener(
+            id=existing.id if existing else RelayListener(name=payload.name, protocol=payload.protocol, listen_port=payload.listen_port).id,
+            name=payload.name.strip(),
+            enabled=payload.enabled,
+            protocol=payload.protocol,
+            listen_host=payload.listen_host.strip(),
+            listen_port=payload.listen_port,
+            public_host=payload.public_host.strip(),
+            public_port=payload.public_port,
+            single_user=single_user,
+            tls_mode=tls_mode,  # type: ignore[arg-type]
+            tls_profile_id=tls_profile_id,
+            reality_server_name=payload.reality_server_name.strip() or "www.microsoft.com",
+            reality_handshake_port=payload.reality_handshake_port,
+            reality_private_key=reality_private_key,
+            reality_public_key=reality_public_key,
+            reality_short_ids=reality_short_ids,
+            flow=payload.flow.strip() if payload.protocol == "vless" else "",
+            transport_type=payload.transport_type,
+            ws_path=payload.ws_path.strip() or "/ws",
+            ws_host=payload.ws_host.strip(),
+            grpc_service_name=payload.grpc_service_name.strip() or "grpc",
+            up_mbps=payload.up_mbps,
+            down_mbps=payload.down_mbps,
+            obfs_type=payload.obfs_type,
+            obfs_password=payload.obfs_password,
+            congestion_control=payload.congestion_control,
+            zero_rtt_handshake=payload.zero_rtt_handshake,
+            ss_method=payload.ss_method,
+            ss_server_password=ss_server_password,
+            created_at=existing.created_at if existing else now,
+            updated_at=now,
+        )
+
+    @router.post("/api/relay/listeners")
+    async def create_relay_listener(payload: RelayListenerUpsertRequest):
+        state = _state()
+        listener = await _build_or_update_listener(state, payload)
+        state.relay_listeners.append(listener)
+        await ctx.save_async()
+        tls_by_id = {item.id: item for item in state.tls_profiles}
+        return {
+            "ok": True,
+            "listener": redact_relay_listener(listener, tls_profile=tls_by_id.get(listener.tls_profile_id)),
+        }
+
+    @router.put("/api/relay/listeners/{listener_id}")
+    async def update_relay_listener(listener_id: str, payload: RelayListenerUpsertRequest):
+        state = _state()
+        index = next((i for i, item in enumerate(state.relay_listeners) if item.id == listener_id), None)
+        if index is None:
+            raise HTTPException(status_code=404, detail="Relay listener not found")
+        listener = await _build_or_update_listener(state, payload, existing=state.relay_listeners[index])
+        state.relay_listeners[index] = listener
+        await ctx.save_async()
+        tls_by_id = {item.id: item for item in state.tls_profiles}
+        counts = _route_counts(state)
+        return {
+            "ok": True,
+            "listener": redact_relay_listener(
+                listener,
+                route_count=counts.get(listener.id, 0),
+                tls_profile=tls_by_id.get(listener.tls_profile_id),
+            ),
+        }
+
+    @router.post("/api/relay/listeners/{listener_id}/keygen")
+    async def keygen_relay_listener(listener_id: str):
+        state = _state()
+        listener = next((item for item in state.relay_listeners if item.id == listener_id), None)
+        if not listener:
+            raise HTTPException(status_code=404, detail="Relay listener not found")
+        if listener.protocol == "vless" and listener.tls_mode == "reality":
+            binary = await ctx.engine_manager.ensure_binary()
+            try:
+                priv, pub = await asyncio.to_thread(generate_reality_keypair, binary)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"重置 Reality 密钥对失败: {exc}") from exc
+            listener.reality_private_key = priv
+            listener.reality_public_key = pub
+            listener.reality_short_ids = [generate_short_id()]
+        elif listener.protocol == "shadowsocks" and is_ss_2022_method(listener.ss_method):
+            listener.ss_server_password = generate_ss2022_key(listener.ss_method)
+        else:
+            raise HTTPException(status_code=400, detail="当前监听协议无需重新生成服务端密钥")
+        listener.updated_at = utc_now_iso()
+        await ctx.save_async()
+        tls_by_id = {item.id: item for item in state.tls_profiles}
+        counts = _route_counts(state)
+        return {
+            "ok": True,
+            "listener": redact_relay_listener(
+                listener,
+                route_count=counts.get(listener.id, 0),
+                tls_profile=tls_by_id.get(listener.tls_profile_id),
+            ),
+        }
+
+    @router.delete("/api/relay/listeners/{listener_id}")
+    async def delete_relay_listener(listener_id: str, cascade: bool = False):
+        state = _state()
+        listener = next((item for item in state.relay_listeners if item.id == listener_id), None)
+        if not listener:
+            raise HTTPException(status_code=404, detail="Relay listener not found")
+        bound = [item for item in state.relay_routes if item.listener_id == listener_id]
+        if bound and not cascade:
+            raise HTTPException(
+                status_code=409,
+                detail=f"该入口下仍有 {len(bound)} 条对外节点路由，请先删除或使用 cascade=true 级联清理",
+            )
+        state.relay_routes = [item for item in state.relay_routes if item.listener_id != listener_id]
+        state.relay_listeners = [item for item in state.relay_listeners if item.id != listener_id]
+        await ctx.save_async()
+        return {"ok": True, "removed_routes": len(bound)}
+
+    # ── Relay Routes ────────────────────────────────────────────────────────
+
+    def _validate_and_build_route(
+        state: AppState,
+        payload: RelayRouteUpsertRequest,
+        *,
+        existing: RelayRoute | None = None,
+    ) -> RelayRoute:
+        listener = next((item for item in state.relay_listeners if item.id == payload.listener_id), None)
+        if not listener:
+            raise HTTPException(status_code=404, detail="关联的中转入口不存在")
+
+        other_routes = [
+            item
+            for item in state.relay_routes
+            if item.listener_id == listener.id and (existing is None or item.id != existing.id)
+        ]
+        if effective_single_user(listener) and other_routes:
+            raise HTTPException(
+                status_code=409,
+                detail="该入口为单用户模式或传统 Shadowsocks 协议，最多仅支持绑定 1 条节点路由；如需单端口复用多出口，请新建 VLESS/Hy2/TUIC/AnyTLS/SS-2022 入口",
+            )
+
+        node_by_tag = {item.tag: item for item in state.nodes}
+        pool_by_id = {item.id: item for item in state.pools}
+        target_node_tag = payload.target_node_tag.strip()
+        target_pool_id = payload.target_pool_id.strip()
+        selector_tags = [tag for tag in payload.selector_node_tags if tag]
+        selector_include_direct = bool(payload.selector_include_direct)
+        selector_default_tag = payload.selector_default_tag.strip()
+
+        if payload.target_type == "direct":
+            target_node_tag = ""
+            target_pool_id = ""
+            selector_tags = []
+            selector_include_direct = False
+            selector_default_tag = ""
+        elif payload.target_type == "node":
+            if target_node_tag not in node_by_tag:
+                raise HTTPException(status_code=400, detail="请选择有效的出口节点")
+            target_pool_id = ""
+            selector_tags = []
+            selector_include_direct = False
+            selector_default_tag = ""
+        elif payload.target_type == "pool":
+            if not ctx.pool_router.available():
+                raise HTTPException(status_code=409, detail="Pool Router 未就绪，无法将中转节点绑定到节点池")
+            pool = pool_by_id.get(target_pool_id)
+            if not pool:
+                raise HTTPException(status_code=400, detail="请选择有效的节点池")
+            if not pool.enabled:
+                raise HTTPException(status_code=409, detail=f"节点池「{pool.name}」未启用，请先启用节点池")
+            target_node_tag = ""
+            selector_tags = []
+            selector_include_direct = False
+            selector_default_tag = ""
+        elif payload.target_type == "selector":
+            deduped_tags: list[str] = []
+            for tag in selector_tags:
+                if tag not in node_by_tag:
+                    raise HTTPException(status_code=400, detail=f"热切换候选节点不存在: {tag}")
+                if tag not in deduped_tags:
+                    deduped_tags.append(tag)
+            selector_tags = deduped_tags
+            candidates = (["direct"] if selector_include_direct else []) + selector_tags
+            if not candidates:
+                raise HTTPException(status_code=400, detail="热切换组至少需要包含 1 个候选出口")
+            if selector_default_tag not in candidates:
+                selector_default_tag = candidates[0]
+            target_node_tag = ""
+            target_pool_id = ""
+
+        route_id = existing.id if existing else RelayRoute(name=payload.name, listener_id=listener.id).id
+        auth_user = (existing.auth_user if existing and existing.auth_user else f"u_{route_id}")
+        route_uuid = (payload.uuid or "").strip() or (existing.uuid if existing else "") or str(uuid.uuid4())
+        route_password = (payload.password or "").strip() or (existing.password if existing else "")
+        if listener.protocol == "shadowsocks" and is_ss_2022_method(listener.ss_method) and not effective_single_user(listener):
+            expected_len = len(generate_ss2022_key(listener.ss_method))
+            if not route_password or len(route_password) != expected_len:
+                route_password = generate_ss2022_key(listener.ss_method)
+        elif not route_password:
+            route_password = secrets.token_urlsafe(12)
+
+        now = utc_now_iso()
+        return RelayRoute(
+            id=route_id,
+            name=payload.name.strip(),
+            enabled=payload.enabled,
+            listener_id=listener.id,
+            auth_user=auth_user,
+            uuid=route_uuid,
+            password=route_password,
+            target_type=payload.target_type,
+            target_node_tag=target_node_tag,
+            target_pool_id=target_pool_id,
+            selector_node_tags=selector_tags,
+            selector_include_direct=selector_include_direct,
+            selector_default_tag=selector_default_tag,
+            remark=payload.remark.strip(),
+            created_at=existing.created_at if existing else now,
+            updated_at=now,
+        )
+
+    @router.get("/api/relay/routes")
+    async def list_relay_routes(request: Request):
+        ctx.refresh_state_from_disk()
+        state = _state()
+        return {"routes": [_enrich_route(route, state, request) for route in state.relay_routes]}
+
+    @router.post("/api/relay/routes")
+    async def create_relay_route(payload: RelayRouteUpsertRequest, request: Request):
+        state = _state()
+        route = _validate_and_build_route(state, payload)
+        state.relay_routes.append(route)
+        await ctx.save_async()
+        return {"ok": True, "route": _enrich_route(route, state, request)}
+
+    @router.put("/api/relay/routes/{route_id}")
+    async def update_relay_route(route_id: str, payload: RelayRouteUpsertRequest, request: Request):
+        state = _state()
+        index = next((i for i, item in enumerate(state.relay_routes) if item.id == route_id), None)
+        if index is None:
+            raise HTTPException(status_code=404, detail="Relay route not found")
+        route = _validate_and_build_route(state, payload, existing=state.relay_routes[index])
+        state.relay_routes[index] = route
+        await ctx.save_async()
+        return {"ok": True, "route": _enrich_route(route, state, request)}
+
+    @router.delete("/api/relay/routes/{route_id}")
+    async def delete_relay_route(route_id: str):
+        state = _state()
+        before = len(state.relay_routes)
+        state.relay_routes = [item for item in state.relay_routes if item.id != route_id]
+        if len(state.relay_routes) == before:
+            raise HTTPException(status_code=404, detail="Relay route not found")
+        await ctx.save_async()
+        return {"ok": True}
+
+    @router.post("/api/relay/routes/{route_id}/switch-exit")
+    async def switch_relay_route_exit(route_id: str, payload: RelaySwitchExitRequest, request: Request):
+        state = _state()
+        route = next((item for item in state.relay_routes if item.id == route_id), None)
+        if not route:
+            raise HTTPException(status_code=404, detail="Relay route not found")
+        if route.target_type != "selector":
+            raise HTTPException(status_code=400, detail="仅 selector 热切换组类型节点支持热切换出口")
+        candidates = (["direct"] if route.selector_include_direct else []) + list(route.selector_node_tags)
+        if payload.target_tag not in candidates:
+            raise HTTPException(status_code=400, detail=f"无效的候选出口标签: {payload.target_tag}")
+
+        switched_live = False
+        if ctx.engine_manager.status().running and route.enabled:
+            clash_addr = current_clash_api_addr()
+            url = f"http://{clash_addr}/proxies/relay-sel-{route.id}"
+            try:
+                async with httpx.AsyncClient(timeout=5, proxy=None) as client:
+                    resp = await client.put(url, json={"name": payload.target_tag})
+                if resp.status_code == 404:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="运行中的引擎尚未包含该热切换组，请先点击「应用并重载引擎」",
+                    )
+                if resp.status_code >= 400:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Clash API 热切换失败 ({resp.status_code}): {resp.text}",
+                    )
+                switched_live = True
+            except httpx.HTTPError as exc:
+                raise HTTPException(status_code=502, detail=f"无法连接 Clash API ({clash_addr}): {exc}") from exc
+
+        route.selector_default_tag = payload.target_tag
+        route.updated_at = utc_now_iso()
+        await ctx.save_async()
+        return {
+            "ok": True,
+            "switched_live": switched_live,
+            "route": _enrich_route(route, state, request),
+        }
+
+    @router.post("/api/relay/routes/{route_id}/check-exit")
+    async def check_relay_route_exit(route_id: str):
+        state = _state()
+        route = next((item for item in state.relay_routes if item.id == route_id), None)
+        if not route:
+            raise HTTPException(status_code=404, detail="Relay route not found")
+        listener = next((item for item in state.relay_listeners if item.id == route.listener_id), None)
+        if not listener:
+            raise HTTPException(status_code=404, detail="Relay listener not found")
+        if not ctx.engine_manager.status().running:
+            raise HTTPException(status_code=409, detail="请先应用并启动中转引擎，再执行端到端出口验真")
+        if ctx.node_test_running() or ctx.test_job_lock.locked():
+            raise HTTPException(status_code=409, detail="测速任务正在运行中，请稍后再执行端到端验真")
+
+        tls_by_id = {item.id: item for item in state.tls_profiles}
+        tls_profile = tls_by_id.get(listener.tls_profile_id)
+        local_host = (
+            listener.listen_host.strip()
+            if listener.listen_host.strip() not in {"", "0.0.0.0", "::", "*"}
+            else "127.0.0.1"
+        )
+        client_outbound = build_relay_singbox_outbound(
+            route,
+            listener,
+            tls_profile=tls_profile,
+            connect_host=local_host,
+        )
+        client_outbound["tag"] = f"relay-verify-{route.id}"
+        client_outbound["server"] = local_host
+        client_outbound["server_port"] = listener.listen_port
+        if isinstance(client_outbound.get("tls"), dict) and listener.tls_mode == "tls":
+            # Verify against local bound port safely regardless of external DNS / self-signed cert.
+            client_outbound["tls"]["insecure"] = True
+        probe_node = ProxyNode(
+            tag=client_outbound["tag"],
+            name=route.name,
+            type=str(client_outbound["type"]),
+            server=local_host,
+            server_port=listener.listen_port,
+            outbound=client_outbound,
+        )
+        async with ctx.test_job_lock:
+            results = await test_nodes_with_temporary_engine(
+                [probe_node],
+                include_exit_ip=True,
+            )
+        result = results.get(probe_node.tag)
+        if not result:
+            return {"ok": False, "alive": False, "error": "未获得端到端测试结果"}
+        geoip = await ctx.enrich_geoip_now(result.exit_ip) if result.exit_ip else None
+        return {
+            "ok": bool(result.alive),
+            "alive": bool(result.alive),
+            "delay": result.delay,
+            "exit_ip": result.exit_ip,
+            "geoip": geoip,
+            "error": result.error,
+        }
+
+    @router.get("/api/relay/routes/{route_id}/export")
+    async def export_relay_route(route_id: str, request: Request):
+        ctx.refresh_state_from_disk()
+        state = _state()
+        route = next((item for item in state.relay_routes if item.id == route_id), None)
+        if not route:
+            raise HTTPException(status_code=404, detail="Relay route not found")
+        listener = next((item for item in state.relay_listeners if item.id == route.listener_id), None)
+        if not listener:
+            raise HTTPException(status_code=404, detail="Relay listener not found")
+        tls_profile = next((item for item in state.tls_profiles if item.id == listener.tls_profile_id), None)
+        connect_host = ctx.proxy_connect_host(request)
+        return {
+            "uri": build_relay_share_uri(route, listener, tls_profile=tls_profile, connect_host=connect_host),
+            "clash_proxy": build_relay_clash_proxy(route, listener, tls_profile=tls_profile, connect_host=connect_host),
+            "singbox_outbound": build_relay_singbox_outbound(route, listener, tls_profile=tls_profile, connect_host=connect_host),
+            "host": resolve_listener_public_host(listener, tls_profile, connect_host),
+            "port": resolve_listener_public_port(listener),
+        }
+
+    # ── Apply & Subscription ────────────────────────────────────────────────
+
+    @router.post("/api/relay/apply")
+    async def apply_relay_config(request: Request):
+        state = _state()
+        if not ctx.runtime_ports():
+            await ctx.pool_router.stop()
+            await ctx.engine_manager.stop()
+            ctx.clear_runtime_port_caches(expected_ports=[])
+            return {"ok": True, "engine_stopped": True, "engine": ctx.engine_status_payload(request)}
+        if ctx.node_test_running():
+            raise HTTPException(status_code=409, detail="A node test is running. Wait for it to finish before applying relay config.")
+        try:
+            config_written, router_written = await ctx.restart_runtime()
+            return {
+                "ok": True,
+                "engine": ctx.engine_status_payload(request),
+                "config_written": config_written,
+                "router_config_written": router_written,
+            }
+        except (ConfigError, EngineError, PoolRouterError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/relay/subscription-info")
+    async def get_relay_subscription_info(request: Request):
+        ctx.refresh_state_from_disk()
+        state = _state()
+        token = await _ensure_subscription_token(state)
+        scheme = request.url.scheme or "http"
+        host = request.headers.get("host") or f"{ctx.proxy_connect_host(request)}:9000"
+        base = f"{scheme}://{host}/api/relay/subscribe/{token}"
+        return {
+            "token": token,
+            "urls": {
+                "base64": f"{base}?format=base64",
+                "clash": f"{base}?format=clash",
+                "singbox": f"{base}?format=singbox",
+            },
+        }
+
+    @router.post("/api/relay/subscription-token/rotate")
+    async def rotate_relay_subscription_token(request: Request):
+        state = _state()
+        state.relay_subscription_token = secrets.token_urlsafe(24)
+        await ctx.save_async()
+        return await get_relay_subscription_info(request)
+
+    @router.get("/api/relay/subscribe/{token}")
+    async def pull_relay_subscription(token: str, request: Request, format: str | None = None):
+        ctx.refresh_state_from_disk()
+        state = _state()
+        expected = state.relay_subscription_token or ""
+        if not expected or not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+            raise HTTPException(status_code=403, detail="Invalid subscription token")
+        chosen_fmt = (format or "").strip().lower()
+        if not chosen_fmt:
+            ua = (request.headers.get("user-agent") or "").lower()
+            if "clash" in ua or "mihomo" in ua:
+                chosen_fmt = "clash"
+            elif "sing-box" in ua or "sfa" in ua or "sfi" in ua or "sfm" in ua:
+                chosen_fmt = "singbox"
+            else:
+                chosen_fmt = "base64"
+        try:
+            body, media_type = render_relay_subscription(
+                state.relay_routes,
+                state.relay_listeners,
+                state.tls_profiles,
+                connect_host=ctx.proxy_connect_host(request),
+                fmt=chosen_fmt,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if chosen_fmt == "base64":
+            return PlainTextResponse(content=body, media_type=media_type)
+        return Response(content=body, media_type=media_type)
+
+    return router

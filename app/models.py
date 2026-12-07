@@ -107,6 +107,77 @@ class SubscriptionSource(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
+class TlsProfile(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex[:12])
+    name: str = Field(min_length=1, max_length=80)
+    mode: Literal["acme_cloudflare", "self_signed", "custom_files"] = "self_signed"
+    domain: str = ""
+    cloudflare_api_token: str = ""
+    acme_email: str = ""
+    cert_pem: str = ""
+    key_pem: str = ""
+    cert_path: str = ""
+    key_path: str = ""
+    fingerprint_sha256: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class RelayListener(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex[:12])
+    name: str = Field(min_length=1, max_length=80)
+    enabled: bool = True
+    protocol: Literal["vless", "hysteria2", "tuic", "anytls", "shadowsocks", "vmess", "trojan"]
+    listen_host: str = ""
+    listen_port: int = Field(ge=1024, le=65535)
+    public_host: str = ""
+    public_port: int | None = Field(default=None, ge=1, le=65535)
+    single_user: bool = False
+
+    tls_mode: Literal["none", "reality", "tls"] = "reality"
+    tls_profile_id: str = ""
+    reality_server_name: str = "www.microsoft.com"
+    reality_handshake_port: int = Field(default=443, ge=1, le=65535)
+    reality_private_key: str = ""
+    reality_public_key: str = ""
+    reality_short_ids: list[str] = Field(default_factory=list)
+    flow: str = "xtls-rprx-vision"
+
+    transport_type: Literal["tcp", "ws", "grpc"] = "tcp"
+    ws_path: str = "/ws"
+    ws_host: str = ""
+    grpc_service_name: str = "grpc"
+    up_mbps: int = Field(default=100, ge=0, le=100_000)
+    down_mbps: int = Field(default=200, ge=0, le=100_000)
+    obfs_type: Literal["none", "salamander"] = "none"
+    obfs_password: str = ""
+    congestion_control: Literal["bbr", "cubic", "new_reno"] = "bbr"
+    zero_rtt_handshake: bool = False
+    ss_method: str = "2022-blake3-aes-128-gcm"
+    ss_server_password: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class RelayRoute(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex[:12])
+    name: str = Field(min_length=1, max_length=80)
+    enabled: bool = True
+    listener_id: str
+    auth_user: str = ""
+    uuid: str = ""
+    password: str = ""
+    target_type: Literal["direct", "node", "pool", "selector"] = "direct"
+    target_node_tag: str = ""
+    target_pool_id: str = ""
+    selector_node_tags: list[str] = Field(default_factory=list)
+    selector_include_direct: bool = False
+    selector_default_tag: str = ""
+    remark: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
 class AppState(BaseModel):
     version: int = 1
     updated_at: str = Field(default_factory=utc_now_iso)
@@ -124,6 +195,10 @@ class AppState(BaseModel):
     exit_ip_cache: dict[str, ExitIpCache] = Field(default_factory=dict)
     geoip_cache: dict[str, GeoIpResult] = Field(default_factory=dict)
     local_proxy_check_results: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    tls_profiles: list[TlsProfile] = Field(default_factory=list)
+    relay_listeners: list[RelayListener] = Field(default_factory=list)
+    relay_routes: list[RelayRoute] = Field(default_factory=list)
+    relay_subscription_token: str = ""
 
 
 class ImportDiagnostic(BaseModel):

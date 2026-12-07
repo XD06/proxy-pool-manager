@@ -183,6 +183,7 @@ class EngineManager:
         try:
             completed = subprocess.run(
                 [str(binary), "version"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -551,11 +552,19 @@ class EngineManager:
         ports = _config_listen_ports(config_path)
         if not ports:
             return
+        tcp_ports, udp_ports = _config_protocol_ports(config_path)
+        def _probe_unavailable() -> list[int]:
+            if not tcp_ports and not udp_ports:
+                return _unavailable_ports(ports)
+            busy = set(_unavailable_ports(sorted(tcp_ports)))
+            if udp_ports:
+                busy.update(_unavailable_udp_ports(sorted(udp_ports)))
+            return sorted(busy)
         deadline = time.monotonic() + timeout_seconds
-        unavailable = _unavailable_ports(ports)
+        unavailable = _probe_unavailable()
         while unavailable and time.monotonic() < deadline:
             await asyncio.sleep(0.2)
-            unavailable = _unavailable_ports(ports)
+            unavailable = _probe_unavailable()
         if not unavailable:
             return
         # Some configured ports are still held by a foreign process. Rather than
@@ -583,6 +592,16 @@ class EngineManager:
             len(dropped),
             ", ".join(str(port) for port in dropped),
         )
+
+    def managed_pids(self) -> set[int]:
+        pids: set[int] = set()
+        if self.process and self.process.poll() is None:
+            pids.add(int(self.process.pid))
+        for item in self._orphan_processes:
+            pid = item.get("pid") if isinstance(item, dict) else None
+            if isinstance(pid, int) and pid > 0:
+                pids.add(pid)
+        return pids
 
     def status(self) -> EngineStatus:
         running = self.process is not None and self.process.poll() is None
@@ -667,8 +686,43 @@ def _config_listen_ports(config_path: Path) -> list[int]:
     return sorted(ports)
 
 
+_UDP_ONLY_INBOUND_TYPES = {"hysteria2", "tuic"}
+_DUAL_STACK_INBOUND_TYPES = {"shadowsocks"}
+
+
+def _config_protocol_ports(config_path: Path) -> tuple[set[int], set[int]]:
+    config = _read_config_dict(config_path)
+    tcp_ports: set[int] = set()
+    udp_ports: set[int] = set()
+    for inbound in config.get("inbounds", []) or []:
+        if not isinstance(inbound, dict):
+            continue
+        port = inbound.get("listen_port")
+        if not isinstance(port, int):
+            continue
+        itype = str(inbound.get("type") or "").strip().lower()
+        if itype in _UDP_ONLY_INBOUND_TYPES:
+            udp_ports.add(port)
+        elif itype in _DUAL_STACK_INBOUND_TYPES:
+            tcp_ports.add(port)
+            udp_ports.add(port)
+        else:
+            tcp_ports.add(port)
+    clash_api = (config.get("experimental") or {}).get("clash_api") or {}
+    if isinstance(clash_api, dict):
+        controller = str(clash_api.get("external_controller") or "")
+        match = re.search(r":(\d+)$", controller)
+        if match:
+            tcp_ports.add(int(match.group(1)))
+    return tcp_ports, udp_ports
+
+
 def _unavailable_ports(ports: list[int]) -> list[int]:
     return [port for port in ports if not _can_bind_tcp_port(port)]
+
+
+def _unavailable_udp_ports(ports: list[int]) -> list[int]:
+    return [port for port in ports if not _can_bind_udp_port(port)]
 
 
 def _read_config_dict(config_path: Path) -> dict:
@@ -949,9 +1003,10 @@ def diagnose_bind_failure(
     tcp_info: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Classify why a TCP port cannot be bound (foreign process, draining, or OS reserved)."""
-    info = (tcp_info or {}).get(port)
-    if info is None:
+    if tcp_info is None:
         info = inspect_tcp_ports([port]).get(port, {})
+    else:
+        info = tcp_info.get(port, {})
     listeners = info.get("listening") or []
     if listeners:
         primary = listeners[0]
@@ -999,6 +1054,169 @@ def _can_bind_tcp_port(port: int) -> bool:
     recently closed TIME_WAIT sockets do not falsely fail allocation.
     """
     return _bind_probe_error(port) is None
+
+
+def _inspect_udp_ports_windows(target_ports: set[int]) -> dict[int, dict[str, Any]]:
+    result: dict[int, dict[str, Any]] = {}
+    if not target_ports:
+        return result
+    try:
+        import ctypes.wintypes as wt
+
+        class _UdpRow(ctypes.Structure):
+            _fields_ = [
+                ("dwLocalAddr", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        class _Udp6Row(ctypes.Structure):
+            _fields_ = [
+                ("ucLocalAddr", ctypes.c_ubyte * 16),
+                ("dwLocalScopeId", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+        pid_names: dict[int, str | None] = {}
+        for af, row_cls in ((socket.AF_INET, _UdpRow), (socket.AF_INET6, _Udp6Row)):
+            size = wt.DWORD(0)
+            iphlpapi.GetExtendedUdpTable(None, ctypes.byref(size), False, af, 1, 0)
+            if size.value <= 0:
+                continue
+            buf = (ctypes.c_ubyte * size.value)()
+            if iphlpapi.GetExtendedUdpTable(buf, ctypes.byref(size), False, af, 1, 0) != 0:
+                continue
+            count = ctypes.cast(buf, ctypes.POINTER(wt.DWORD)).contents.value
+            row_size = ctypes.sizeof(row_cls)
+            base = ctypes.addressof(buf) + ctypes.sizeof(wt.DWORD)
+            for idx in range(count):
+                row = row_cls.from_address(base + idx * row_size)
+                port = socket.ntohs(row.dwLocalPort & 0xFFFF)
+                if port not in target_ports:
+                    continue
+                if af == socket.AF_INET:
+                    addr = socket.inet_ntoa(struct.pack("<I", row.dwLocalAddr))
+                else:
+                    addr = socket.inet_ntop(socket.AF_INET6, bytes(row.ucLocalAddr))
+                pid = int(row.dwOwningPid)
+                if pid not in pid_names:
+                    pid_names[pid] = _windows_process_name(pid)
+                entry = result.setdefault(port, {"listening": []})
+                entry["listening"].append({"pid": pid, "process": pid_names[pid], "address": addr})
+    except Exception:
+        return {}
+    return result
+
+
+def _inspect_udp_ports_linux(target_ports: set[int]) -> dict[int, dict[str, Any]]:
+    result: dict[int, dict[str, Any]] = {}
+    if not target_ports:
+        return result
+    for path in ("/proc/net/udp", "/proc/net/udp6"):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                lines = handle.readlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            columns = line.split()
+            if len(columns) < 4 or columns[3].upper() != "07":
+                continue
+            try:
+                port = int(columns[1].rsplit(":", 1)[-1], 16)
+            except ValueError:
+                continue
+            if port not in target_ports:
+                continue
+            entry = result.setdefault(port, {"listening": []})
+            entry["listening"].append({"pid": None, "process": None, "address": columns[1]})
+    return result
+
+
+def inspect_udp_ports(ports: list[int] | set[int] | tuple[int, ...]) -> dict[int, dict[str, Any]]:
+    """Return live bound UDP socket owners for the requested ports."""
+    target_ports = {int(port) for port in ports if 1 <= int(port) <= 65535}
+    if not target_ports:
+        return {}
+    if os.name == "nt":
+        return _inspect_udp_ports_windows(target_ports)
+    return _inspect_udp_ports_linux(target_ports)
+
+
+def _bind_udp_probe_error(port: int) -> int | None:
+    targets = (
+        (socket.AF_INET, "0.0.0.0"),
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET6, "::"),
+        (socket.AF_INET6, "::1"),
+    )
+    for family, host in targets:
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.bind((host, port))
+        except OSError as exc:
+            err_code = getattr(exc, "winerror", None) or exc.errno
+            if family == socket.AF_INET6 and exc.errno in _IPV6_UNSUPPORTED_ERRNOS:
+                continue
+            return int(err_code) if err_code is not None else -1
+    return None
+
+
+def _can_bind_udp_port(port: int) -> bool:
+    return _bind_udp_probe_error(port) is None
+
+
+def listening_udp_ports(
+    ports: list[int] | set[int] | tuple[int, ...],
+    *,
+    allowed_pids: set[int] | None = None,
+) -> list[int]:
+    target = sorted({int(p) for p in ports if 1 <= int(p) <= 65535})
+    if not target:
+        return []
+    info = inspect_udp_ports(target)
+    found: list[int] = []
+    for port in target:
+        listeners = (info.get(port) or {}).get("listening") or []
+        if os.name == "nt" and allowed_pids is not None:
+            if any(item.get("pid") in allowed_pids for item in listeners):
+                found.append(port)
+        elif listeners or not _can_bind_udp_port(port):
+            found.append(port)
+    return found
+
+
+def diagnose_udp_bind_failure(
+    port: int,
+    udp_info: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if udp_info is None:
+        info = inspect_udp_ports([port]).get(port, {})
+    else:
+        info = udp_info.get(port, {})
+    listeners = info.get("listening") or []
+    if listeners:
+        primary = listeners[0]
+        pid = primary.get("pid")
+        process = primary.get("process")
+        if process and pid:
+            label = f"UDP 被 {process} (PID {pid}) 占用"
+        elif pid:
+            label = f"UDP 被其他程序占用 (PID {pid})"
+        else:
+            label = "UDP 已被其他程序占用"
+        extra: dict[str, Any] = {}
+        if pid:
+            extra["owner_pid"] = pid
+        if process:
+            extra["owner_process"] = process
+        return {"available": False, "reason": "busy", "label": label, **extra}
+    err_code = _bind_udp_probe_error(port)
+    if os.name == "nt" and err_code == 10013:
+        return {"available": False, "reason": "system-reserved", "label": "系统保留 UDP 端口段"}
+    return {"available": False, "reason": "busy", "label": "UDP 端口不可绑定"}
 
 
 def _stderr_log_path(config_path: Path) -> Path:

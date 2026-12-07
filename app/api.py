@@ -23,9 +23,19 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger("proxy_pool_manager")
 
-from .engine import EngineError, EngineManager, _can_bind_tcp_port, diagnose_bind_failure, inspect_tcp_ports
+from .engine import (
+    EngineError,
+    EngineManager,
+    _can_bind_tcp_port,
+    _can_bind_udp_port,
+    diagnose_bind_failure,
+    inspect_tcp_ports,
+    listening_udp_ports,
+)
 from .jobs import JobManager
+from .relay import listener_uses_tcp, listener_uses_udp
 from .routes.auth import AUTH_SESSION_TTL_SECONDS, AuthContext, create_auth_router
+from .routes.relay import RelayContext, create_relay_router
 from .generator import ConfigError, generate_config, generate_pool_router_config
 from .geoip import geoip_compact_summary, geoip_summary, lookup_geoip, prune_expired_geoip
 from .models import (
@@ -36,6 +46,7 @@ from .models import (
     PoolMember,
     PortMapping,
     ProxyPool,
+    RelayListener,
     SubscriptionSource,
     utc_now_iso,
 )
@@ -149,6 +160,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     # scan on the event loop (that freezes the web UI after many mappings).
     listening_ports_cache: dict[str, object] = {
         "ports": set(),
+        "udp_ports": set(),
         "expected": [],
         "checked_at": None,
     }
@@ -263,6 +275,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         path = request.url.path
         public = (
             path.startswith("/static/")
+            or path.startswith("/api/relay/subscribe/")
             or path in {"/", "/api/auth/status", "/api/auth/login", "/favicon.ico"}
         )
         if not public and not is_authenticated(request):
@@ -663,11 +676,55 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     def mapped_ports() -> list[int]:
         return sorted(int(port) for port in app_state.port_mappings)
 
-    def runtime_ports() -> list[int]:
+    def active_relay_listeners() -> list[RelayListener]:
+        active_listener_ids = {route.listener_id for route in app_state.relay_routes if route.enabled}
+        return [
+            listener
+            for listener in app_state.relay_listeners
+            if listener.enabled and listener.id in active_listener_ids
+        ]
+
+    def relay_tcp_ports() -> list[int]:
+        return sorted(listener.listen_port for listener in active_relay_listeners() if listener_uses_tcp(listener))
+
+    def relay_udp_ports() -> list[int]:
+        return sorted(listener.listen_port for listener in active_relay_listeners() if listener_uses_udp(listener))
+
+    def relay_ports() -> list[int]:
+        return sorted(listener.listen_port for listener in active_relay_listeners())
+
+    def router_expected_ports() -> list[int]:
         return sorted({*mapped_ports(), *(pool.listen_port for pool in app_state.pools if pool.enabled)})
+
+    def runtime_ports() -> list[int]:
+        return sorted({*router_expected_ports(), *relay_ports()})
 
     def router_mode() -> bool:
         return pool_router.available()
+
+    _sing_box_version_cache: dict[str, object] = {"mtime": None, "version": None}
+
+    def cached_sing_box_version() -> str | None:
+        binary_fn = getattr(engine_manager, "binary_path", None)
+        version_fn = getattr(engine_manager, "_binary_version", None)
+        if not callable(binary_fn) or not callable(version_fn):
+            return None
+        binary = binary_fn()
+        if not binary or not binary.exists():
+            return None
+        try:
+            mtime = binary.stat().st_mtime_ns
+        except OSError:
+            return None
+        if _sing_box_version_cache["mtime"] == mtime:
+            return _sing_box_version_cache["version"]  # type: ignore[return-value]
+        try:
+            ver = version_fn(binary)
+        except EngineError:
+            ver = None
+        _sing_box_version_cache["mtime"] = mtime
+        _sing_box_version_cache["version"] = ver
+        return ver
 
     def write_runtime_configs() -> tuple[bool, bool]:
         use_router = router_mode()
@@ -675,12 +732,16 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             app_state.nodes,
             app_state.port_mappings,
             pools=app_state.pools,
+            tls_profiles=app_state.tls_profiles,
+            relay_listeners=app_state.relay_listeners,
+            relay_routes=app_state.relay_routes,
+            sing_box_version=cached_sing_box_version(),
             router_mode=use_router,
             include_clash_api=include_clash_api_for_next_start(),
         )
         config_written = _write_json_if_changed(SING_BOX_CONFIG_PATH, config)
         router_written = False
-        if use_router:
+        if use_router and router_expected_ports():
             router_written = _write_json_if_changed(
                 POOL_ROUTER_CONFIG_PATH,
                 generate_pool_router_config(
@@ -691,6 +752,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                         for tag, result in app_state.latency_cache.items()
                         if not result.alive
                     },
+                    extra_reserved_ports={listener.listen_port for listener in app_state.relay_listeners},
                 ),
             )
         return config_written, router_written
@@ -704,7 +766,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             config_written, router_written = write_runtime_configs()
             await pool_router.stop()
             await engine_manager.start(SING_BOX_CONFIG_PATH)
-            if router_mode():
+            if router_mode() and router_expected_ports():
                 await pool_router.start(POOL_ROUTER_CONFIG_PATH)
                 await refresh_router_listener_ports()
             await wait_for_runtime_ports()
@@ -763,56 +825,93 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         payload = engine_manager.status().model_dump()
         payload["runtime_checked_at"] = getattr(engine_manager, "runtime_checked_at", None)
         expected = runtime_ports()
+        router_expected = router_expected_ports()
+        r_tcp = relay_tcp_ports()
+        r_udp = relay_udp_ports()
+        r_all = relay_ports()
         config_ports = [] if not expected and not payload["running"] else configured_ports()
         router = pool_router.payload()
+        cached_udp = listening_ports_cache.get("udp_ports") or set()
+        if not isinstance(cached_udp, set):
+            cached_udp = set(cached_udp)  # type: ignore[arg-type]
+        listening_udp = sorted(set(r_udp) & cached_udp) if payload["running"] else []
+        missing_udp = sorted(set(r_udp) - set(listening_udp))
+
         if payload["running"] and router["running"]:
-            listening = sorted(set(expected) & router_listener_ports)
-        elif payload["running"] and router_mode():
-            # Router mode with the router down: no public port is served, even
-            # when a foreign process answers on one of them (a blind connect
-            # probe once counted iCloud on 8081 as "1/314 listening").
-            listening = []
+            relay_listening = set(cached_listening_ports(r_tcp)) | set(listening_udp)
+            listening = sorted((set(router_expected) & router_listener_ports) | relay_listening)
+        elif payload["running"] and router_mode() and router_expected:
+            # Router mode with router expected & down: router ports aren"t served;
+            # Relay ports bound directly by sing-box are still reported from cache.
+            relay_listening = set(cached_listening_ports(r_tcp)) | set(listening_udp)
+            listening = sorted(relay_listening)
         elif payload["running"]:
             # Never scan sockets on the request path; the runtime loop refreshes
             # listening_ports_cache every few seconds.
             listening = cached_listening_ports(expected)
         else:
             listening = []
+
+        config_relay_ports = sorted(set(config_ports) & ({l.listen_port for l in app_state.relay_listeners} | set(r_all)))
+        relay_matches = config_relay_ports == r_all
+        if router_mode() and router_expected:
+            config_matches = bool(router["running"]) and relay_matches
+        else:
+            config_matches = config_ports == expected
+
         payload["expected_ports"] = expected
         payload["config_ports"] = config_ports
-        payload["config_matches_state"] = bool(router_mode() and router["running"]) or config_ports == expected
+        payload["config_matches_state"] = config_matches
         payload["listening_ports"] = listening
         payload["missing_ports"] = sorted(set(expected) - set(listening))
         payload["expected_count"] = len(expected)
         payload["listening_count"] = len(listening)
-        payload["ready"] = bool(payload["running"]) and len(listening) == len(expected)
+        payload["ready"] = bool(payload["running"]) and len(listening) == len(expected) and not missing_udp
         payload["listening_checked_at"] = listening_ports_cache.get("checked_at")
         payload["failed_listeners"] = router_failed_listeners if (router_mode() and router["running"]) else []
         payload["proxy_listen_host"] = current_proxy_listen_host()
         payload["proxy_public_host"] = current_proxy_public_host()
         payload["proxy_connect_host"] = proxy_connect_host(request)
         payload["pool_router"] = router
+        payload["relay_listener_count"] = len(app_state.relay_listeners)
+        payload["relay_route_count"] = len(app_state.relay_routes)
+        payload["expected_udp_ports"] = r_udp
+        payload["listening_udp_ports"] = listening_udp
+        payload["missing_udp_ports"] = missing_udp
         return payload
 
     async def refresh_listening_ports_cache() -> list[int]:
-        """Probe expected ports off the event loop and publish to the cache."""
+        """Probe expected TCP and UDP ports off the event loop and publish to cache."""
         expected = runtime_ports()
         if not expected or not engine_manager.status().running:
             listening_ports_cache["ports"] = set()
+            listening_ports_cache["udp_ports"] = set()
             listening_ports_cache["expected"] = expected
             listening_ports_cache["checked_at"] = time.time()
             return []
-        if router_mode():
-            if pool_router.payload()["running"]:
-                await refresh_router_listener_ports()
-                listening = set(expected) & router_listener_ports
+        router_expected = router_expected_ports()
+        r_tcp = relay_tcp_ports()
+        r_udp = relay_udp_ports()
+
+        listening: set[int] = set()
+        if router_expected:
+            if router_mode():
+                if pool_router.payload()["running"]:
+                    await refresh_router_listener_ports()
+                    listening.update(set(router_expected) & router_listener_ports)
             else:
-                # Router down: a blind connect probe would attribute foreign
-                # listeners on our public ports to this project.
-                listening = set()
-        else:
-            listening = set(await asyncio.to_thread(_listening_local_ports, expected))
+                listening.update(await asyncio.to_thread(_listening_local_ports, router_expected))
+        if r_tcp:
+            listening.update(await asyncio.to_thread(_listening_local_ports, r_tcp))
+        udp_listening: set[int] = set()
+        if r_udp:
+            pids_fn = getattr(engine_manager, "managed_pids", None)
+            pids = (pids_fn() or None) if callable(pids_fn) else None
+            udp_listening.update(await asyncio.to_thread(listening_udp_ports, r_udp, allowed_pids=pids))
+            listening.update(udp_listening)
+
         listening_ports_cache["ports"] = listening
+        listening_ports_cache["udp_ports"] = udp_listening
         listening_ports_cache["expected"] = list(expected)
         listening_ports_cache["checked_at"] = time.time()
         return sorted(listening)
@@ -901,12 +1000,21 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             return {"available": False, "reason": reason, "label": label}
         if pool_by_port is None:
             pool_by_port = {pool.listen_port: pool for pool in app_state.pools}
+        relay_by_port = {item.listen_port: item for item in app_state.relay_listeners}
         if port in pool_by_port:
             pool = pool_by_port[port]
             return {
                 "available": False,
                 "reason": "project-pool",
                 "label": f"已被节点池「{pool.name}」占用",
+            }
+        relay_by_port = {item.listen_port: item for item in app_state.relay_listeners}
+        if port in relay_by_port:
+            listener = relay_by_port[port]
+            return {
+                "available": False,
+                "reason": "project-relay",
+                "label": f"已被中转监听「{listener.name}」占用",
             }
         if engine_running is None:
             engine_running = engine_manager.status().running
@@ -1000,6 +1108,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         mapped_set = set(mapped_ports())
         active_mapped = mapped_set - ignored
         pool_by_port = {pool.listen_port: pool for pool in app_state.pools}
+        relay_by_port = {item.listen_port: item for item in app_state.relay_listeners}
         reserved = reserved_ports()
         engine_running = engine_manager.status().running
         if not engine_running:
@@ -1033,6 +1142,14 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                     "available": False,
                     "reason": "project-pool",
                     "label": f"已被节点池「{pool_by_port[port].name}」占用",
+                }
+                port += 1
+                continue
+            if port in relay_by_port:
+                skipped[str(port)] = {
+                    "available": False,
+                    "reason": "project-relay",
+                    "label": f"已被中转监听「{relay_by_port[port].name}」占用",
                 }
                 port += 1
                 continue
@@ -1089,6 +1206,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         router_listener_ports = set()
         router_failed_listeners = []
         listening_ports_cache["ports"] = set()
+        listening_ports_cache["udp_ports"] = set()
         listening_ports_cache["expected"] = (
             list(expected_ports) if expected_ports is not None else runtime_ports()
         )
@@ -1111,19 +1229,32 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         expected = runtime_ports()
         if not expected:
             return
+        router_expected = router_expected_ports()
+        r_tcp = relay_tcp_ports()
+        r_udp = relay_udp_ports()
         deadline = asyncio.get_running_loop().time() + timeout_seconds
         while asyncio.get_running_loop().time() < deadline:
-            if pool_router.payload()["running"]:
-                await refresh_router_listener_ports()
-                listening = sorted(set(expected) & router_listener_ports)
-            elif router_mode():
-                listening = []
-            else:
-                listening = await asyncio.to_thread(_listening_local_ports, expected)
+            listening: set[int] = set()
+            if router_expected:
+                if router_mode():
+                    if pool_router.payload()["running"]:
+                        await refresh_router_listener_ports()
+                        listening.update(set(router_expected) & router_listener_ports)
+                else:
+                    listening.update(await asyncio.to_thread(_listening_local_ports, router_expected))
+            if r_tcp:
+                listening.update(await asyncio.to_thread(_listening_local_ports, r_tcp))
+            udp_listening: set[int] = set()
+            if r_udp:
+                pids_fn = getattr(engine_manager, "managed_pids", None)
+                pids = (pids_fn() or None) if callable(pids_fn) else None
+                udp_listening.update(await asyncio.to_thread(listening_udp_ports, r_udp, allowed_pids=pids))
+                listening.update(udp_listening)
             listening_ports_cache["ports"] = set(listening)
+            listening_ports_cache["udp_ports"] = set(udp_listening)
             listening_ports_cache["expected"] = list(expected)
             listening_ports_cache["checked_at"] = time.time()
-            if len(listening) == len(expected):
+            if len(listening) == len(expected) and len(udp_listening) == len(r_udp):
                 return
             await asyncio.sleep(0.2)
 
@@ -1376,6 +1507,29 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         session_ttl_seconds=AUTH_SESSION_TTL_SECONDS,
     )
     app.include_router(create_auth_router(auth_ctx))
+    relay_ctx = RelayContext(
+        get_state=lambda: app_state,
+        refresh_state_from_disk=refresh_state_from_disk,
+        save_async=save_async,
+        engine_manager=engine_manager,
+        pool_router=pool_router,
+        traffic_store=traffic_store,
+        reserved_ports=reserved_ports,
+        mapped_ports=mapped_ports,
+        proxy_connect_host=proxy_connect_host,
+        node_test_running=node_test_running,
+        test_job_lock=test_job_lock,
+        restart_runtime=restart_runtime,
+        engine_status_payload=engine_status_payload,
+        wait_for_ports_released=wait_for_ports_released,
+        clear_runtime_port_caches=clear_runtime_port_caches,
+        can_bind_tcp=lambda p: _can_bind_tcp_port(p),
+        can_bind_udp=lambda p: _can_bind_udp_port(p),
+        runtime_ports=runtime_ports,
+        geoip_payload_with_summaries=geoip_payload_with_summaries,
+        enrich_geoip_now=enrich_geoip_now,
+    )
+    app.include_router(create_relay_router(relay_ctx))
 
     @app.get("/api/status")
     async def status(request: Request):
@@ -1536,7 +1690,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     @app.post("/api/import")
     async def api_import(payload: ImportRequest):
         try:
-            result = await import_nodes(url=payload.url, text=payload.text)
+            result = await import_nodes(url=payload.url, text=payload.text, raw_proxy_protocol=payload.raw_proxy_protocol)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if result.count == 0:
@@ -1711,6 +1865,21 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             if not any(member.enabled and not member.draining for member in pool.members):
                 pool.enabled = False
                 pool.updated_at = utc_now_iso()
+        for route in app_state.relay_routes:
+            if route.target_type == "node" and route.target_node_tag in remove_tags:
+                route.target_node_tag = ""
+                route.enabled = False
+                route.updated_at = utc_now_iso()
+            elif route.target_type == "selector":
+                filtered = [t for t in route.selector_node_tags if t not in remove_tags]
+                if len(filtered) != len(route.selector_node_tags):
+                    route.selector_node_tags = filtered
+                    candidates = (["direct"] if route.selector_include_direct else []) + filtered
+                    if route.selector_default_tag not in candidates:
+                        route.selector_default_tag = candidates[0] if candidates else ""
+                    if not candidates:
+                        route.enabled = False
+                    route.updated_at = utc_now_iso()
         for group in app_state.node_groups:
             group.node_tags = [tag for tag in group.node_tags if tag not in remove_tags]
             group.updated_at = utc_now_iso()
@@ -2088,12 +2257,16 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         previous_mappings = app_state.port_mappings
         reserved = reserved_ports()
         pool_by_port = {pool.listen_port: pool for pool in app_state.pools}
+        relay_by_port = {item.listen_port: item for item in app_state.relay_listeners}
         unavailable: list[str] = []
         tcp_info: dict[int, dict] | None = None
         for port_text in mappings:
             port = int(port_text)
             if port in pool_by_port:
                 unavailable.append(f"{port}（已被节点池「{pool_by_port[port].name}」占用）")
+                continue
+            if port in relay_by_port:
+                unavailable.append(f"{port}（已被中转监听「{relay_by_port[port].name}」占用）")
                 continue
             if port_text in previous_mappings:
                 continue
@@ -2204,6 +2377,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             raise HTTPException(status_code=400, detail="An enabled pool requires at least one active member")
         occupied = {int(port) for port in app_state.port_mappings}
         occupied.update(pool.listen_port for pool in app_state.pools if pool.id != pool_id)
+        occupied.update(listener.listen_port for listener in app_state.relay_listeners)
         if payload.listen_port in occupied:
             raise HTTPException(status_code=409, detail=f"Port {payload.listen_port} is already assigned")
         reserved = reserved_ports()
@@ -2282,6 +2456,8 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             raise HTTPException(status_code=400, detail="An enabled pool requires at least one active member")
         if pool.enabled == payload.enabled:
             return {"ok": True, "pool": pool_payload(pool, request)}
+        if not payload.enabled and any(r.enabled and r.target_type == "pool" and r.target_pool_id == pool_id for r in app_state.relay_routes):
+            raise HTTPException(status_code=409, detail="仍有启用的中转节点路由使用该节点池，请先停用或切换对应中转节点")
         pool.enabled = payload.enabled
         pool.updated_at = utc_now_iso()
         await save_async()
@@ -2333,6 +2509,8 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         pool = next((item for item in app_state.pools if item.id == pool_id), None)
         if not pool:
             raise HTTPException(status_code=404, detail="Pool not found")
+        if any(r.enabled and r.target_type == "pool" and r.target_pool_id == pool_id for r in app_state.relay_routes):
+            raise HTTPException(status_code=409, detail="仍有启用的中转节点路由使用该节点池，请先解绑对应中转节点")
         app_state.pools = [item for item in app_state.pools if item.id != pool_id]
         await save_async()
         try:
@@ -2428,6 +2606,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             checked = {}
             reserved = reserved_ports()
             pool_by_port = {pool.listen_port: pool for pool in app_state.pools}
+            relay_by_port = {item.listen_port: item for item in app_state.relay_listeners}
             ignored = {int(port) for port in payload.ignore_ports}
             engine_running = engine_manager.status().running
             if not engine_running:
@@ -2455,6 +2634,13 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                         "available": False,
                         "reason": "project-pool",
                         "label": f"已被节点池「{pool_by_port[port].name}」占用",
+                    }
+                    continue
+                if port in relay_by_port:
+                    checked[str(port)] = {
+                        "available": False,
+                        "reason": "project-relay",
+                        "label": f"已被中转监听「{relay_by_port[port].name}」占用",
                     }
                     continue
                 if str(port) in app_state.port_mappings:
@@ -2734,7 +2920,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     async def start():
         if not runtime_ports():
             detail = (
-                "No active port mappings or pools configured"
+                "No active port mappings, pools, or relay routes configured"
                 if not app_state.pools
                 else "No active public port: enable a node pool or add a port mapping"
             )

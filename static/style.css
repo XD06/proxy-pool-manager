@@ -2740,6 +2740,7 @@ line-height: 1.3;
 
 .range-switch,
 .entity-switch,
+.assign-subtabs,
 .run-subtabs {
   display: inline-flex;
   gap: 3px;
@@ -2751,6 +2752,7 @@ line-height: 1.3;
 
 .range-switch button,
 .entity-switch button,
+.assign-subtab,
 .run-subtab {
   min-height: 30px;
   border: 0;
@@ -2764,6 +2766,7 @@ line-height: 1.3;
 
 .range-switch button.active,
 .entity-switch button.active,
+.assign-subtab.active,
 .run-subtab.active {
   background: #fff;
   color: var(--ink);
@@ -3374,4 +3377,152 @@ line-height: 1.3;
   .node-health-line > div:first-child { padding-left: 0; }
   .node-health-line .node-health-quality { margin-left: 0; }
   .node-health-line > small { width: 100%; margin-left: 0; }
+}
+
+.assign-subtabs { margin-bottom: 12px; }
+.proto.http { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
+.proto.socks { color: #7c3aed; background: #f5f3ff; border-color: #ddd6fe; }
+.import-raw-row { margin-bottom: 6px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+.relay-workspace { display: grid; gap: 14px; }
+.relay-workspace.hidden { display: none; }
+.relay-status-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--soft);
+}
+.relay-status-strip > div { display: grid; gap: 4px; align-content: center; }
+.relay-status-strip span { color: var(--muted); font-size: 12px; }
+.relay-status-strip strong { font-size: 13px; color: var(--ink); justify-self: start; }
+
+.relay-guide {
+  padding: 12px 14px;
+  border: 1px solid #bfdbfe;
+  border-radius: var(--radius);
+  background: #f8fbff;
+}
+.relay-guide.hidden { display: none; }
+.relay-guide header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.relay-guide ul { margin: 0; padding-left: 18px; display: grid; gap: 5px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+.relay-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+  padding: 14px;
+  box-shadow: var(--shadow-soft);
+  display: grid;
+  gap: 12px;
+}
+.relay-card-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+  list-style: none;
+}
+.relay-card-summary::-webkit-details-marker { display: none; }
+.relay-card-summary > div { display: flex; align-items: center; gap: 10px; }
+.relay-card-body { display: grid; gap: 12px; }
+.relay-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.relay-card-head > div { display: grid; gap: 3px; }
+.relay-card-head .muted { font-size: 12px; }
+
+.relay-tls-list,
+.relay-listener-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 10px;
+}
+.relay-mini-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 11px 12px;
+  display: grid;
+  gap: 8px;
+  background: #fff;
+}
+.relay-mini-card header,
+.relay-mini-card footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.relay-mini-card footer { justify-content: flex-start; }
+.relay-mini-card footer button { min-height: 28px; font-size: 12px; }
+.relay-meta-line { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+
+.relay-editor {
+  border: 1px solid #cfdbea;
+  border-radius: 9px;
+  padding: 14px;
+  background: #fbfdff;
+  display: grid;
+  gap: 12px;
+}
+.relay-editor.hidden { display: none; }
+.relay-editor header { display: flex; justify-content: space-between; align-items: center; }
+.relay-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.relay-form-grid.hidden { display: none; }
+.relay-form-grid label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; font-weight: 700; }
+.relay-form-grid label.wide { grid-column: 1 / -1; }
+.relay-form-grid .check-field { display: flex; min-height: 34px; align-items: center; gap: 6px; color: var(--ink); }
+.relay-selector-config { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.relay-selector-config.hidden { display: none; }
+.relay-selector-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; }
+.relay-selector-candidates { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px; max-height: 220px; overflow: auto; }
+.relay-selector-candidates label { display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; }
+.relay-inline-select { min-width: 170px; max-width: 240px; min-height: 30px; font-size: 12px; }
+
+.relay-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.relay-modal.hidden { display: none; }
+.relay-modal-card {
+  width: min(560px, 100%);
+  max-height: 88dvh;
+  overflow: auto;
+  background: #fff;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+  box-shadow: 0 20px 40px rgba(15, 23, 42, 0.22);
+}
+.relay-modal-card header { display: flex; justify-content: space-between; align-items: center; }
+.relay-modal-body { display: grid; gap: 10px; }
+.relay-qr-wrap { display: flex; justify-content: center; padding: 8px; background: #fff; border: 1px solid var(--line); border-radius: 9px; }
+.relay-code-box { width: 100%; min-height: 82px; font-family: var(--mono); font-size: 12px; resize: vertical; }
+.relay-sub-row { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); }
+.relay-sub-row > div { display: flex; gap: 8px; align-items: center; }
+.relay-sub-row input { flex: 1 1 auto; font-family: var(--mono); font-size: 12px; }
+
+@media (max-width: 680px) {
+  .relay-status-strip { grid-template-columns: 1fr; }
 }
