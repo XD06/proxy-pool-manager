@@ -27,7 +27,7 @@
 
 ## 特性
 
-- **4 Tab 控制台**：监控（流量+事件）/ 节点（导入+测速）/ 分配 / 运行（引擎+节点池），浅色 Toolbench 风格
+- **4 Tab 控制台**：节点（导入+测速+分组）/ 中转与端口（本地端口映射 + VPS 链式中转一键向导）/ 运行（引擎+验真+节点池）/ 监控（流量+事件），原生支持系统浅色/深色主题与统一交互动效
 - **多协议导入**：VLESS / VMess / Shadowsocks / Trojan / Hysteria2 / TUIC / AnyTLS / Clash YAML / Base64 订阅
 - **测速去重**：临时启动 sing-box 验证延迟和出口 IP，同 IP 自动保留最快节点
 - **端口固定映射**：一端口一节点，sing-box `mixed` inbound 同时支持 HTTP + SOCKS5
@@ -60,7 +60,7 @@
 | 运行后端口验证 | ✅ |
 | AI 连通性检测（GPT/Claude/Gemini） | ✅ |
 | HTTP + SOCKS5 混合代理端口 | ✅ |
-| 单元测试 + API smoke + 前端契约测试（2026-09-05 实测 168 项：167 passed，1 failed，见测试节） | ✅ |
+| 单元测试 + API smoke + 前端契约测试（已修复前端引擎开关契约测试；当前共 186 项测试） | ✅ |
 | 流量统计 / 节点池轮询（HTTP + SOCKS5 TCP） | ✅ |
 | SSR / 多订阅合并 / TUN 模式 / 节点池 UDP | ❌ |
 
@@ -263,6 +263,7 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `POST` | `/api/start` | 启动 sing-box |
 | `POST` | `/api/stop` | 停止 sing-box |
 | `GET/POST` | `/api/relay/tls-profiles` | 管理 TLS 证书（自签 / Cloudflare DNS-01 ACME / 本地证书路径） |
+| `GET` | `/api/relay/suggest-port` | 探测并返回协议可用的空闲监听端口（避开系统、映射与第三方占用端口） |
 | `GET/POST` | `/api/relay/listeners` | 管理公网协议接入入口（VLESS Reality / Hysteria2 / TUIC / AnyTLS / SS-2022 / VMess / Trojan） |
 | `GET/POST` | `/api/relay/routes` | 编排对外直连/链式节点（`direct` / 单节点 / `selector` 热切换 / `pool`） |
 | `POST` | `/api/relay/routes/{id}/switch-exit` | 通过 Clash API 零重启热切换 `selector` 出口 |
@@ -276,8 +277,7 @@ python -m compileall -q main.py app tests
 python -m pytest -q
 ```
 
-2026-09-05 实测（Python 3.14.4）：168 项收集，167 passed，1 failed，耗时约 107 秒。
-已知失败：`tests/test_frontend_contract.py::test_engine_start_stop_is_one_accessible_switch`
+全量测试见 `tests/`（含前端契约 `test_frontend_contract.py` 与 VPS 中转 `test_relay_api.py` 等共 186 项；已知 `tests/test_traffic.py::test_traffic_prune_removes_only_rows_older_than_retention` 在 `int(time.time()) % 60 >= 30` 时因分钟桶边界存在既有偶发抖动）。
 断言 `static/app.js` 含 `running ? "/api/stop" : "/api/start"`，实际已演进为
 `needsRecovery || !running ? "/api/start" : "/api/stop"`（`static/app.js:2447`）。
 HTML 开关契约（`engineToggleBtn` / `role="switch"` / 无 `startBtn`/`stopBtn`）仍通过。

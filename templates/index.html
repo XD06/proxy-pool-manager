@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Bind proxy nodes to fixed local SOCKS5 ports and verify each route.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Bind proxy nodes to fixed local SOCKS5 ports and manage multi-protocol VPS relay nodes.">
   <title>Proxy Pool Manager</title>
   <link rel="icon" href='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="%230f172a"/><path d="M16 22h32M16 32h22M16 42h32" stroke="%235eead4" stroke-width="6" stroke-linecap="round"/></svg>'>
   <link rel="stylesheet" href="/static/style.css?v=__ASSET_VERSION__">
@@ -11,8 +12,8 @@
 <body class="auth-pending">
   <section id="authGate" class="auth-gate" aria-live="polite">
     <form id="authForm" class="auth-card">
-      <span class="auth-eyebrow">restricted console</span>
       <h1>Proxy Pool Manager</h1>
+      <p class="auth-copy">请输入管理密钥以进入控制台</p>
       <label>
         <span>管理密钥</span>
         <input id="adminKeyInput" type="password" autocomplete="current-password" placeholder="输入 PPM_ADMIN_KEY">
@@ -21,68 +22,70 @@
       <p id="authError" class="auth-error"></p>
     </form>
   </section>
+
   <main class="app-shell">
     <div class="app-sticky-header">
-    <header class="hero">
-      <div class="hero-brand">
-        <span class="hero-mark" aria-hidden="true">
-          <svg viewBox="0 0 64 64" role="img" focusable="false">
-            <rect width="64" height="64" rx="14" fill="#0f172a"></rect>
-            <path d="M16 22h32M16 32h22M16 42h32" stroke="#5eead4" stroke-width="6" stroke-linecap="round"></path>
-          </svg>
-        </span>
-        <div>
-        <p class="eyebrow">local ports</p>
-        <h1>Proxy Pool Manager</h1>
-        <p class="summary">固定本地端口 · 一端口一出口</p>
+      <header class="hero">
+        <div class="hero-brand">
+          <span class="hero-mark" aria-hidden="true">
+            <svg viewBox="0 0 64 64" role="img" focusable="false">
+              <rect width="64" height="64" rx="14" fill="#0f172a"></rect>
+              <path d="M16 22h32M16 32h22M16 42h32" stroke="#5eead4" stroke-width="6" stroke-linecap="round"></path>
+            </svg>
+          </span>
+          <div>
+            <h1>Proxy Pool Manager</h1>
+            <p class="summary">本地端口映射 · VPS 链式中转</p>
+          </div>
         </div>
-      </div>
-      <div class="status-grid">
-        <article>
-          <span><svg class="mi" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2"/><path d="M12 8v4l2.5 1.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>引擎</span>
-          <strong id="engineState">读取中</strong>
-        </article>
-        <article>
-          <span><svg class="mi" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h16M7 12h10M9 17h6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>节点</span>
-          <strong id="nodeCount">0</strong>
-        </article>
-        <article>
-          <span><svg class="mi" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2" stroke="currentColor" stroke-width="2"/><path d="M8 9h8M8 13h5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>映射</span>
-          <strong id="mappingCount">0</strong>
-        </article>
-        <article>
-          <span><svg class="mi" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>监听</span>
-          <strong id="listeningCount">0/0</strong>
-        </article>
-      </div>
-      <div class="top-actions">
-        <button id="refreshBtn" class="icon-btn" title="刷新" aria-label="刷新">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14.2-5M20 12a8 8 0 0 1-14.2 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M18 3v4h-4M6 21v-4h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-        <button id="engineToggleBtn" class="engine-switch" role="switch" aria-checked="false" aria-label="启动 sing-box">
-          <span class="engine-switch-knob" aria-hidden="true"></span>
-        </button>
-      </div>
-    </header>
+        <div class="status-grid">
+          <article>
+            <span><svg class="mi" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2"/><path d="M12 8v4l2.5 1.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>引擎</span>
+            <strong id="engineState">读取中</strong>
+          </article>
+          <article>
+            <span><svg class="mi" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h16M7 12h10M9 17h6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>节点</span>
+            <strong id="nodeCount">0</strong>
+          </article>
+          <article>
+            <span><svg class="mi" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2" stroke="currentColor" stroke-width="2"/><path d="M8 9h8M8 13h5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>端口/中转</span>
+            <strong id="mappingCount">0</strong>
+          </article>
+          <article>
+            <span><svg class="mi" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>监听</span>
+            <strong id="listeningCount">0/0</strong>
+          </article>
+        </div>
+        <div class="top-actions">
+          <button id="refreshBtn" class="icon-btn" title="刷新状态" aria-label="刷新状态">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14.2-5M20 12a8 8 0 0 1-14.2 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M18 3v4h-4M6 21v-4h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <span id="engineActionHint" class="engine-hint" aria-live="polite">待配置</span>
+          <button id="engineToggleBtn" class="engine-switch" role="switch" aria-checked="false" aria-label="启动 sing-box">
+            <span class="engine-switch-knob" aria-hidden="true"></span>
+          </button>
+        </div>
+      </header>
 
-    <nav class="tabs" aria-label="main sections">
-      <button class="tab active" data-tab="monitor">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 18V9m5 9V5m5 13v-7m5 7V3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-        监控
-      </button>
-      <button class="tab" data-tab="test">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="6" cy="12" r="2.2" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="7" r="2.2" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="17" r="2.2" stroke="currentColor" stroke-width="1.8"/><path d="M8 12h6.5M15.5 8.2 8.8 11.2M15.5 15.8 8.8 12.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-        节点
-      </button>
-      <button class="tab" data-tab="assign">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h10M4 12h16M4 17h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M16 5v4M18 7h-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-        分配
-      </button>
-      <button class="tab" data-tab="dashboard">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 5v14l11-7L8 5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-        运行
-      </button>
-    </nav>
+      <nav class="tabs" role="tablist" aria-label="功能分区">
+        <span class="tab-indicator" aria-hidden="true"></span>
+        <button class="tab" data-tab="test" role="tab" aria-selected="false">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="6" cy="12" r="2.2" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="7" r="2.2" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="17" r="2.2" stroke="currentColor" stroke-width="1.8"/><path d="M8 12h6.5M15.5 8.2 8.8 11.2M15.5 15.8 8.8 12.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span>节点</span>
+        </button>
+        <button class="tab" data-tab="assign" role="tab" aria-selected="false">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h10M4 12h16M4 17h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M16 5v4M18 7h-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span>中转与端口</span>
+        </button>
+        <button class="tab" data-tab="dashboard" role="tab" aria-selected="false">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 5v14l11-7L8 5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          <span>运行</span>
+        </button>
+        <button class="tab active" data-tab="monitor" role="tab" aria-selected="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 18V9m5 9V5m5 13v-7m5 7V3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span>监控</span>
+        </button>
+      </nav>
     </div>
 
     <div id="notice" class="notice hidden" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -91,42 +94,47 @@
       <div class="section-head monitor-head">
         <div>
           <h2><span class="ico" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 18V9m5 9V5m5 13v-7m5 7V3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>监控总览</h2>
-          <p class="panel-copy">总流量、活动端口与节点池状态 · 不记录请求内容</p>
+          <p class="panel-copy">总流量、实时连接与节点池运行态势（不记录请求内容）</p>
         </div>
         <div class="range-switch" role="group" aria-label="流量时间范围">
-          <button class="traffic-range" data-range="1h">1 小时</button>
-          <button class="traffic-range active" data-range="24h">24 小时</button>
-          <button class="traffic-range" data-range="7d">7 天</button>
-          <button class="traffic-range" data-range="30d">30 天</button>
+          <span class="seg-indicator" aria-hidden="true"></span>
+          <button class="traffic-range" data-range="1h" type="button">1 小时</button>
+          <button class="traffic-range active" data-range="24h" type="button">24 小时</button>
+          <button class="traffic-range" data-range="7d" type="button">7 天</button>
+          <button class="traffic-range" data-range="30d" type="button">30 天</button>
         </div>
       </div>
+
       <div class="traffic-kpis" aria-live="polite">
         <article><span>下载（目标 → 客户端）</span><strong id="trafficDownload">—</strong><small id="trafficDownloadRate">—</small></article>
         <article><span>上传（客户端 → 目标）</span><strong id="trafficUpload">—</strong><small id="trafficUploadRate">—</small></article>
-        <article><span>活跃连接</span><strong id="trafficActive">—</strong><small id="trafficRouterState">读取中</small></article>
+        <article><span>实时活跃连接</span><strong id="trafficActive">—</strong><small id="trafficRouterState">读取中</small></article>
         <article><span>运行异常</span><strong id="trafficAttention">—</strong><small>成员健康与 Router 状态</small></article>
       </div>
+
       <div class="traffic-layout">
-        <section class="traffic-chart-card">
-          <header><div><strong>流量节奏</strong><span id="trafficChartSummary" class="muted">读取中</span></div><span class="traffic-live"><i></i>实时聚合</span></header>
+        <section class="traffic-chart-card surface-card">
+          <header><div><strong>流量趋势</strong><span id="trafficChartSummary" class="muted">读取中</span></div><span class="traffic-live"><i></i>实时聚合</span></header>
           <div id="trafficChart" class="traffic-chart" role="img" aria-label="下载和上传流量趋势图"></div>
           <div class="traffic-legend"><span><i class="download"></i>下载</span><span><i class="upload"></i>上传</span></div>
         </section>
-        <section class="traffic-event-card">
+        <section class="traffic-event-card surface-card">
           <header><strong>运行动态</strong><span class="muted">不含请求内容</span></header>
           <div id="trafficEvents" class="traffic-events"></div>
         </section>
       </div>
+
       <div class="traffic-detail-head">
         <div class="entity-switch" role="group" aria-label="明细维度">
-          <button class="traffic-entity active" data-entity="port">端口</button>
-          <button class="traffic-entity" data-entity="pool">节点池</button>
-          <button class="traffic-entity" data-entity="node">节点</button>
+          <span class="seg-indicator" aria-hidden="true"></span>
+          <button class="traffic-entity active" data-entity="port" type="button">端口</button>
+          <button class="traffic-entity" data-entity="pool" type="button">节点池</button>
+          <button class="traffic-entity" data-entity="node" type="button">节点</button>
         </div>
         <label class="inline-field"><span class="sr-only">筛选明细</span><input id="trafficSearch" type="search" placeholder="筛选端口、节点或节点池"></label>
       </div>
-      <div id="trafficTable" class="table-card traffic-table"></div>
-      <aside id="trafficDetail" class="traffic-drawer hidden" aria-live="polite"></aside>
+      <div id="trafficTable" class="table-card traffic-table surface-card"></div>
+      <aside id="trafficDetail" class="traffic-drawer surface-card hidden" aria-live="polite"></aside>
     </section>
 
     <section id="test" class="panel">
@@ -136,53 +144,40 @@
             <span class="ico" aria-hidden="true">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><circle cx="6" cy="12" r="2.2" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="7" r="2.2" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="17" r="2.2" stroke="currentColor" stroke-width="1.8"/><path d="M8 12h6.5M15.5 8.2 8.8 11.2M15.5 15.8 8.8 12.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
             </span>
-            节点
+            节点池与测速
           </h2>
-          <p class="panel-copy">分组、筛选、测速与批量处置</p>
+          <p class="panel-copy">导入机场订阅或独享家宽节点，批量测试连通性与出口地区</p>
         </div>
         <div class="test-control-panel">
           <div class="test-actions">
-            <button id="testSelectedBtn" class="primary">
+            <button id="testSelectedBtn" class="primary" type="button">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M13 3 4 14h7l-1 7 10-12h-7l0-6z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-              测速本页选择
+              <span>测速本页</span>
             </button>
-            <details class="node-action-menu">
-              <summary>批量操作</summary>
-              <div>
-                <button id="testWorkspaceBtn">测速当前分组</button>
-                <button id="testUntestedBtn">测未测</button>
-                <button id="testFailedOnlyBtn">测失败</button>
-                <button id="testPruneBtn">去重</button>
-                <button id="cancelNodeTestBtn" class="hidden">取消测速</button>
-                <button id="selectAliveBtn">只选可用</button>
-                <button id="deleteSelectedBtn">删除当前选择</button>
-                <button id="deleteFailedBtn">删除失败</button>
-                <button id="clearNodesBtn">清空全部节点</button>
-              </div>
-            </details>
+            <button id="cancelNodeTestBtn" class="danger-soft hidden" type="button">停止测速</button>
             <details id="import" class="node-setup node-setup-import">
-              <summary>导入</summary>
-              <div class="node-setup-popover">
+              <summary>导入节点</summary>
+              <div class="node-setup-popover surface-card">
                 <div class="import-strip">
                   <label>
-                    <span>导入订阅源</span>
+                    <span>导入订阅链接</span>
                     <div class="input-row">
                       <input id="urlInput" type="url" placeholder="https://example.com/sub">
-                      <button id="importUrlBtn" class="primary">导入</button>
+                      <button id="importUrlBtn" class="primary" type="button">导入</button>
                     </div>
                   </label>
                   <label>
-                    <span>默认订阅刷新（分钟）</span>
+                    <span>自动刷新周期（分钟，0 为关闭）</span>
                     <div class="input-row">
                       <input id="subscriptionInterval" type="number" min="0" max="10080" value="0" style="max-width:100px">
-                      <button id="saveSubscriptionBtn">保存</button>
-                      <button id="refreshSubscriptionBtn">刷新</button>
+                      <button id="saveSubscriptionBtn" type="button">保存</button>
+                      <button id="refreshSubscriptionBtn" type="button">立即刷新</button>
                     </div>
                   </label>
                   <span id="subscriptionSummary" class="local-check-result muted">未配置</span>
                 </div>
                 <details class="import-more">
-                  <summary>粘贴配置文本 / 单节点链接 / 家宽 HTTP·SOCKS5</summary>
+                  <summary>粘贴节点链接 / 家宽 HTTP·SOCKS5 / 配置文本</summary>
                   <div class="import-more-body">
                     <div class="import-raw-row">
                       <label class="inline-field">
@@ -194,68 +189,105 @@
                       </label>
                     </div>
                     <textarea id="textInput" rows="4" placeholder="支持 vless:// / hy2:// / http:// / socks5:// 或 ip:port:user:pass"></textarea>
-                    <button id="importTextBtn" class="primary">解析文本</button>
+                    <button id="importTextBtn" class="primary" type="button">解析导入</button>
                   </div>
                 </details>
               </div>
             </details>
-            <details class="test-options node-setup node-setup-test-options">
-              <summary>测速设置</summary>
-              <div class="node-setup-popover">
-                <div class="test-options-body">
-                  <div class="test-targets" id="nodeTestTargets" aria-label="测速链接">
-                    <span>测速链接</span>
-                    <label class="target-option"><input class="node-target-check" type="checkbox" value="https://www.google.com/generate_204">Google <small>默认</small></label>
-                    <label class="target-option"><input class="node-target-check" type="checkbox" value="https://www.gstatic.com/generate_204">gstatic</label>
-                    <label class="target-option"><input class="node-target-check" type="checkbox" value="http://cp.cloudflare.com/generate_204">Cloudflare</label>
-                  </div>
-                  <label class="inline-field wide">
-                    自定义测速 URL
-                    <input id="nodeTestUrl" type="url" placeholder="可选；不选则默认 Google 204">
-                  </label>
-                  <label class="target-option test-geo-toggle">
-                    <input id="nodeTestGeo" type="checkbox">
-                    出口/地区
-                    <small>可关掉提速</small>
-                  </label>
-                </div>
+            <details class="node-action-menu">
+              <summary>更多操作</summary>
+              <div class="surface-card">
+                <button id="testWorkspaceBtn" type="button">测速当前分组</button>
+                <button id="testUntestedBtn" type="button">仅测未测节点</button>
+                <button id="testFailedOnlyBtn" type="button">重测失败节点</button>
+                <button id="selectAliveBtn" type="button">勾选全部可用</button>
+                <button id="testPruneBtn" type="button">移除重复节点</button>
+                <hr class="menu-divider">
+                <button id="deleteSelectedBtn" class="danger-item" type="button">删除已选节点</button>
+                <button id="deleteFailedBtn" class="danger-item" type="button">删除全部失败节点</button>
+                <button id="clearNodesBtn" class="danger-item" type="button">清空全部节点</button>
               </div>
             </details>
           </div>
         </div>
       </div>
 
-      <div class="node-view-tabs" role="tablist" aria-label="节点视角">
-        <button class="node-view-tab active" data-node-view="nodes" role="tab" aria-selected="true">全部节点</button>
-        <button class="node-view-tab" data-node-view="groups" role="tab" aria-selected="false">分组管理</button>
-        <button class="node-view-tab" data-node-view="sources" role="tab" aria-selected="false">订阅来源</button>
+      <details class="test-options node-setup node-setup-test-options">
+        <summary>测速偏好与目标站点</summary>
+        <div class="node-setup-popover surface-card">
+          <div class="test-options-body">
+            <div class="test-targets" id="nodeTestTargets" aria-label="测速链接">
+              <span>测速链接</span>
+              <label class="target-option"><input class="node-target-check" type="checkbox" value="https://www.google.com/generate_204">Google <small>默认</small></label>
+              <label class="target-option"><input class="node-target-check" type="checkbox" value="https://www.gstatic.com/generate_204">gstatic</label>
+              <label class="target-option"><input class="node-target-check" type="checkbox" value="http://cp.cloudflare.com/generate_204">Cloudflare</label>
+            </div>
+            <label class="inline-field wide">
+              自定义测速 URL
+              <input id="nodeTestUrl" type="url" placeholder="可选；不选则默认 Google 204">
+            </label>
+            <label class="target-option test-geo-toggle">
+              <input id="nodeTestGeo" type="checkbox">
+              出口 IP / 地区识别
+              <small>可关闭以提速</small>
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <div id="nodeEmptyGuide" class="empty-guide surface-card hidden">
+        <div>
+          <strong>先导入节点，或直接搭建 VPS 原生直连中转</strong>
+          <p class="muted">支持 Clash / sing-box / Base64 订阅链接，以及 <code>vless://</code>、<code>hy2://</code>、家宽 <code>ip:port:user:pass</code>。如果只做 VPS 本机直连防封锁，无需导入节点即可直接使用。</p>
+        </div>
+        <div class="actions">
+          <button class="primary" type="button" data-empty-action="open-import-url">导入订阅链接</button>
+          <button type="button" data-empty-action="open-import-text">粘贴家宽 / 文本</button>
+          <button type="button" data-empty-action="go-relay">去建 VPS 链式中转</button>
+        </div>
       </div>
+
+      <div id="nodeNextStepBar" class="next-step-bar hidden">
+        <span id="nodeNextStepSummary">节点已就绪，下一步可搭建中转或绑定本地端口：</span>
+        <div class="actions">
+          <button type="button" data-next-action="go-relay">搭建 VPS 链式中转</button>
+          <button type="button" data-next-action="go-local">绑定本地 SOCKS5 端口</button>
+        </div>
+      </div>
+
+      <div class="node-view-tabs" role="tablist" aria-label="节点视角">
+        <span class="seg-indicator" aria-hidden="true"></span>
+        <button class="node-view-tab active" data-node-view="nodes" role="tab" aria-selected="true" type="button">全部节点</button>
+        <button class="node-view-tab" data-node-view="groups" role="tab" aria-selected="false" type="button">分组管理</button>
+        <button class="node-view-tab" data-node-view="sources" role="tab" aria-selected="false" type="button">订阅来源</button>
+      </div>
+
       <div class="node-workspace">
-        <aside id="nodeCollections" class="node-collections" aria-label="节点分组">
+        <aside id="nodeCollections" class="node-collections surface-card" aria-label="节点分组">
           <header><strong>工作集</strong><span id="nodeGroupTotal" class="mono">0</span></header>
-          <button class="node-collection-item active" data-node-group="">全部节点</button>
+          <button class="node-collection-item active" data-node-group="" type="button">全部节点</button>
           <div id="nodeGroupList" class="node-group-list"></div>
           <form id="nodeGroupForm" class="node-group-form hidden">
             <label><span>分组名称</span><input id="nodeGroupName" required maxlength="80" placeholder="例如：低延迟 API 节点"></label>
             <label><span>类型</span><select id="nodeGroupKind"><option value="manual">手动分组</option><option value="quality_snapshot">质量快照</option></select></label>
             <div><button type="submit" class="primary">保存</button><button id="cancelNodeGroupBtn" type="button">取消</button></div>
           </form>
-          <button id="createNodeGroupBtn" class="node-create-group">新建分组</button>
+          <button id="createNodeGroupBtn" class="node-create-group" type="button">新建分组</button>
         </aside>
         <div class="node-workspace-main">
-          <div id="nodeTestOverview" class="node-test-overview"></div>
+          <div id="nodeTestOverview" class="node-test-overview hidden"></div>
           <div class="node-filter-bar">
             <input id="nodeSearchInput" type="search" placeholder="搜索节点名称 / 标签 / 服务器 / 协议…" autocomplete="off">
             <div class="node-filter-tabs">
-              <button class="node-filter-tab active" data-filter="all">全部</button>
-              <button class="node-filter-tab" data-filter="alive">可用</button>
-              <button class="node-filter-tab" data-filter="failed">失败</button>
-              <button class="node-filter-tab" data-filter="untested">未测</button>
+              <button class="node-filter-tab active" data-filter="all" type="button">全部</button>
+              <button class="node-filter-tab" data-filter="alive" type="button">可用</button>
+              <button class="node-filter-tab" data-filter="failed" type="button">失败</button>
+              <button class="node-filter-tab" data-filter="untested" type="button">未测</button>
             </div>
             <label class="node-page-size"><span class="sr-only">每页数量</span><select id="nodePageSize"><option value="25">25 / 页</option><option value="50" selected>50 / 页</option><option value="100">100 / 页</option></select></label>
             <span id="nodeFilterCount" class="node-filter-count"></span>
           </div>
-          <div id="nodeTable" class="table-card"></div>
+          <div id="nodeTable" class="table-card surface-card"></div>
           <div id="nodePagination" class="node-pagination" aria-label="节点分页"></div>
         </div>
       </div>
@@ -263,9 +295,11 @@
 
     <section id="assign" class="panel">
       <div class="assign-subtabs" role="tablist" aria-label="分配与中转模式">
-        <button class="assign-subtab active" data-assign-view="local" role="tab" aria-selected="true">本地端口映射</button>
-        <button class="assign-subtab" data-assign-view="relay" role="tab" aria-selected="false">VPS 链式中转</button>
+        <span class="seg-indicator" aria-hidden="true"></span>
+        <button class="assign-subtab active" data-assign-view="local" role="tab" aria-selected="true" type="button">本地端口映射</button>
+        <button class="assign-subtab" data-assign-view="relay" role="tab" aria-selected="false" type="button">VPS 链式中转</button>
       </div>
+
       <div id="assignLocalView">
         <div class="section-head">
           <div>
@@ -273,245 +307,328 @@
               <span class="ico" aria-hidden="true">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 7h10M4 12h16M4 17h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M16 5v4M18 7h-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
               </span>
-              端口分配
+              本地端口分配
             </h2>
-            <p class="panel-copy">一端口一节点 · 失败节点仍可手动映射，但建议运行前验证目标站</p>
+            <p class="panel-copy">将选中节点绑定到本地固定 SOCKS5 / HTTP 端口（一端口一出口）</p>
           </div>
           <div class="actions">
             <label class="inline-field">
               起始端口
               <input id="startPort" type="number" value="8001" min="1024" max="65535">
             </label>
-            <button id="autoAssignBtn">自动分配</button>
-            <button id="compactPortsBtn">重排端口</button>
-            <button id="clearAssignBtn">清空分配</button>
-            <button id="saveAssignBtn" class="primary">保存映射</button>
+            <button id="autoAssignBtn" type="button">自动填满端口</button>
+            <button id="compactPortsBtn" type="button">顺排端口</button>
+            <button id="clearAssignBtn" class="danger-soft" type="button">清空分配</button>
+            <button id="saveAssignBtn" class="primary" type="button">保存映射</button>
           </div>
         </div>
-        <div id="assignTable" class="table-card"></div>
+        <div id="assignTable" class="table-card surface-card"></div>
       </div>
 
       <div id="assignRelayView" class="relay-workspace hidden">
         <div class="section-head relay-head">
           <div>
             <h2>VPS 链式中转</h2>
-            <p class="panel-copy">大陆防封锁接入 → VPS 原生直连 IP / 家宽 HTTP·SOCKS5 / 热切换出口</p>
+            <p class="panel-copy">客户端加密接入本机后，经直连、家宽节点或热切换组出站</p>
           </div>
           <div class="actions">
-            <button id="relayGuideBtn" type="button">CF / 防火墙指南</button>
-            <button id="relayOpenSubBtn" type="button">订阅导出</button>
-            <button id="relayApplyBtn" type="button" class="primary">应用并重载引擎</button>
+            <button id="relayGuideBtn" type="button">部署说明</button>
+            <button id="relayOpenSubBtn" type="button">聚合订阅</button>
+            <button id="relayApplyBtn" type="button">应用并重载</button>
+            <button id="relayQuickSetupBtn" type="button" class="primary">+ 一键新建中转</button>
           </div>
         </div>
 
-        <div class="relay-status-strip">
+        <div class="relay-status-strip surface-card">
           <div><span>导出主机</span><strong id="relayConnectHost" class="mono">-</strong></div>
           <div><span>配置同步</span><strong id="relayDriftBadge" class="badge idle">未配置</strong></div>
           <div><span>协议与端口状态</span><strong id="relayStatusSummary" class="muted">读取中</strong></div>
         </div>
 
-        <aside id="relayGuideDrawer" class="relay-guide hidden">
+        <aside id="relayGuideDrawer" class="relay-guide surface-card hidden">
           <header>
             <strong>VPS 部署与 Cloudflare 证书快速说明</strong>
             <button id="relayGuideCloseBtn" type="button">收起</button>
           </header>
           <ul>
-            <li><b>Cloudflare 域名解析必须用「灰色云朵（仅 DNS）」</b>：开启橙色代理云朵会阻断 Hysteria2 / TUIC / VLESS-Vision 自定义端口传输。</li>
+            <li><b>Cloudflare 域名解析必须使用「灰色云朵（仅 DNS）」</b>：橙色代理云朵会阻断 Hysteria2 / TUIC / VLESS-Vision 自定义端口连接。</li>
             <li><b>API Token 权限</b>：在 Cloudflare → My Profile → API Tokens 创建权限为 <code>Zone : DNS : Edit</code> 的 Token，即可在无 80 端口的情况下自动签发 Let&apos;s Encrypt 证书。</li>
-            <li><b>防火墙 / Docker 放行</b>：VLESS / AnyTLS / Trojan / VMess 需放行 <b>TCP</b>；Hysteria2 / TUIC 需放行 <b>UDP</b>；Shadowsocks 需同时放行 TCP 与 UDP。</li>
-            <li><b>家宽 HTTP 代理兼容性</b>：本系统已自动为 HTTP 出口（与节点池出口）开启 DNS 劫持与 UDP 443 QUIC 降级拦截，Hysteria2/VLESS 客户端可直接无缝链式出站。</li>
+            <li><b>防火墙 / 安全组放行</b>：VLESS / AnyTLS / Trojan / VMess 需放行 <b>TCP</b>；Hysteria2 / TUIC 需放行 <b>UDP</b>；Shadowsocks 需同时放行 TCP 与 UDP。</li>
+            <li><b>家宽 HTTP 代理兼容性</b>：系统已自动为 HTTP 出口与节点池开启 DNS 劫持与 QUIC 降级拦截，Hysteria2 / VLESS 客户端可直接无缝链式出站。</li>
           </ul>
         </aside>
 
-        <details id="relayTlsSection" class="relay-card">
-          <summary class="relay-card-summary">
+        <form id="relayWizardForm" class="relay-editor surface-card hidden">
+          <header>
             <div>
-              <strong>TLS 证书配置</strong>
-              <span id="relayTlsCount" class="muted">0 个证书</span>
+              <strong>一键搭建链式中转</strong>
+              <span class="muted">自动探测空闲端口并生成所需密钥或自签证书，保存即可生效</span>
             </div>
-            <button id="relayCreateTlsBtn" type="button">新建证书</button>
-          </summary>
-          <div class="relay-card-body">
-            <div id="relayTlsList" class="relay-tls-list"></div>
-            <form id="relayTlsForm" class="relay-editor hidden">
-              <header>
-                <strong id="relayTlsFormTitle">新建 TLS 证书</strong>
-                <button id="relayTlsCancelBtn" type="button">取消</button>
-              </header>
-              <input id="relayTlsId" type="hidden">
-              <div class="relay-form-grid">
-                <label>证书名称<input id="relayTlsName" required maxlength="80" placeholder="例如：CF 主域名证书 或 10年自签"></label>
-                <label>签发方式
-                  <select id="relayTlsMode">
-                    <option value="self_signed">一键自签（无需域名，客户端自动 insecure=1）</option>
-                    <option value="acme_cloudflare">Cloudflare DNS-01 自动续签（免 80 端口）</option>
-                    <option value="custom_files">服务器已有证书路径</option>
-                  </select>
-                </label>
-                <label id="relayTlsDomainWrap">域名 / SAN<input id="relayTlsDomain" placeholder="relay.example.com（自签可填 localhost）"></label>
+            <button id="relayWizardCancelBtn" type="button">取消</button>
+          </header>
+          <div class="relay-form-grid">
+            <label>接入协议
+              <select id="relayWizardProtocol">
+                <option value="vless">VLESS Reality（推荐 · 免证书最抗封锁）</option>
+                <option value="hysteria2">Hysteria2（UDP QUIC 高速）</option>
+                <option value="tuic">TUIC（QUIC BBR）</option>
+                <option value="anytls">AnyTLS（抗特征 TLS）</option>
+                <option value="shadowsocks">Shadowsocks 2022</option>
+                <option value="trojan">Trojan TLS</option>
+                <option value="vmess">VMess</option>
+              </select>
+            </label>
+            <label>VPS 监听端口
+              <div class="input-row">
+                <input id="relayWizardPort" type="number" required min="1024" max="65535" value="8443">
+                <button id="relayWizardSuggestPortBtn" type="button">自动推荐</button>
               </div>
-              <div id="relayTlsAcmeWrap" class="relay-form-grid hidden">
-                <label>Cloudflare API Token<input id="relayTlsToken" type="password" autocomplete="off" placeholder="编辑留空表示保持原有 Token"></label>
-                <label>ACME 联系邮箱（可选）<input id="relayTlsEmail" type="email" placeholder="admin@example.com"></label>
-              </div>
-              <div id="relayTlsFilesWrap" class="relay-form-grid hidden">
-                <label>证书文件路径 (cert_path)<input id="relayTlsCertPath" placeholder="/etc/ssl/certs/fullchain.pem"></label>
-                <label>私钥文件路径 (key_path)<input id="relayTlsKeyPath" placeholder="/etc/ssl/private/privkey.pem"></label>
-              </div>
-              <footer><button id="relayTlsSaveBtn" type="submit" class="primary">保存证书</button></footer>
-            </form>
+            </label>
+            <label>节点显示名称<input id="relayWizardName" maxlength="80" placeholder="留空自动生成，如 VLESS-直连"></label>
+            <label>出口去向
+              <select id="relayWizardTargetType">
+                <option value="direct">VPS 直连本机 IP (Direct)</option>
+                <option value="node">单节点出口（家宽或机场节点）</option>
+                <option value="selector">热切换出口组（不重启实时切换）</option>
+                <option value="pool">节点池轮换出口（Pool）</option>
+              </select>
+            </label>
+            <label id="relayWizardTlsProfileWrap" class="hidden">TLS 证书
+              <select id="relayWizardTlsProfile"></select>
+            </label>
           </div>
-        </details>
+          <p id="relayWizardTlsHint" class="relay-form-note muted"></p>
+          <div id="relayWizardNodeWrap" class="relay-form-grid hidden">
+            <label class="wide">选择出口节点<select id="relayWizardNodeTag"></select></label>
+          </div>
+          <div id="relayWizardPoolWrap" class="relay-form-grid hidden">
+            <label class="wide">选择节点池<select id="relayWizardPoolId"></select></label>
+          </div>
+          <div id="relayWizardSelectorWrap" class="relay-selector-config hidden">
+            <div class="relay-selector-head">
+              <strong>热切换候选出口（勾选 1 项以上）</strong>
+              <label class="check-field"><input id="relayWizardSelectorIncludeDirect" type="checkbox" checked> 包含 VPS 直连 IP</label>
+            </div>
+            <div id="relayWizardSelectorCandidates" class="relay-selector-candidates"></div>
+            <label>默认出口<select id="relayWizardSelectorDefault"></select></label>
+          </div>
+          <footer>
+            <label class="check-field"><input id="relayWizardApplyNow" type="checkbox" checked> 创建后立即应用并启动引擎</label>
+            <button id="relayWizardSaveBtn" type="submit" class="primary">创建并启动</button>
+          </footer>
+        </form>
 
-        <section class="relay-card">
+        <section class="relay-section surface-card">
           <div class="relay-card-head">
             <div>
-              <strong>协议接入入口（Listeners）</strong>
-              <span class="muted">决定大陆客户端如何加密连入 VPS；同一入口可挂载多个不同出口节点</span>
+              <strong>中转节点列表（客户端连接条目）</strong>
+              <span class="muted">每行即客户端可导入的独立节点，可直接复制链接、扫码、热切出口或验真连通性</span>
             </div>
             <div class="actions">
               <button id="relayQuickVlessBtn" type="button">+ VLESS Reality</button>
               <button id="relayQuickHy2Btn" type="button">+ Hysteria2</button>
-              <button id="relayCreateListenerBtn" type="button" class="primary">新建入口</button>
             </div>
           </div>
-          <div id="relayListenerList" class="relay-listener-list"></div>
-          <form id="relayListenerForm" class="relay-editor hidden">
-            <header>
-              <strong id="relayListenerFormTitle">新建协议入口</strong>
-              <button id="relayListenerCancelBtn" type="button">取消</button>
-            </header>
-            <input id="relayListenerId" type="hidden">
-            <div class="relay-form-grid">
-              <label>入口名称<input id="relayListenerName" required maxlength="80" placeholder="例如：HK-Reality-443"></label>
-              <label>接入协议
-                <select id="relayListenerProtocol">
-                  <option value="vless">VLESS（推荐 Reality / TLS）</option>
-                  <option value="hysteria2">Hysteria2（UDP 高速）</option>
-                  <option value="tuic">TUIC（QUIC BBR）</option>
-                  <option value="anytls">AnyTLS（抗特征 TLS）</option>
-                  <option value="shadowsocks">Shadowsocks（2022 / AEAD）</option>
-                  <option value="vmess">VMess（WS/TCP）</option>
-                  <option value="trojan">Trojan（TLS）</option>
-                </select>
-              </label>
-              <label>VPS 监听端口<input id="relayListenerPort" type="number" required min="1024" max="65535" value="8443"></label>
-              <label>TLS / 伪装模式
-                <select id="relayListenerTlsMode">
-                  <option value="reality">Reality（免证书伪装）</option>
-                  <option value="tls">TLS 证书</option>
-                  <option value="none">无 TLS</option>
-                </select>
-              </label>
-              <label id="relayListenerTlsProfileWrap">选择 TLS 证书<select id="relayListenerTlsProfile"></select></label>
-              <label>绑定地址（留空沿用全局）<input id="relayListenerListenHost" placeholder="如 0.0.0.0"></label>
-              <label>导出公网主机（可选覆盖）<input id="relayListenerPublicHost" placeholder="域名或 VPS IP；留空自动推断"></label>
-              <label>导出公网端口（NAT 可选）<input id="relayListenerPublicPort" type="number" min="1" max="65535" placeholder="同监听端口则留空"></label>
-              <label class="check-field"><input id="relayListenerEnabled" type="checkbox" checked> 启用此入口</label>
-              <label class="check-field"><input id="relayListenerSingleUser" type="checkbox"> 独立单用户端口模式</label>
-            </div>
-            <div id="relayListenerRealityWrap" class="relay-form-grid">
-              <label>Reality 伪装目标 (SNI)<input id="relayListenerRealitySni" value="www.microsoft.com" placeholder="www.microsoft.com"></label>
-              <label>Handshake 端口<input id="relayListenerRealityPort" type="number" min="1" max="65535" value="443"></label>
-              <label>Flow 流控<input id="relayListenerFlow" value="xtls-rprx-vision" placeholder="xtls-rprx-vision"></label>
-            </div>
-            <div id="relayListenerTransportWrap" class="relay-form-grid hidden">
-              <label>传输层
-                <select id="relayListenerTransport">
-                  <option value="tcp">TCP</option>
-                  <option value="ws">WebSocket (ws)</option>
-                  <option value="grpc">gRPC</option>
-                </select>
-              </label>
-              <label>WS 路径<input id="relayListenerWsPath" value="/ws"></label>
-              <label>WS Host<input id="relayListenerWsHost" placeholder="可选"></label>
-              <label>gRPC ServiceName<input id="relayListenerGrpcService" value="grpc"></label>
-            </div>
-            <div id="relayListenerHy2Wrap" class="relay-form-grid hidden">
-              <label>上行带宽 (Mbps)<input id="relayListenerUpMbps" type="number" min="0" max="100000" value="100"></label>
-              <label>下行带宽 (Mbps)<input id="relayListenerDownMbps" type="number" min="0" max="100000" value="200"></label>
-              <label>混淆模式
-                <select id="relayListenerObfsType">
-                  <option value="none">关闭</option>
-                  <option value="salamander">Salamander</option>
-                </select>
-              </label>
-              <label>混淆密码<input id="relayListenerObfsPass" placeholder="仅 salamander 时填写"></label>
-            </div>
-            <div id="relayListenerTuicWrap" class="relay-form-grid hidden">
-              <label>拥塞控制
-                <select id="relayListenerCongestion">
-                  <option value="bbr">BBR</option>
-                  <option value="cubic">Cubic</option>
-                  <option value="new_reno">New Reno</option>
-                </select>
-              </label>
-              <label class="check-field"><input id="relayListenerZeroRtt" type="checkbox"> 开启 0-RTT 握手</label>
-            </div>
-            <div id="relayListenerSsWrap" class="relay-form-grid hidden">
-              <label>加密方式（2022 支持单端口多用户）
-                <select id="relayListenerSsMethod">
-                  <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm（多用户）</option>
-                  <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm（多用户）</option>
-                  <option value="2022-blake3-chacha20-poly1305">2022-blake3-chacha20-poly1305（多用户）</option>
-                  <option value="aes-256-gcm">aes-256-gcm（仅独立单端口）</option>
-                  <option value="aes-128-gcm">aes-128-gcm（仅独立单端口）</option>
-                  <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305（仅独立单端口）</option>
-                </select>
-              </label>
-            </div>
-            <footer><button id="relayListenerSaveBtn" type="submit" class="primary">保存接入入口</button></footer>
-          </form>
-        </section>
-
-        <section class="relay-card">
-          <div class="relay-card-head">
-            <div>
-              <strong>对外节点编排（Routes &amp; 出口 IP 控制）</strong>
-              <span class="muted">每行即客户端内看到的一个可用节点；可绑 VPS 直连、家宽代理或热切换出口组</span>
-            </div>
-            <button id="relayCreateRouteBtn" type="button" class="primary">新建中转节点</button>
-          </div>
-          <form id="relayRouteForm" class="relay-editor hidden">
-            <header>
-              <strong id="relayRouteFormTitle">新建中转节点</strong>
-              <button id="relayRouteCancelBtn" type="button">取消</button>
-            </header>
-            <input id="relayRouteId" type="hidden">
-            <div class="relay-form-grid">
-              <label>节点显示名称<input id="relayRouteName" required maxlength="80" placeholder="例如：VPS-直连 或 US-家宽-01"></label>
-              <label>接入入口<select id="relayRouteListener" required></select></label>
-              <label>出口模式
-                <select id="relayRouteTargetType">
-                  <option value="direct">VPS 直连本机 IP (Direct)</option>
-                  <option value="node">单节点出口（家宽 HTTP/SOCKS5 或机场节点）</option>
-                  <option value="selector">热切换出口组（不重启实时切换出口）</option>
-                  <option value="pool">节点池轮换出口（Pool）</option>
-                </select>
-              </label>
-              <label class="check-field"><input id="relayRouteEnabled" type="checkbox" checked> 启用该节点</label>
-            </div>
-            <div id="relayRouteNodeWrap" class="relay-form-grid hidden">
-              <label class="wide">选择出口节点<select id="relayRouteNodeTag"></select></label>
-            </div>
-            <div id="relayRoutePoolWrap" class="relay-form-grid hidden">
-              <label class="wide">选择节点池<select id="relayRoutePoolId"></select></label>
-            </div>
-            <div id="relayRouteSelectorWrap" class="relay-selector-config hidden">
-              <div class="relay-selector-head">
-                <strong>热切换候选出口（可多选）</strong>
-                <label class="check-field"><input id="relayRouteSelectorIncludeDirect" type="checkbox"> 包含 VPS 直连 IP</label>
-              </div>
-              <div id="relayRouteSelectorCandidates" class="relay-selector-candidates"></div>
-              <label>默认出口<select id="relayRouteSelectorDefault"></select></label>
-            </div>
-            <div class="relay-form-grid">
-              <label class="wide">备注（可选）<input id="relayRouteRemark" placeholder="例如：AT&amp;T 美国家宽"></label>
-            </div>
-            <footer><button id="relayRouteSaveBtn" type="submit" class="primary">保存节点</button></footer>
-          </form>
           <div id="relayRouteTable" class="table-card"></div>
         </section>
+
+        <details id="relayInfraCollapse" class="relay-infra surface-card">
+          <summary class="relay-card-summary">
+            <div>
+              <strong>高级设置：接入入口（Listeners）、多用户路由与 TLS 证书</strong>
+              <span class="muted">如需自定义 Reality SNI / WS 路径、配置 Cloudflare ACME 泛域名证书或复用入口端口，在此管理</span>
+            </div>
+          </summary>
+          <div class="relay-infra-body">
+            <section id="relayRouteAdvancedWrap" class="relay-subblock">
+              <div class="relay-card-head">
+                <div>
+                  <strong>精细编排节点路由</strong>
+                  <span class="muted">绑定到已有接入入口，实现多用户复用同一监听端口</span>
+                </div>
+                <button id="relayCreateRouteBtn" type="button">新建独立路由</button>
+              </div>
+              <form id="relayRouteForm" class="relay-editor hidden">
+                <header>
+                  <strong id="relayRouteFormTitle">新建中转节点</strong>
+                  <button id="relayRouteCancelBtn" type="button">取消</button>
+                </header>
+                <input id="relayRouteId" type="hidden">
+                <div class="relay-form-grid">
+                  <label>节点显示名称<input id="relayRouteName" required maxlength="80" placeholder="例如：VPS-直连 或 US-家宽-01"></label>
+                  <label>接入入口<select id="relayRouteListener" required></select></label>
+                  <label>出口模式
+                    <select id="relayRouteTargetType">
+                      <option value="direct">VPS 直连本机 IP (Direct)</option>
+                      <option value="node">单节点出口（家宽 HTTP/SOCKS5 或机场节点）</option>
+                      <option value="selector">热切换出口组（不重启实时切换出口）</option>
+                      <option value="pool">节点池轮换出口（Pool）</option>
+                    </select>
+                  </label>
+                  <label class="check-field"><input id="relayRouteEnabled" type="checkbox" checked> 启用该节点</label>
+                </div>
+                <div id="relayRouteNodeWrap" class="relay-form-grid hidden">
+                  <label class="wide">选择出口节点<select id="relayRouteNodeTag"></select></label>
+                </div>
+                <div id="relayRoutePoolWrap" class="relay-form-grid hidden">
+                  <label class="wide">选择节点池<select id="relayRoutePoolId"></select></label>
+                </div>
+                <div id="relayRouteSelectorWrap" class="relay-selector-config hidden">
+                  <div class="relay-selector-head">
+                    <strong>热切换候选出口（可多选）</strong>
+                    <label class="check-field"><input id="relayRouteSelectorIncludeDirect" type="checkbox"> 包含 VPS 直连 IP</label>
+                  </div>
+                  <div id="relayRouteSelectorCandidates" class="relay-selector-candidates"></div>
+                  <label>默认出口<select id="relayRouteSelectorDefault"></select></label>
+                </div>
+                <div class="relay-form-grid">
+                  <label class="wide">备注（可选）<input id="relayRouteRemark" placeholder="例如：AT&amp;T 美国家宽"></label>
+                </div>
+                <footer><button id="relayRouteSaveBtn" type="submit" class="primary">保存节点</button></footer>
+              </form>
+            </section>
+
+            <section class="relay-subblock">
+              <div class="relay-card-head">
+                <div>
+                  <strong>协议接入入口（Listeners）</strong>
+                  <span class="muted">决定客户端连入 VPS 的底层加密协议；同一多用户入口可挂载多条路由</span>
+                </div>
+                <button id="relayCreateListenerBtn" type="button">新建入口</button>
+              </div>
+              <div id="relayListenerList" class="relay-listener-list"></div>
+              <form id="relayListenerForm" class="relay-editor hidden">
+                <header>
+                  <strong id="relayListenerFormTitle">新建协议入口</strong>
+                  <button id="relayListenerCancelBtn" type="button">取消</button>
+                </header>
+                <input id="relayListenerId" type="hidden">
+                <div class="relay-form-grid">
+                  <label>入口名称<input id="relayListenerName" required maxlength="80" placeholder="例如：HK-Reality-443"></label>
+                  <label>接入协议
+                    <select id="relayListenerProtocol">
+                      <option value="vless">VLESS（推荐 Reality / TLS）</option>
+                      <option value="hysteria2">Hysteria2（UDP 高速）</option>
+                      <option value="tuic">TUIC（QUIC BBR）</option>
+                      <option value="anytls">AnyTLS（抗特征 TLS）</option>
+                      <option value="shadowsocks">Shadowsocks（2022 / AEAD）</option>
+                      <option value="vmess">VMess（WS/TCP）</option>
+                      <option value="trojan">Trojan（TLS）</option>
+                    </select>
+                  </label>
+                  <label>VPS 监听端口<input id="relayListenerPort" type="number" required min="1024" max="65535" value="8443"></label>
+                  <label>TLS / 伪装模式
+                    <select id="relayListenerTlsMode">
+                      <option value="reality">Reality（免证书伪装）</option>
+                      <option value="tls">TLS 证书</option>
+                      <option value="none">无 TLS</option>
+                    </select>
+                  </label>
+                  <label id="relayListenerTlsProfileWrap">选择 TLS 证书<select id="relayListenerTlsProfile"></select></label>
+                  <label>绑定地址（留空沿用全局）<input id="relayListenerListenHost" placeholder="如 0.0.0.0"></label>
+                  <label>导出公网主机（可选覆盖）<input id="relayListenerPublicHost" placeholder="域名或 VPS IP；留空自动推断"></label>
+                  <label>导出公网端口（NAT 可选）<input id="relayListenerPublicPort" type="number" min="1" max="65535" placeholder="同监听端口则留空"></label>
+                  <label class="check-field"><input id="relayListenerEnabled" type="checkbox" checked> 启用此入口</label>
+                  <label class="check-field"><input id="relayListenerSingleUser" type="checkbox"> 独立单用户端口模式</label>
+                </div>
+                <div id="relayListenerRealityWrap" class="relay-form-grid">
+                  <label>Reality 伪装目标 (SNI)<input id="relayListenerRealitySni" value="www.microsoft.com" placeholder="www.microsoft.com"></label>
+                  <label>Handshake 端口<input id="relayListenerRealityPort" type="number" min="1" max="65535" value="443"></label>
+                  <label>Flow 流控<input id="relayListenerFlow" value="xtls-rprx-vision" placeholder="xtls-rprx-vision"></label>
+                </div>
+                <div id="relayListenerTransportWrap" class="relay-form-grid hidden">
+                  <label>传输层
+                    <select id="relayListenerTransport">
+                      <option value="tcp">TCP</option>
+                      <option value="ws">WebSocket (ws)</option>
+                      <option value="grpc">gRPC</option>
+                    </select>
+                  </label>
+                  <label id="relayListenerWsPathWrap" class="hidden">WS 路径<input id="relayListenerWsPath" value="/ws"></label>
+                  <label id="relayListenerWsHostWrap" class="hidden">WS Host<input id="relayListenerWsHost" placeholder="可选"></label>
+                  <label id="relayListenerGrpcWrap" class="hidden">gRPC ServiceName<input id="relayListenerGrpcService" value="grpc"></label>
+                </div>
+                <div id="relayListenerHy2Wrap" class="relay-form-grid hidden">
+                  <label>上行带宽 (Mbps)<input id="relayListenerUpMbps" type="number" min="0" max="100000" value="100"></label>
+                  <label>下行带宽 (Mbps)<input id="relayListenerDownMbps" type="number" min="0" max="100000" value="200"></label>
+                  <label>混淆模式
+                    <select id="relayListenerObfsType">
+                      <option value="none">关闭</option>
+                      <option value="salamander">Salamander</option>
+                    </select>
+                  </label>
+                  <label id="relayListenerObfsPassWrap" class="hidden">混淆密码<input id="relayListenerObfsPass" placeholder="输入混淆密码"></label>
+                </div>
+                <div id="relayListenerTuicWrap" class="relay-form-grid hidden">
+                  <label>拥塞控制
+                    <select id="relayListenerCongestion">
+                      <option value="bbr">BBR</option>
+                      <option value="cubic">Cubic</option>
+                      <option value="new_reno">New Reno</option>
+                    </select>
+                  </label>
+                  <label class="check-field"><input id="relayListenerZeroRtt" type="checkbox"> 开启 0-RTT 握手</label>
+                </div>
+                <div id="relayListenerSsWrap" class="relay-form-grid hidden">
+                  <label>加密方式（2022 支持单端口多用户）
+                    <select id="relayListenerSsMethod">
+                      <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm（多用户）</option>
+                      <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm（多用户）</option>
+                      <option value="2022-blake3-chacha20-poly1305">2022-blake3-chacha20-poly1305（多用户）</option>
+                      <option value="aes-256-gcm">aes-256-gcm（仅独立单端口）</option>
+                      <option value="aes-128-gcm">aes-128-gcm（仅独立单端口）</option>
+                      <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305（仅独立单端口）</option>
+                    </select>
+                  </label>
+                </div>
+                <footer><button id="relayListenerSaveBtn" type="submit" class="primary">保存接入入口</button></footer>
+              </form>
+            </section>
+
+            <details id="relayTlsSection" class="relay-tls-collapse">
+              <summary class="relay-card-summary">
+                <div>
+                  <strong>TLS 证书配置</strong>
+                  <span id="relayTlsCount" class="muted">0 个证书</span>
+                </div>
+              </summary>
+              <div class="relay-card-body">
+                <div class="relay-tls-toolbar">
+                  <span class="muted">支持一键 10 年自签、Cloudflare DNS-01 自动续签或自定义证书路径</span>
+                  <button id="relayCreateTlsBtn" type="button">新建证书</button>
+                </div>
+                <div id="relayTlsList" class="relay-tls-list"></div>
+                <form id="relayTlsForm" class="relay-editor hidden">
+                  <header>
+                    <strong id="relayTlsFormTitle">新建 TLS 证书</strong>
+                    <button id="relayTlsCancelBtn" type="button">取消</button>
+                  </header>
+                  <input id="relayTlsId" type="hidden">
+                  <div class="relay-form-grid">
+                    <label>证书名称<input id="relayTlsName" required maxlength="80" placeholder="例如：CF 主域名证书 或 10年自签"></label>
+                    <label>签发方式
+                      <select id="relayTlsMode">
+                        <option value="self_signed">一键自签（无需域名，客户端自动 insecure=1）</option>
+                        <option value="acme_cloudflare">Cloudflare DNS-01 自动续签（免 80 端口）</option>
+                        <option value="custom_files">服务器已有证书路径</option>
+                      </select>
+                    </label>
+                    <label id="relayTlsDomainWrap">域名 / SAN<input id="relayTlsDomain" placeholder="relay.example.com（自签可填 localhost）"></label>
+                  </div>
+                  <div id="relayTlsAcmeWrap" class="relay-form-grid hidden">
+                    <label>Cloudflare API Token<input id="relayTlsToken" type="password" autocomplete="off" placeholder="编辑留空表示保持原有 Token"></label>
+                    <label>ACME 联系邮箱（可选）<input id="relayTlsEmail" type="email" placeholder="admin@example.com"></label>
+                  </div>
+                  <div id="relayTlsFilesWrap" class="relay-form-grid hidden">
+                    <label>证书文件路径 (cert_path)<input id="relayTlsCertPath" placeholder="/etc/ssl/certs/fullchain.pem"></label>
+                    <label>私钥文件路径 (key_path)<input id="relayTlsKeyPath" placeholder="/etc/ssl/private/privkey.pem"></label>
+                  </div>
+                  <footer><button id="relayTlsSaveBtn" type="submit" class="primary">保存证书</button></footer>
+                </form>
+              </div>
+            </details>
+          </div>
+        </details>
       </div>
     </section>
 
@@ -522,108 +639,116 @@
             <span class="ico" aria-hidden="true">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M8 5v14l11-7L8 5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
             </span>
-            运行验证
+            运行验证与工具
           </h2>
-          <p class="panel-copy">HTTP / SOCKS · 出口 IP · 质量检测 · 导出</p>
+          <p class="panel-copy">核查端口真实连通性、出口 IP、系统自检与代理批量导出</p>
         </div>
         <div class="actions">
-          <button id="testPortsBtn" class="primary">验证全部端口</button>
-          <button id="exportBtn">生成导出</button>
+          <button id="testPortsBtn" class="primary" type="button">验证全部端口</button>
+          <button id="exportBtn" type="button">生成导出</button>
         </div>
       </div>
+
       <div class="run-subtabs" role="tablist" aria-label="运行功能">
-        <button class="run-subtab active" data-run-view="tools" role="tab" aria-selected="true">引擎与诊断</button>
-        <button class="run-subtab" data-run-view="pools" role="tab" aria-selected="false">节点池</button>
+        <span class="seg-indicator" aria-hidden="true"></span>
+        <button class="run-subtab active" data-run-view="tools" role="tab" aria-selected="true" type="button">引擎与诊断</button>
+        <button class="run-subtab" data-run-view="pools" role="tab" aria-selected="false" type="button">节点池</button>
       </div>
+
       <div id="dashboardRunTools">
-      <div class="dashboard-tools">
-        <section class="tool-section engine-tool">
-          <header>
-            <strong>
-              <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M8 9h8M8 13h5M8 17h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
-              引擎状态
-            </strong>
-          </header>
-          <div id="engineHealth" class="engine-health" aria-live="polite"></div>
-          <div class="engine-version-block">
-            <header class="engine-version-head">
-              <strong>sing-box</strong>
-              <span id="singBoxVersionSummary" class="muted">检测中...</span>
+        <div class="dashboard-tools">
+          <section class="tool-section engine-tool">
+            <header>
+              <strong>
+                <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M8 9h8M8 13h5M8 17h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+                引擎状态
+              </strong>
+            </header>
+            <div id="engineHealth" class="engine-health" aria-live="polite"></div>
+            <div class="engine-version-block">
+              <header class="engine-version-head">
+                <strong>sing-box</strong>
+                <span id="singBoxVersionSummary" class="muted">检测中...</span>
+              </header>
+              <div class="actions">
+                <button id="checkSingBoxUpdateBtn" type="button">检查更新</button>
+                <button id="updateSingBoxBtn" class="primary" type="button" disabled>升级</button>
+                <button id="rollbackSingBoxBtn" type="button" disabled>回退</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="tool-section doctor-tool">
+            <header>
+              <strong>
+                <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 12l2 2 4-4M7 20h10a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                系统自检
+              </strong>
             </header>
             <div class="actions">
-              <button id="checkSingBoxUpdateBtn">检测</button>
-              <button id="updateSingBoxBtn" class="primary" disabled>更新</button>
-              <button id="rollbackSingBoxBtn" disabled>回退</button>
+              <button id="doctorBtn" type="button">运行自检</button>
+              <span id="doctorSummary" class="tool-state muted">未运行</span>
             </div>
-          </div>
-        </section>
-        <section class="tool-section doctor-tool">
-          <header>
-            <strong>
-              <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 12l2 2 4-4M7 20h10a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-              系统自检
-            </strong>
-          </header>
-          <div class="actions">
-            <button id="doctorBtn">运行自检</button>
-            <span id="doctorSummary" class="tool-state muted">未运行</span>
-          </div>
-        </section>
-        <section class="tool-section ai-tool">
-          <header>
-            <strong>
-              <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v4M12 17v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M3 12h4M17 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
-              AI 连通
-            </strong>
-          </header>
-          <div class="actions">
-            <label class="inline-field">
-              端口
-              <select id="localProxyCheckPort"></select>
-            </label>
-            <button id="localProxyCheckBtn">检测</button>
-            <button id="localProxyCheckAllBtn">全部</button>
-            <button id="cancelLocalProxyCheckBtn" class="hidden">取消</button>
-            <span id="localProxyCheckResult" class="tool-progress hidden" role="status" aria-live="polite"></span>
-          </div>
-        </section>
-        <section class="tool-section target-tool">
-          <header>
-            <strong>
-              <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
-              验证目标
-            </strong>
-          </header>
-          <div class="actions">
-          <label class="inline-field wide">
-            自定义 URL
-            <input id="customTestUrl" type="url" placeholder="https://example.com/">
-          </label>
-          <label class="inline-field">
-            导出
-            <select id="exportFormat">
-              <option value="proxy-list">HTTP 列表</option>
-              <option value="socks-list">SOCKS5 列表</option>
-              <option value="mixed-list">HTTP+SOCKS5</option>
-              <option value="csv">CSV</option>
-              <option value="json">JSON</option>
-              <option value="curl">curl 命令</option>
-            </select>
-          </label>
-          <button id="cancelPortValidationBtn" class="hidden">取消验证</button>
-          </div>
-        </section>
+          </section>
+
+          <section class="tool-section ai-tool">
+            <header>
+              <strong>
+                <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v4M12 17v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M3 12h4M17 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+                AI 服务连通性
+              </strong>
+            </header>
+            <div class="actions">
+              <label class="inline-field">
+                端口
+                <select id="localProxyCheckPort"></select>
+              </label>
+              <button id="localProxyCheckBtn" type="button">测此端口</button>
+              <button id="localProxyCheckAllBtn" type="button">测全部</button>
+              <button id="cancelLocalProxyCheckBtn" class="danger-soft hidden" type="button">停止</button>
+              <span id="localProxyCheckResult" class="tool-progress hidden" role="status" aria-live="polite"></span>
+            </div>
+          </section>
+
+          <section class="tool-section target-tool">
+            <header>
+              <strong>
+                <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+                验证目标与导出格式
+              </strong>
+            </header>
+            <div class="actions">
+              <label class="inline-field wide">
+                自定义验证 URL
+                <input id="customTestUrl" type="url" placeholder="https://example.com/">
+              </label>
+              <label class="inline-field">
+                导出格式
+                <select id="exportFormat">
+                  <option value="proxy-list">HTTP 列表</option>
+                  <option value="socks-list">SOCKS5 列表</option>
+                  <option value="mixed-list">HTTP+SOCKS5</option>
+                  <option value="csv">CSV</option>
+                  <option value="json">JSON</option>
+                  <option value="curl">curl 命令</option>
+                </select>
+              </label>
+              <button id="cancelPortValidationBtn" class="danger-soft hidden" type="button">停止验证</button>
+            </div>
+          </section>
         </div>
-      <div id="quickResult" class="quick-result hidden" role="status" aria-live="polite"></div>
-      <div id="doctorResult" class="doctor-result hidden" role="status" aria-live="polite"></div>
-      <div id="portsTable" class="table-card"></div>
-      <textarea id="exportOutput" class="export-output hidden" rows="8" readonly></textarea>
-      <div id="validationResults" class="validation-results"></div>
+
+        <div id="quickResult" class="quick-result surface-card hidden" role="status" aria-live="polite"></div>
+        <div id="doctorResult" class="doctor-result surface-card hidden" role="status" aria-live="polite"></div>
+        <div id="portsTable" class="table-card surface-card"></div>
+        <textarea id="exportOutput" class="export-output surface-card hidden" rows="8" readonly></textarea>
+        <div id="validationResults" class="validation-results"></div>
       </div>
-      <section id="poolManager" class="pool-manager hidden">
+
+      <section id="poolManager" class="pool-manager surface-card hidden">
         <div class="pool-manager-head">
-          <div><strong>节点池</strong><span class="muted">新连接按策略选择成员，已建立连接不切换</span></div>
-          <button id="createPoolBtn" class="primary">新建节点池</button>
+          <div><strong>节点池</strong><span class="muted">新连接按权重或轮询策略选择成员，已建立连接保持原出口</span></div>
+          <button id="createPoolBtn" class="primary" type="button">新建节点池</button>
         </div>
         <div id="poolRouterNotice" class="pool-router-notice"></div>
         <div id="poolList" class="pool-list"></div>
@@ -644,15 +769,17 @@
       </section>
     </section>
   </main>
+
   <div id="relayModal" class="relay-modal hidden" role="dialog" aria-modal="true" aria-labelledby="relayModalTitle">
     <div class="relay-modal-card">
       <header>
-        <strong id="relayModalTitle">导出</strong>
+        <strong id="relayModalTitle">详情</strong>
         <button id="relayModalCloseBtn" type="button">关闭</button>
       </header>
       <div id="relayModalBody" class="relay-modal-body"></div>
     </div>
   </div>
+
   <script src="/static/helpers.js?v=__ASSET_VERSION__"></script>
   <script src="/static/qrcode.js?v=__ASSET_VERSION__"></script>
   <script src="/static/app.js?v=__ASSET_VERSION__"></script>

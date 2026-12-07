@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from pathlib import Path
 
@@ -336,3 +337,146 @@ def test_relay_selector_hot_switch_pool_guard_and_subscription_auth(tmp_path, mo
     assert rotated["token"] != token
     assert anon.get(f"/api/relay/subscribe/{token}").status_code == 403
     assert anon.get(f"/api/relay/subscribe/{rotated['token']}").status_code == 200
+
+
+def test_relay_suggest_port_listener_status_x_forwarded_proto_and_router_tick(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_module.PoolRouterManager, "available", lambda self: True)
+    started = []
+
+    async def record_start(self, config_path=None):
+        started.append(config_path)
+
+    monkeypatch.setattr(api_module.PoolRouterManager, "start", record_start)
+
+    # Simulate 8443 held by foreign service (e.g. 1Panel) and 8444 held UDP-only
+    monkeypatch.setattr(api_module, "_can_bind_tcp_port", lambda port: port != 8443)
+    monkeypatch.setattr(api_module, "_can_bind_udp_port", lambda port: port != 8444)
+
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    # suggest-port skips TCP 8443 + UDP 8444 for shadowsocks (TCP+UDP), returns 8445
+    sug_ss = client.get("/api/relay/suggest-port", params={"protocol": "shadowsocks", "start_port": 8443})
+    assert sug_ss.status_code == 200
+    assert sug_ss.json()["port"] == 8445
+
+    # suggest-port for hysteria2 (UDP only) skips UDP 8444 and can take free UDP 8443
+    sug_hy2 = client.get("/api/relay/suggest-port", params={"protocol": "hysteria2", "start_port": 8443})
+    assert sug_hy2.status_code == 200
+    assert sug_hy2.json()["port"] == 8443
+
+    # suggest-port for vless (TCP only) skips TCP 8443 and takes 8444
+    sug_vless = client.get("/api/relay/suggest-port", params={"protocol": "vless", "start_port": 8443})
+    assert sug_vless.status_code == 200
+    assert sug_vless.json()["port"] == 8444
+
+    # Create listener with 0 routes, engine started via other route -> idle listener must NOT report "已接管"
+    l_idle = client.post(
+        "/api/relay/listeners",
+        json={"name": "Idle-VLESS", "protocol": "vless", "listen_port": 8445},
+    )
+    assert l_idle.status_code == 200
+    l_active = client.post(
+        "/api/relay/listeners",
+        json={"name": "Active-VLESS", "protocol": "vless", "listen_port": 8446},
+    )
+    assert l_active.status_code == 200
+    client.post(
+        "/api/relay/routes",
+        json={"name": "Direct-Only", "listener_id": l_active.json()["listener"]["id"], "target_type": "direct"},
+    )
+    assert client.post("/api/relay/apply").status_code == 200
+
+    # router_runtime_tick in Relay-only mode must NOT attempt to spawn pool-router
+    asyncio.run(app.state.proxy_pool_router_tick())
+    assert started == []
+
+    listeners = {item["name"]: item for item in client.get("/api/relay/listeners").json()["listeners"]}
+    assert listeners["Idle-VLESS"]["port_status"]["label"] == "待挂载节点"
+    assert listeners["Active-VLESS"]["port_status"]["label"] == "运行中"
+
+    # Reverse-proxy X-Forwarded-Proto & X-Forwarded-Host honored in subscription URLs
+    sub_info = client.get(
+        "/api/relay/subscription-info",
+        headers={"x-forwarded-proto": "https", "x-forwarded-host": "proxypool.example.com"},
+    )
+    assert sub_info.status_code == 200
+    assert sub_info.json()["urls"]["clash"].startswith("https://proxypool.example.com/api/relay/subscribe/")
+
+
+def test_router_runtime_tick_stops_idle_router_and_respects_restart_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_module.PoolRouterManager, "available", lambda self: True)
+    router_running = True
+    stop_calls = 0
+
+    async def fake_stop(self):
+        nonlocal router_running, stop_calls
+        router_running = False
+        stop_calls += 1
+
+    async def fake_refresh_payload(self):
+        return {"available": True, "running": router_running, "pid": 999 if router_running else None, "last_error": None}
+
+    def fake_payload(self):
+        return {"available": True, "running": router_running, "pid": 999 if router_running else None, "last_error": None}
+
+    monkeypatch.setattr(api_module.PoolRouterManager, "stop", fake_stop)
+    monkeypatch.setattr(api_module.PoolRouterManager, "refresh_runtime_payload", fake_refresh_payload)
+    monkeypatch.setattr(api_module.PoolRouterManager, "payload", fake_payload)
+
+    class SlowStartEngine(DummyRelayEngine):
+        def __init__(self):
+            super().__init__()
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def start(self, config_path):
+            self.entered.set()
+            await self.release.wait()
+            await super().start(config_path)
+
+    store = StateStore(tmp_path / "assignments.json")
+    engine = SlowStartEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    l_vless = client.post(
+        "/api/relay/listeners",
+        json={"name": "LockTest", "protocol": "vless", "listen_port": 18449},
+    ).json()["listener"]
+    client.post(
+        "/api/relay/routes",
+        json={"name": "Direct", "listener_id": l_vless["id"], "target_type": "direct"},
+    )
+
+    async def exercise_concurrency():
+        nonlocal router_running, stop_calls
+        engine_task = asyncio.create_task(client_async_start(app))
+        await engine.entered.wait()
+        # Reset after restart_runtime()'s pre-start pool_router.stop() call
+        router_running = True
+        stop_calls = 0
+        # Tick during locked restart must NOT stop pool router concurrently
+        await app.state.proxy_pool_router_tick()
+        assert stop_calls == 0
+        assert router_running is True
+        engine.release.set()
+        await engine_task
+
+    async def client_async_start(target_app):
+        # Invoke route handler via ASGI lifespan/router or directly via AsyncClient
+        transport = httpx.ASGITransport(app=target_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            resp = await ac.post("/api/relay/apply")
+            assert resp.status_code == 200
+
+    asyncio.run(exercise_concurrency())
+    # Wait: after /api/relay/apply finishes, router_running was set False by pool_router.stop() during restart!
+    # Now simulate stale router_running=True in Relay-only mode -> tick MUST stop idle router cleanly!
+    router_running = True
+    stop_calls = 0
+    asyncio.run(app.state.proxy_pool_router_tick())
+    assert stop_calls == 1
+    assert router_running is False

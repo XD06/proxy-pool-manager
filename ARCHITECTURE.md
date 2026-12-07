@@ -42,8 +42,8 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **`app/httpclient.py`**：共享 httpx SSL 上下文（Windows 证书库加载阻塞事件循环，禁止每请求新建 client）。
 - **`app/utils.py`**：无 `create_app()` 闭包依赖的纯工具（端口探测、doctor 命令、默认验证 URL）。
 - **`app/routes/auth.py`**：`admin_key`（`config/app.json` 或 `PPM_ADMIN_KEY`）为空即无鉴权；会话 8 小时 TTL，5 次失败锁定 60 秒。
-- **`app/relay.py` / `app/routes/relay.py`**：VPS 中转控制面与客户端导出（Reality/自签证书密钥生成、敏感凭据脱敏、Clash API 热切换、TCP/UDP 端口冲突检测，以及免管理员 Cookie 的独立高熵 Token 订阅 `/api/relay/subscribe/{token}`）。
-- **前端（`templates/index.html` + `static/`，无构建）**：4 Tab（`monitor` / `test` / `assign` / `dashboard`，`import` 已并入 test）。`app.js` 引用的 DOM id / `data-tab` / `/api/*` 路径由 `tests/test_frontend_contract.py` 锁定，改 UI 必先跑它。
+- **`app/relay.py` / `app/routes/relay.py`**：VPS 中转控制面与客户端导出（Reality/自签证书密钥生成、空闲端口探测 `/api/relay/suggest-port`、敏感凭据脱敏、Clash API 热切换、TCP/UDP 端口冲突检测与 `X-Forwarded-Proto` 反向代理识别，以及免管理员 Cookie 的独立高熵 Token 订阅 `/api/relay/subscribe/{token}`）。
+- **前端（`templates/index.html` + `static/`，无构建）**：4 Tab（`test` / `assign` / `dashboard` / `monitor`，`import` 已并入 `test`，`assign` 包含一键 VPS 链式中转向导），支持 `prefers-color-scheme: dark` 与 `prefers-reduced-motion`。`app.js` 引用的 DOM id / `data-tab` / `/api/*` 路径由 `tests/test_frontend_contract.py` 锁定，改 UI 必先跑它。
 - **Go（`proxycheck-api/`）**：`proxycheck`（质量检测）与 `pool-router`（公网入口：普通/加权轮询、排空、拨号失败跳过）。`Dockerfile` 用 `golang:1.22` 构建，`go.mod` 声明 `go 1.21`。
 - **`proxy-port-api/`**：独立 Node TS 辅助，仅 `scan` 脚本，非运行时依赖，不要把它的依赖并入 Python 运行时。
 

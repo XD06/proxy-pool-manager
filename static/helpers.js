@@ -164,9 +164,9 @@ function latencyBarHtml(latency) {
     return `<span class="latency-pill ${latencyClass(latency)}" title="${escapeHtml(latencyTitle(latency))}">${escapeHtml(latencyText(latency))}</span>`;
   }
   const delay = latency.delay;
-  // ponytail: simple inverse width; fine for visual scan, not scientific scale
-  const width = Math.max(8, Math.min(100, Math.round(100 - delay / 30)));
-  return `<span class="latency-visual ${latencyClass(latency)}" title="${escapeHtml(latencyTitle(latency))}"><span class="latency-bar"><i style="width:${width}%"></i></span><span class="latency-ms">${escapeHtml(String(delay))}ms</span></span>`;
+  // ponytail: simple inverse scale; fine for visual scan, not scientific scale
+  const scale = Math.max(0.08, Math.min(1, (100 - delay / 30) / 100)).toFixed(2);
+  return `<span class="latency-visual ${latencyClass(latency)}" title="${escapeHtml(latencyTitle(latency))}"><span class="latency-bar"><i style="transform:scaleX(${scale})"></i></span><span class="latency-ms">${escapeHtml(String(delay))}ms</span></span>`;
 }
 
 function geoChipHtml(item) {

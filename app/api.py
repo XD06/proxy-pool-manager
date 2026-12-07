@@ -1336,38 +1336,51 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
     async def router_runtime_tick() -> None:
         nonlocal router_monitor_failures
-        await refresh_pool_router_runtime()
-        # The router must serve whenever the engine runs in router mode with
-        # mapped ports. The previous poll-window check (`was_running and
-        # process is None`) missed deaths between iterations and never healed.
-        should_run = (
-            router_mode()
-            and engine_manager.status().running
-            and bool(runtime_ports())
-        )
-        if not should_run or pool_router.payload()["running"]:
-            router_monitor_failures = 0
-            return
         if runtime_restart_lock.locked():
-            # A full restart is already rewriting configs and restarting.
             return
-        router_monitor_failures += 1
-        if router_monitor_failures >= 3:
-            # Slow down instead of giving up forever so the router can
-            # still self-heal after transient crash storms.
+        await refresh_pool_router_runtime()
+        if (
+            router_monitor_failures >= 3
+            and router_mode()
+            and engine_manager.status().running
+            and bool(router_expected_ports())
+            and not pool_router.payload()["running"]
+        ):
+            # Slow down outside the restart lock so transient crash storms
+            # do not block explicit user start/stop calls.
             pool_router.last_error = "Pool router crashed repeatedly; retrying every 60s"
             logger.error("Pool router crashed %d times in a row; retry slowed to 60s", router_monitor_failures)
             await asyncio.sleep(55)
-        try:
-            # Regenerate configs from current state first so a stale or
-            # corrupted pool-router.json on disk cannot resurrect the router
-            # with the wrong listener set.
-            write_runtime_configs()
-            await pool_router.start(POOL_ROUTER_CONFIG_PATH)
-            await refresh_router_listener_ports()
-            router_monitor_failures = 0
-        except (ConfigError, PoolRouterError):
-            logger.warning("Pool router auto-restart failed", exc_info=True)
+        async with runtime_restart_lock:
+            # The router must serve only when the engine runs in router mode with
+            # local mappings or pools (Relay-only mode is served directly by sing-box).
+            should_run = (
+                router_mode()
+                and engine_manager.status().running
+                and bool(router_expected_ports())
+            )
+            if not should_run:
+                router_monitor_failures = 0
+                if pool_router.payload()["running"]:
+                    try:
+                        await pool_router.stop()
+                    except PoolRouterError:
+                        logger.warning("Failed to stop idle pool router", exc_info=True)
+                return
+            if pool_router.payload()["running"]:
+                router_monitor_failures = 0
+                return
+            router_monitor_failures += 1
+            try:
+                # Regenerate configs from current state first so a stale or
+                # corrupted pool-router.json on disk cannot resurrect the router
+                # with the wrong listener set.
+                write_runtime_configs()
+                await pool_router.start(POOL_ROUTER_CONFIG_PATH)
+                await refresh_router_listener_ports()
+                router_monitor_failures = 0
+            except (ConfigError, PoolRouterError):
+                logger.warning("Pool router auto-restart failed", exc_info=True)
 
     async def router_runtime_loop() -> None:
         while True:
@@ -2531,7 +2544,15 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         seconds = traffic_seconds(range)
         overview = await asyncio.to_thread(traffic_store.overview, seconds)
         recent = await asyncio.to_thread(traffic_store.overview, 120)
-        overview.update({"range": range, "upload_rate": recent["upload"] / 120, "download_rate": recent["download"] / 120, "router": traffic_router_payload()})
+        running = engine_manager.status().running
+        if not running:
+            overview["active"] = 0
+        overview.update({
+            "range": range,
+            "upload_rate": (recent["upload"] / 120) if running else 0.0,
+            "download_rate": (recent["download"] / 120) if running else 0.0,
+            "router": traffic_router_payload(),
+        })
         return overview
 
     @app.get("/api/traffic/entities")
@@ -2919,11 +2940,12 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     @app.post("/api/start")
     async def start():
         if not runtime_ports():
-            detail = (
-                "No active port mappings, pools, or relay routes configured"
-                if not app_state.pools
-                else "No active public port: enable a node pool or add a port mapping"
-            )
+            if app_state.relay_listeners and not relay_ports():
+                detail = "已配置中转入口，但尚未绑定启用的中转节点；请先为入口创建路由，或在本地端口分配中映射节点"
+            elif not app_state.pools and not app_state.relay_routes:
+                detail = "尚未配置任何可运行的服务：请先创建一个链式中转节点，或在本地分配节点/节点池"
+            else:
+                detail = "当前节点池与中转节点均未启用，请至少启用一个入口路由、节点池或本地端口映射"
             raise HTTPException(status_code=400, detail=detail)
         if node_test_running():
             raise HTTPException(

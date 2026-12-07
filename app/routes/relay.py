@@ -144,14 +144,26 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
             diag = diagnose_udp_bind_failure(port, udp_info=udp_info)
             raise HTTPException(status_code=409, detail=f"UDP 端口 {port} 不可用（{diag['label']}）")
 
-    def _listener_port_status(listener: RelayListener, *, engine_running: bool) -> dict[str, Any]:
+    def _listener_port_status(
+        listener: RelayListener,
+        *,
+        engine_running: bool,
+        has_enabled_route: bool,
+        is_listening: bool,
+    ) -> dict[str, Any]:
         port = listener.listen_port
-        if engine_running and listener.enabled:
-            return {"ok": True, "label": "已接管"}
+        if not listener.enabled:
+            return {"ok": True, "label": "已停用"}
+        if engine_running and has_enabled_route and is_listening:
+            return {"ok": True, "label": "运行中"}
         tcp_ok = (not listener_uses_tcp(listener)) or ctx.can_bind_tcp(port)
         udp_ok = (not listener_uses_udp(listener)) or ctx.can_bind_udp(port)
         if tcp_ok and udp_ok:
-            return {"ok": True, "label": "可用"}
+            if not has_enabled_route:
+                return {"ok": True, "label": "待挂载节点"}
+            if engine_running:
+                return {"ok": True, "label": "待重载生效"}
+            return {"ok": True, "label": "端口可用"}
         if not tcp_ok:
             return {"ok": False, "label": diagnose_bind_failure(port).get("label", "TCP 占用")}
         return {"ok": False, "label": diagnose_udp_bind_failure(port).get("label", "UDP 占用")}
@@ -420,13 +432,59 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
 
     # ── Relay Listeners ─────────────────────────────────────────────────────
 
+    @router.get("/api/relay/suggest-port")
+    async def suggest_relay_port(protocol: str = "vless", start_port: int | None = None, exclude: str = ""):
+        valid_protocols = {"vless", "hysteria2", "tuic", "anytls", "trojan", "vmess", "shadowsocks"}
+        if protocol not in valid_protocols:
+            raise HTTPException(status_code=400, detail=f"Unsupported relay protocol: {protocol}")
+        ctx.refresh_state_from_disk()
+        state = _state()
+        used: set[int] = (
+            set(ctx.reserved_ports().keys())
+            | set(ctx.mapped_ports())
+            | {pool.listen_port for pool in state.pools}
+            | {listener.listen_port for listener in state.relay_listeners}
+        )
+        for token in (exclude or "").split(","):
+            token = token.strip()
+            if token.isdigit():
+                used.add(int(token))
+
+        base = start_port if (start_port is not None and 1024 <= start_port <= 65535) else 8443
+
+        def _find_free() -> int | None:
+            ranges = [range(base, min(base + 300, 65535) + 1)]
+            if base < 18443:
+                ranges.append(range(18443, 18744))
+            probe = RelayListener(name="probe", protocol=protocol, listen_port=base)  # type: ignore[arg-type]
+            need_tcp = listener_uses_tcp(probe)
+            need_udp = listener_uses_udp(probe)
+            for port_range in ranges:
+                for candidate in port_range:
+                    if candidate in used:
+                        continue
+                    if need_tcp and not ctx.can_bind_tcp(candidate):
+                        continue
+                    if need_udp and not ctx.can_bind_udp(candidate):
+                        continue
+                    return candidate
+            return None
+
+        port = await asyncio.to_thread(_find_free)
+        if port is None:
+            raise HTTPException(status_code=409, detail="未找到可用的空闲监听端口，请手动指定")
+        return {"port": port, "protocol": protocol}
+
     @router.get("/api/relay/listeners")
     async def list_relay_listeners():
         ctx.refresh_state_from_disk()
         state = _state()
         counts = _route_counts(state)
         tls_by_id = {item.id: item for item in state.tls_profiles}
-        engine_running = ctx.engine_manager.status().running
+        status_payload = ctx.engine_status_payload(None)
+        engine_running = bool(status_payload.get("running"))
+        listening_ports_set = set(status_payload.get("listening_ports") or [])
+        active_listener_ids = {route.listener_id for route in state.relay_routes if route.enabled}
 
         def _build() -> list[dict[str, Any]]:
             items: list[dict[str, Any]] = []
@@ -436,7 +494,12 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
                     route_count=counts.get(listener.id, 0),
                     tls_profile=tls_by_id.get(listener.tls_profile_id),
                 )
-                data["port_status"] = _listener_port_status(listener, engine_running=engine_running)
+                data["port_status"] = _listener_port_status(
+                    listener,
+                    engine_running=engine_running,
+                    has_enabled_route=listener.id in active_listener_ids,
+                    is_listening=listener.listen_port in listening_ports_set,
+                )
                 items.append(data)
             return items
 
@@ -903,8 +966,10 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
         ctx.refresh_state_from_disk()
         state = _state()
         token = await _ensure_subscription_token(state)
-        scheme = request.url.scheme or "http"
-        host = request.headers.get("host") or f"{ctx.proxy_connect_host(request)}:9000"
+        forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        scheme = forwarded_proto if forwarded_proto in {"http", "https"} else (request.url.scheme or "http")
+        forwarded_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        host = forwarded_host or request.headers.get("host") or f"{ctx.proxy_connect_host(request)}:9000"
         base = f"{scheme}://{host}/api/relay/subscribe/{token}"
         return {
             "token": token,
