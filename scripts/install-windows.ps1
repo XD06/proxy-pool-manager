@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "1.13.13",
+  [string]$Version = "1.14.8",
   [string]$SingBoxZip = "",
   [switch]$SkipPythonDeps
 )

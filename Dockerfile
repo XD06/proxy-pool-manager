@@ -10,7 +10,7 @@ RUN CGO_ENABLED=0 go build -o /out/pool-router ./cmd/pool-router
 
 FROM python:3.12-slim AS runtime
 
-ARG SING_BOX_VERSION=1.13.13
+ARG SING_BOX_VERSION=1.14.8
 ARG TARGETARCH
 
 ENV PYTHONUNBUFFERED=1 \

@@ -15,7 +15,7 @@
 2. **外层与内层隧道嵌套兼容性限制**：部分客户端实现对 `VLESS-Reality / Vision`、`AnyTLS` 等带有流控或内层 TLS 接管的协议做二次 `dialer-proxy` 时存在握手或 Mux 限制，仅传统 Shadowsocks 能较稳定地被当作裸字节流转发器。
 
 ### 1.2 本方案的解决思路
-让 **VPS 上的单一 `sing-box` 引擎（实测本地预置版本为 `sing-box 1.13.14`）** 承担「外层隧道终结 + 内层按用户/按端口出站路由」：
+让 **VPS 上的单一 `sing-box` 引擎（实测已升级至 `sing-box 1.14.8`）** 承担「外层隧道终结 + 内层按用户/按端口出站路由」：
 
 - **外层接入（Client ↔ VPS）**：使用稳定抗封锁的协议终结客户端连接（`VLESS Reality/TLS`、`Hysteria2`、`TUIC`、`AnyTLS`、`Shadowsocks-2022`、`Shadowsocks`、`VMess`、`Trojan`）。
 - **内层出站（VPS ↔ 最终出口）**：`sing-box` 解开外层后直接按规则路由到 `direct`（VPS 原生 IP）、导入的 `HTTP/HTTPS/SOCKS5` 家宽节点、机场节点、`selector` 热切换组，或桥接至本机 `pool-router` 节点池。
@@ -196,21 +196,22 @@ class RelayRoute(BaseModel):
 
 ---
 
-## 6. `sing-box 1.13.14` 配置生成与实测约束规范
+## 6. `sing-box 1.14.8` 配置生成与实测约束规范
 
-以下所有 `sing-box` 配置格式均已在本机预置 `bin/sing-box.exe`（`1.13.14`）上通过 `sing-box check` 实测验证：
+以下所有 `sing-box` 配置格式均已在本机 `bin/sing-box.exe`（`1.14.8`）上通过 `sing-box check` 实测验证：
 
 ### 6.1 密钥与自签证书自动生成
 - **Reality 密钥对**：调用 `sing-box generate reality-keypair` 解析 `PrivateKey` / `PublicKey`，并生成 16 字符 hex `short_id`。
-- **自签 TLS 证书**：调用 `sing-box generate tls-keypair <domain> -m 120`（实测 `1.13.14` 若不传 `-m` 默认有效期仅 1 个月，因此显式指定 `120` 个月即 10 年；同时其输出顺序为先 `PRIVATE KEY` 后 `CERTIFICATE`，实现时按 PEM 头标 `BEGIN CERTIFICATE` / `BEGIN ... PRIVATE KEY` 显式分类解析，不硬编码块顺序）。
+- **自签 TLS 证书**：调用 `sing-box generate tls-keypair <domain> -m 120`（若不传 `-m` 默认有效期仅 1 个月，因此显式指定 `120` 个月即 10 年；同时其输出顺序为先 `PRIVATE KEY` 后 `CERTIFICATE`，实现时按 PEM 头标 `BEGIN CERTIFICATE` / `BEGIN ... PRIVATE KEY` 显式分类解析，不硬编码块顺序）。
 
-### 6.2 三种 TLS 配置生成格式（`inbound.tls`）
+### 6.2 三种 TLS 配置生成格式（`certificate_providers` / `inbound.tls`）
 1. **`acme_cloudflare`（强烈推荐有 Cloudflare 域名时使用）**：
-   - 使用 `inbound["tls"]["acme"]`（注意：**已实测 `1.13.14` 不支持顶层 `"certificate_providers"` 字段，必须内嵌在 `inbound.tls.acme` 下**）：
+   - 在 `sing-box 1.14+` 下优先生成顶层共享 **`certificate_providers`** 并在对应 `inbound.tls` 中通过 `certificate_provider` 引用（多监听端口可安全共享同一张域名证书，无 ACME 锁冲突；并向后支持若外部传入自定义 `1.13.x` 内核版本号时回退到内联 `inbound.tls.acme`）：
      ```json
-     "tls": {
-       "enabled": true,
-       "acme": {
+     "certificate_providers": [
+       {
+         "type": "acme",
+         "tag": "cert-<profile_id>",
          "domain": ["relay.example.com"],
          "data_directory": "/app/config/acme/<profile_id>",
          "email": "<optional>",
@@ -222,9 +223,17 @@ class RelayRoute(BaseModel):
            "api_token": "<cf_api_token>"
          }
        }
-     }
+     ],
+     "inbounds": [
+       {
+         "tls": {
+           "enabled": true,
+           "certificate_provider": "cert-<profile_id>"
+         }
+       }
+     ]
      ```
-   - 优点：**无需开放 VPS 的 80 端口**，通过 Cloudflare DNS-01 验证签发可信 Let's Encrypt 证书，客户端导出无需 `insecure=1`。
+   - 优点：**无需开放 VPS 的 80 端口**，通过 Cloudflare DNS-01 验证签发可信 Let's Encrypt 证书，客户端导出无需 `insecure=1`，且 `1.14.8` 多协议同域名共享零冲突。
 2. **`self_signed`（无域名零门槛模式）**：
    - 将生成的 `cert_pem` / `key_pem` 直接内联数组写入：
      ```json

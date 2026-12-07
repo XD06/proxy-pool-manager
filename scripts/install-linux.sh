@@ -154,7 +154,7 @@ latest_sing_box_version() {
 if [ -z "$VERSION" ]; then
   VERSION="$(latest_sing_box_version || true)"
 fi
-VERSION="${VERSION:-1.13.13}"
+VERSION="${VERSION:-1.14.8}"
 
 if [ -x bin/sing-box ]; then
   echo "sing-box binary already exists, skipping download"
