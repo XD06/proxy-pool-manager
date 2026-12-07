@@ -109,6 +109,19 @@ function syncIndicatorIn(container, activeSelector, indicatorSelector) {
   }
   const x = active.offsetLeft;
   const w = active.offsetWidth;
+  const firstSync = !indicator.dataset.synced
+    || indicator.style.opacity === "0"
+    || parseFloat(indicator.style.width || "0") === 0;
+  if (firstSync && w > 0) {
+    indicator.style.transition = "none";
+    indicator.style.width = `${w}px`;
+    indicator.style.transform = `translateX(${x}px)`;
+    indicator.style.opacity = "1";
+    void indicator.offsetWidth;
+    indicator.dataset.synced = "1";
+    indicator.style.transition = "";
+    return;
+  }
   indicator.style.width = `${w}px`;
   indicator.style.transform = `translateX(${x}px)`;
   indicator.style.opacity = w > 0 ? "1" : "0";
@@ -159,12 +172,13 @@ function getThemePreference() {
 function updateThemeButtonUi(mode) {
   const btn = $("themeToggleBtn");
   if (!btn) return;
-  const label = `主题风格（当前：${THEME_LABELS[mode] || "跟随系统"}）`;
-  const svg = mode === "dark" || mode === "terminal"
-    ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>'
-    : mode === "auto"
-      ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>'
-      : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8"/><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6l1.4 1.4m10 10 1.4 1.4m0-12.8L17 7M7 17l-1.4 1.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  const label = `Vitals 主题色盘（当前：${THEME_LABELS[mode] || "跟随系统"}）`;
+  const svg = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="4.75" cy="4.75" r="2.25" fill="#3987e5"/>
+    <circle cx="11.25" cy="4.75" r="2.25" fill="#7c6ee6"/>
+    <circle cx="4.75" cy="11.25" r="2.25" fill="#199e70"/>
+    <circle cx="11.25" cy="11.25" r="2.25" fill="#c98500"/>
+  </svg>`;
   btn.title = label;
   btn.setAttribute("aria-label", label);
   btn.innerHTML = svg;
@@ -886,9 +900,11 @@ function clearAssignDrafts() {
   assignDraftChecks.clear();
 }
 
+let assignViewFilter = "all";
+
 function renderAssignTable() {
   const sourceNodes = assignFilterTags ? nodes.filter((node) => assignFilterTags.has(node.tag)) : nodes;
-  const assignNodes = sourceNodes
+  const allAssignNodes = sourceNodes
     .map((node, index) => {
       const assignedPort = Object.entries(ports).find(([, item]) => item.node_tag === node.tag)?.[0] || "";
       return { node, index, assignedPort };
@@ -905,45 +921,75 @@ function renderAssignTable() {
   const portValue = ({ node, assignedPort }) => (assignDraftPorts.has(node.tag)
     ? assignDraftPorts.get(node.tag)
     : assignedPort);
+  const assignNodes = allAssignNodes.filter((entry) => {
+    if (assignViewFilter === "assigned") return Boolean(entry.assignedPort || portValue(entry));
+    if (assignViewFilter === "alive") return Boolean(entry.node.latency?.alive);
+    return true;
+  });
+  const selectedCount = allAssignNodes.filter(isSelected).length;
+  const assignedCount = allAssignNodes.filter((entry) => Boolean(entry.assignedPort)).length;
+  const aliveCount = allAssignNodes.filter((entry) => Boolean(entry.node.latency?.alive)).length;
   const allSelected = assignNodes.length > 0 && assignNodes.every(isSelected);
-  if (!assignNodes.length) {
+  if (!allAssignNodes.length) {
     _assignTableHtml = "";
     $("assignTable").innerHTML = `<div class="empty"><strong>没有可分配节点</strong><span>先到节点页导入并测速，再回来分配端口。</span></div>`;
     return;
   }
   const html = `
-    <table>
-      <thead>
-        <tr>
-          <th><label class="assign-select-all" title="选择当前分配视图中的全部节点"><input id="checkAllAssign" type="checkbox" aria-label="全选当前分配视图" ${allSelected ? "checked" : ""}><span data-assign-select-all-label>${allSelected ? "全不选" : "全选"}</span></label></th>
-          <th>端口</th>
-          <th>节点</th>
-          <th>出口 IP</th>
-          <th>地区</th>
-          <th>状态</th>
-          <th>操作</th>
-        </tr>
-      </thead>
-      <tbody>${assignNodes.map((entry) => {
-        const { node } = entry;
-        const checked = isSelected(entry) ? "checked" : "";
-        const val = String(portValue(entry));
-        const actionHtml = entry.assignedPort
-          ? `<button type="button" data-assign-release="${escapeHtml(entry.assignedPort)}" data-tag="${escapeHtml(node.tag)}" title="释放端口 ${escapeHtml(entry.assignedPort)}">释放</button>`
-          : (val || checked
-            ? `<button type="button" data-assign-clear-row="${escapeHtml(node.tag)}" title="清除当前行选择与端口">清除</button>`
-            : `<span class="muted">—</span>`);
-        return `<tr>
-          <td data-label="使用"><input type="checkbox" name="assign_select" class="assign-check" data-tag="${escapeHtml(node.tag)}" aria-label="分配节点 ${escapeHtml(node.name)}" ${checked}></td>
-          <td data-label="端口"><input class="port-input" name="assign_port" type="number" aria-label="${escapeHtml(node.name)} 本地端口" data-port-for="${escapeHtml(node.tag)}" value="${escapeHtml(val)}" min="1024" max="65535"></td>
-          <td data-label="节点">${escapeHtml(node.name)}</td>
-          <td data-label="出口 IP" class="mono">${escapeHtml(node.latency?.exit_ip || "-")}</td>
-          <td data-label="地区">${geoChipHtml(geoContextForNode(node))}</td>
-          <td data-label="状态">${statusBadge(node.latency)}</td>
-          <td data-label="操作">${actionHtml}</td>
-        </tr>`;
-      }).join("")}</tbody>
-    </table>`;
+    <div class="assign-grid-bar">
+      <div class="assign-grid-left">
+        <label class="assign-select-all" title="选择当前分配视图中的全部节点">
+          <input id="checkAllAssign" type="checkbox" aria-label="全选当前分配视图" ${allSelected ? "checked" : ""}>
+          <span data-assign-select-all-label>${allSelected ? "全不选" : "全选"}</span>
+        </label>
+        <span class="assign-count-pill mono">已选 ${selectedCount} · 已绑 ${assignedCount} / ${allAssignNodes.length}</span>
+      </div>
+      <div class="assign-filter-group" role="group" aria-label="筛选可分配节点">
+        <button type="button" class="assign-filter-btn ${assignViewFilter === "all" ? "active" : ""}" data-assign-filter="all">全部 (${allAssignNodes.length})</button>
+        <button type="button" class="assign-filter-btn ${assignViewFilter === "assigned" ? "active" : ""}" data-assign-filter="assigned">已分配 (${assignedCount})</button>
+        <button type="button" class="assign-filter-btn ${assignViewFilter === "alive" ? "active" : ""}" data-assign-filter="alive">可用 (${aliveCount})</button>
+      </div>
+    </div>
+    ${assignNodes.length ? `<div class="assign-card-grid">${assignNodes.map((entry) => {
+      const { node } = entry;
+      const checked = isSelected(entry);
+      const val = String(portValue(entry));
+      const aliveState = node.latency ? (node.latency.alive ? "true" : "false") : "unknown";
+      const latLabel = node.latency
+        ? (node.latency.alive ? `${escapeHtml(String(node.latency.delay))}ms` : "失败")
+        : "未测";
+      const latClass = node.latency ? (node.latency.alive ? "ok" : "bad") : "idle";
+      const geoCtx = geoContextForNode(node);
+      const regionText = geoIpText(geoCtx);
+      const regionLabel = regionText && regionText !== "-" ? regionText : "";
+      const regionTitle = geoIpTitle(geoCtx) || node.name;
+      const exitIp = node.latency?.exit_ip || "";
+      const actionHtml = entry.assignedPort
+        ? `<button type="button" class="assign-row-btn" data-assign-release="${escapeHtml(entry.assignedPort)}" data-tag="${escapeHtml(node.tag)}" title="释放端口 ${escapeHtml(entry.assignedPort)}">释放</button>`
+        : (val || checked
+          ? `<button type="button" class="assign-row-btn" data-assign-clear-row="${escapeHtml(node.tag)}" title="清除当前行选择与端口">清除</button>`
+          : "");
+      return `
+        <article class="assign-card" data-tag="${escapeHtml(node.tag)}" data-checked="${checked ? "true" : "false"}" data-assigned="${entry.assignedPort ? "true" : "false"}" data-alive="${aliveState}">
+          <div class="assign-card-top">
+            <input type="checkbox" name="assign_select" class="assign-check" data-tag="${escapeHtml(node.tag)}" aria-label="分配节点 ${escapeHtml(node.name)}" ${checked ? "checked" : ""}>
+            <strong class="assign-card-name" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</strong>
+            <span class="assign-card-lat ${latClass}">${latLabel}</span>
+          </div>
+          <div class="assign-card-bottom">
+            <div class="assign-port-field">
+              <span class="assign-port-colon" aria-hidden="true">:</span>
+              <input class="port-input" name="assign_port" type="number" placeholder="端口" aria-label="${escapeHtml(node.name)} 本地端口" data-port-for="${escapeHtml(node.tag)}" value="${escapeHtml(val)}" min="1024" max="65535">
+            </div>
+            <div class="assign-card-meta">
+              ${protocolChip(node.type || "-")}
+              ${regionLabel ? `<span class="assign-meta-region" title="${escapeHtml(regionTitle)}">${escapeHtml(regionLabel)}</span>` : ""}
+              ${exitIp ? `<span class="assign-meta-ip mono">${escapeHtml(exitIp)}</span>` : ""}
+            </div>
+            ${actionHtml ? `<div class="assign-card-act">${actionHtml}</div>` : ""}
+          </div>
+        </article>`;
+    }).join("")}</div>` : `<div class="empty"><strong>当前筛选条件下无节点</strong><span>切换上方「全部」查看所有已导入节点。</span></div>`}`;
   if (html === _assignTableHtml) {
     syncAssignSelectionControl();
     return;
@@ -2290,6 +2336,7 @@ function activateTab(tabId, persist = true) {
   const button = document.querySelector(`.tab[data-tab="${CSS.escape(tabId)}"]`);
   const panel = $(tabId);
   if (!button || !panel) return false;
+  const prevActive = document.querySelector(".panel.active")?.id;
   document.querySelectorAll(".tab").forEach((item) => {
     const active = item === button;
     item.classList.toggle("active", active);
@@ -2303,8 +2350,11 @@ function activateTab(tabId, persist = true) {
   } else if (_bootstrapped && tabId === "assign" && activeNodeTestJobId) {
     renderAssignTable();
   }
+  if (prevActive && prevActive !== tabId && window.scrollY > 80) {
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
   if (persist) localStorage.setItem(ACTIVE_TAB_KEY, tabId);
-  scheduleIndicatorSync();
+  syncSlidingIndicators();
   return true;
 }
 
@@ -2398,7 +2448,7 @@ document.querySelectorAll(".run-subtab").forEach((button) => {
     });
     $("dashboardRunTools").classList.toggle("hidden", poolsView);
     $("poolManager").classList.toggle("hidden", !poolsView);
-    requestAnimationFrame(syncSlidingIndicators);
+    syncSlidingIndicators();
   });
 });
 
@@ -2819,6 +2869,7 @@ $("assignTable").addEventListener("change", (event) => {
     document.querySelectorAll(".assign-check").forEach((box) => {
       box.checked = target.checked;
       assignDraftChecks.set(box.dataset.tag, target.checked);
+      box.closest(".assign-card")?.setAttribute("data-checked", String(target.checked));
       if (!target.checked) {
         const input = document.querySelector(`[data-port-for="${CSS.escape(box.dataset.tag)}"]`);
         if (input) {
@@ -2831,6 +2882,7 @@ $("assignTable").addEventListener("change", (event) => {
   if (target.classList.contains("assign-check")) {
     autoSelectAliveForAssign = false;
     assignDraftChecks.set(target.dataset.tag, target.checked);
+    target.closest(".assign-card")?.setAttribute("data-checked", String(target.checked));
     const input = document.querySelector(`[data-port-for="${CSS.escape(target.dataset.tag)}"]`);
     if (input) {
       if (target.checked && input.value.trim()) {
@@ -2847,6 +2899,12 @@ $("assignTable").addEventListener("change", (event) => {
 });
 
 $("assignTable").addEventListener("click", async (event) => {
+  const filterBtn = event.target.closest("[data-assign-filter]");
+  if (filterBtn) {
+    assignViewFilter = filterBtn.dataset.assignFilter || "all";
+    renderAssignTable();
+    return;
+  }
   const releaseBtn = event.target.closest("[data-assign-release]");
   if (releaseBtn) {
     const port = releaseBtn.dataset.assignRelease;
@@ -3447,7 +3505,7 @@ function activateAssignView(view, persist = true) {
   $("assignLocalView").classList.toggle("hidden", isRelay);
   $("assignRelayView").classList.toggle("hidden", !isRelay);
   if (persist) localStorage.setItem(ASSIGN_VIEW_KEY, isRelay ? "relay" : "local");
-  requestAnimationFrame(syncSlidingIndicators);
+  syncSlidingIndicators();
 }
 
 document.querySelectorAll(".assign-subtab").forEach((button) => {
@@ -3594,82 +3652,97 @@ function renderRelayRouteTable() {
   if (!hasRoutes) {
     box.innerHTML = `
       <div class="relay-empty-presets">
-        <button type="button" class="relay-preset-card" data-wizard-preset="vless">
+        <button type="button" class="relay-preset-card preset-vless" data-wizard-preset="vless">
+          <div class="preset-top">
+            <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg></span>
+            <span class="preset-badge">TCP · 推荐</span>
+          </div>
           <strong>VLESS Reality 直连</strong>
-          <span>免域名、免证书、TCP Vision 伪装，最推荐作为大陆主入口。</span>
+          <span>免域名、免证书、TCP Vision 伪装，随机高位端口一键直出。</span>
+          <div class="preset-flow mono">客户端 → 随机端口 → VPS 直连</div>
+          <span class="preset-cta">立即搭建 →</span>
         </button>
-        <button type="button" class="relay-preset-card" data-wizard-preset="hysteria2">
+        <button type="button" class="relay-preset-card preset-hy2" data-wizard-preset="hysteria2">
+          <div class="preset-top">
+            <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg></span>
+            <span class="preset-badge">UDP · QUIC</span>
+          </div>
           <strong>Hysteria2 高速通道</strong>
-          <span>UDP QUIC 拥塞控制，弱网/跨海吞吐佳，自动配自签证书。</span>
+          <span>QUIC 拥塞控制，弱网/跨海吞吐极佳，自动签发 10 年证书。</span>
+          <div class="preset-flow mono">客户端 → 随机 UDP → VPS/代理</div>
+          <span class="preset-cta">立即搭建 →</span>
         </button>
-        <button type="button" class="relay-preset-card" data-wizard-preset="custom">
+        <button type="button" class="relay-preset-card preset-chain" data-wizard-preset="custom">
+          <div class="preset-top">
+            <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h11l-3-3m3 3-3 3M20 17H9l3-3m-3 3 3 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            <span class="preset-badge">链式 / 热切换</span>
+          </div>
           <strong>自定义链式出口</strong>
-          <span>将家宽 HTTP/SOCKS5 或多个节点组成热切换组，1 步创建并启动。</span>
+          <span>接入家宽 HTTP/SOCKS5 或多节点热切换组，1 步创建并启动。</span>
+          <div class="preset-flow mono">客户端 → 中转 → 热切出口</div>
+          <span class="preset-cta">自定义编排 →</span>
         </button>
       </div>`;
     return;
   }
   box.innerHTML = `
-    <table>
-      <thead>
-        <tr>
-          <th>节点名</th>
-          <th>接入入口</th>
-          <th>出口控盘</th>
-          <th>实测出口 / 归属</th>
-          <th>客户端操作</th>
-        </tr>
-      </thead>
-      <tbody>${relayRoutes.map((route) => {
-        const live = relayCheckResults[route.id];
-        const exitIp = live?.exit_ip || route.exit_ip || "";
-        const geo = live?.geoip || route.geoip || null;
-        let exitControlHtml = `<span>${escapeHtml(route.target_summary)}</span>`;
-        if (route.target_type === "selector" && (route.selector_candidates || []).length) {
-          exitControlHtml = `
-            <select class="relay-inline-select" data-relay-switch-route="${escapeHtml(route.id)}" aria-label="热切换 ${escapeHtml(route.name)} 出口">
-              ${route.selector_candidates.map((c) => `<option value="${escapeHtml(c.tag)}" ${c.tag === route.active_exit_tag ? "selected" : ""}>${escapeHtml(c.label)}</option>`).join("")}
-            </select>`;
-        }
-        const liveHtml = live
-          ? (live.alive ? `<span class="badge ok">${Number(live.delay || 0)}ms</span>` : `<span class="badge bad" title="${escapeHtml(live.error || "失败")}">失败</span>`)
-          : "";
-        const flashAttr = _flashRouteId === route.id ? ' data-flash="ok"' : "";
-        return `
-        <tr${flashAttr}>
-          <td data-label="节点名">
+    <div class="relay-route-grid">${relayRoutes.map((route) => {
+      const live = relayCheckResults[route.id];
+      const exitIp = live?.exit_ip || route.exit_ip || "";
+      const geo = live?.geoip || route.geoip || null;
+      let exitControlHtml = `<span class="relay-exit-pill" title="${escapeHtml(route.target_summary)}">${escapeHtml(route.target_summary)}</span>`;
+      if (route.target_type === "selector" && (route.selector_candidates || []).length) {
+        exitControlHtml = `
+          <select class="relay-inline-select" data-relay-switch-route="${escapeHtml(route.id)}" aria-label="热切换 ${escapeHtml(route.name)} 出口">
+            ${route.selector_candidates.map((c) => `<option value="${escapeHtml(c.tag)}" ${c.tag === route.active_exit_tag ? "selected" : ""}>${escapeHtml(c.label)}</option>`).join("")}
+          </select>`;
+      }
+      const liveHtml = live
+        ? (live.alive ? `<span class="badge ok">${Number(live.delay || 0)}ms</span>` : `<span class="badge bad" title="${escapeHtml(live.error || "失败")}">失败</span>`)
+        : `<span class="badge idle">未验真</span>`;
+      const flashAttr = _flashRouteId === route.id ? ' data-flash="ok"' : "";
+      const hostPort = `${route.public_host || "-"}:${route.public_port || route.listener_port || "-"}`;
+      return `
+      <article class="relay-route-card" data-enabled="${route.enabled ? "true" : "false"}"${flashAttr}>
+        <div class="relay-route-head">
+          <div class="relay-route-title">
+            ${protocolChip(route.listener_protocol || "-")}
             <strong>${escapeHtml(route.name)}</strong>
             ${route.enabled ? "" : '<span class="badge idle">停用</span>'}
             ${route.remark ? `<small class="muted">${escapeHtml(route.remark)}</small>` : ""}
-          </td>
-          <td data-label="接入入口">
-            ${protocolChip(route.listener_protocol || "-")}
-            <span class="mono">${escapeHtml(route.public_host || "-")}:${escapeHtml(String(route.public_port || route.listener_port || "-"))}</span>
-            ${route.ufw_command ? `<button type="button" class="relay-ufw-chip" data-copy-ufw="${escapeHtml(route.ufw_command)}" title="VPS 防火墙放行命令：${escapeHtml(route.ufw_command)}">放行:${escapeHtml(String(route.listener_port || ""))}</button>` : ""}
-          </td>
-          <td data-label="出口控盘">
+          </div>
+          <div class="relay-route-mini-actions">
+            <button type="button" data-route-edit="${escapeHtml(route.id)}">编辑</button>
+            <button type="button" class="danger-soft" data-route-del="${escapeHtml(route.id)}">删除</button>
+          </div>
+        </div>
+        <div class="relay-chain-well">
+          <div class="relay-hop">
+            <span class="relay-hop-label">接入</span>
+            <button type="button" class="relay-hop-addr mono" data-route-copy="${escapeHtml(route.id)}" title="点击复制节点链接">${escapeHtml(hostPort)}</button>
+            ${route.ufw_command ? `<button type="button" class="relay-ufw-chip" data-copy-ufw="${escapeHtml(route.ufw_command)}" title="点击复制放行命令：${escapeHtml(route.ufw_command)}">放行:${escapeHtml(String(route.listener_port || ""))}</button>` : ""}
+          </div>
+          <span class="relay-chain-arrow" aria-hidden="true">→</span>
+          <div class="relay-hop relay-hop-exit">
+            <span class="relay-hop-label">出口</span>
             ${exitControlHtml}
-            ${route.http_udp_protected ? `<small class="muted" title="已启用 sniff + hijack-dns + udp:443 reject">已开启 HTTP/TCP QUIC 保护</small>` : ""}
-          </td>
-          <td data-label="实测出口">
-            <div class="relay-meta-line">
-              ${liveHtml}
-              <span class="mono">${escapeHtml(exitIp || "-")}</span>
-              ${geo ? geoChipHtml({ geoip: geo }) : ""}
-              <button type="button" data-route-check="${escapeHtml(route.id)}">验真</button>
-            </div>
-          </td>
-          <td data-label="客户端操作">
-            <div class="table-actions">
-              <button type="button" data-route-copy="${escapeHtml(route.id)}">复制链接</button>
-              <button type="button" data-route-export="${escapeHtml(route.id)}">二维码/详情</button>
-              <button type="button" data-route-edit="${escapeHtml(route.id)}">编辑</button>
-              <button type="button" class="danger-soft" data-route-del="${escapeHtml(route.id)}">删除</button>
-            </div>
-          </td>
-        </tr>`;
-      }).join("")}</tbody>
-    </table>`;
+            ${route.http_udp_protected ? `<span class="relay-quic-badge" title="已启用 sniff + hijack-dns + udp:443 reject">QUIC 保护</span>` : ""}
+          </div>
+        </div>
+        <div class="relay-route-foot">
+          <div class="relay-meta-line">
+            ${liveHtml}
+            ${exitIp ? `<span class="mono">${escapeHtml(exitIp)}</span>` : ""}
+            ${geo ? geoChipHtml({ geoip: geo }) : ""}
+          </div>
+          <div class="port-btn-group">
+            <button type="button" data-route-check="${escapeHtml(route.id)}">验真</button>
+            <button type="button" data-route-export="${escapeHtml(route.id)}">二维码</button>
+            <button type="button" class="primary-soft" data-route-copy="${escapeHtml(route.id)}">复制链接</button>
+          </div>
+        </div>
+      </article>`;
+    }).join("")}</div>`;
   _flashRouteId = "";
 }
 

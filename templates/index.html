@@ -81,8 +81,13 @@
 
         <div class="top-actions">
           <div class="theme-picker">
-            <button id="themeToggleBtn" class="icon-btn" type="button" title="主题风格（跟随系统）" aria-label="主题风格" aria-haspopup="menu" aria-expanded="false">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8"/><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6l1.4 1.4m10 10 1.4 1.4m0-12.8L17 7M7 17l-1.4 1.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <button id="themeToggleBtn" class="icon-btn" type="button" title="Vitals 主题色盘（跟随系统）" aria-label="主题风格" aria-haspopup="menu" aria-expanded="false">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="4.75" cy="4.75" r="2.25" fill="#3987e5"/>
+                <circle cx="11.25" cy="4.75" r="2.25" fill="#7c6ee6"/>
+                <circle cx="4.75" cy="11.25" r="2.25" fill="#199e70"/>
+                <circle cx="11.25" cy="11.25" r="2.25" fill="#c98500"/>
+              </svg>
             </button>
             <div id="themeSwatchMenu" class="theme-swatch-menu surface-card hidden" role="menu" aria-label="选择控制台主题">
               <div class="theme-swatch-title">Vitals 配色方案</div>
@@ -132,10 +137,38 @@
       </div>
 
       <div class="traffic-kpis" aria-live="polite">
-        <article><span>下载（目标 → 客户端）</span><strong id="trafficDownload">—</strong><small id="trafficDownloadRate">—</small></article>
-        <article><span>上传（客户端 → 目标）</span><strong id="trafficUpload">—</strong><small id="trafficUploadRate">—</small></article>
-        <article><span>实时活跃连接</span><strong id="trafficActive">—</strong><small id="trafficRouterState">读取中</small></article>
-        <article><span>运行异常</span><strong id="trafficAttention">—</strong><small>成员健康与 Router</small></article>
+        <article class="kpi-tile kpi-down">
+          <div class="kpi-head">
+            <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M12 4v14m0 0-5-5m5 5 5-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            <span>下载（目标 → 客户端）</span>
+          </div>
+          <strong id="trafficDownload">—</strong>
+          <small id="trafficDownloadRate">—</small>
+        </article>
+        <article class="kpi-tile kpi-up">
+          <div class="kpi-head">
+            <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M12 20V6m0 0-5 5m5-5 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            <span>上传（客户端 → 目标）</span>
+          </div>
+          <strong id="trafficUpload">—</strong>
+          <small id="trafficUploadRate">—</small>
+        </article>
+        <article class="kpi-tile kpi-active">
+          <div class="kpi-head">
+            <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M4 12h4l2.5-6 4 12 2.5-6h3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            <span>实时活跃连接</span>
+          </div>
+          <strong id="trafficActive">—</strong>
+          <small id="trafficRouterState">读取中</small>
+        </article>
+        <article class="kpi-tile kpi-health">
+          <div class="kpi-head">
+            <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg></span>
+            <span>运行异常</span>
+          </div>
+          <strong id="trafficAttention">—</strong>
+          <small>成员健康与 Router</small>
+        </article>
       </div>
 
       <div class="traffic-layout">
@@ -358,21 +391,45 @@
       <div id="assignRelayView" class="relay-workspace hidden">
         <div class="section-head relay-head">
           <div>
-            <h2>VPS 链式中转</h2>
+            <h2>
+              <span class="ico" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M4 7h11l-3-3m3 3-3 3M20 17H9l3-3m-3 3 3 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              VPS 链式中转
+            </h2>
             <p class="panel-copy">客户端加密接入本机后，经直连、家宽节点或热切换组出站</p>
           </div>
           <div class="actions">
-            <button id="relayGuideBtn" type="button">部署说明</button>
-            <button id="relayOpenSubBtn" type="button">聚合订阅</button>
             <button id="relayApplyBtn" type="button">应用并重载</button>
             <button id="relayQuickSetupBtn" type="button" class="primary">+ 一键新建中转</button>
           </div>
         </div>
 
-        <div class="relay-status-strip surface-card">
-          <div><span>导出主机</span><strong id="relayConnectHost" class="mono">-</strong></div>
-          <div><span>配置同步</span><strong id="relayDriftBadge" class="badge idle">未配置</strong></div>
-          <div><span>协议与端口状态</span><strong id="relayStatusSummary" class="muted">读取中</strong></div>
+        <div class="relay-status-strip relay-bento-strip">
+          <div class="relay-bento-tile surface-card tile-host">
+            <div class="relay-tile-head">
+              <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="14" rx="2.5" stroke="currentColor" stroke-width="1.8"/><path d="M8 21h8M12 18v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+              <span>导出主机</span>
+            </div>
+            <strong id="relayConnectHost" class="mono">-</strong>
+            <small class="muted">客户端连接地址（点击路由可复制）</small>
+          </div>
+          <div class="relay-bento-tile surface-card tile-sync">
+            <div class="relay-tile-head">
+              <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M5 12l4 4L19 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span>配置同步</span>
+              <strong id="relayDriftBadge" class="badge idle">未配置</strong>
+            </div>
+            <span id="relayStatusSummary" class="relay-tile-summary">读取中</span>
+          </div>
+          <div class="relay-bento-tile surface-card tile-tools">
+            <div class="relay-tile-head">
+              <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="5" cy="19" r="1.5" fill="currentColor"/></svg></span>
+              <span>客户端订阅与防火墙指引</span>
+            </div>
+            <div class="relay-tile-actions">
+              <button id="relayOpenSubBtn" type="button">聚合订阅</button>
+              <button id="relayGuideBtn" type="button">部署说明</button>
+            </div>
+          </div>
         </div>
 
         <aside id="relayGuideDrawer" class="relay-guide surface-card hidden">
