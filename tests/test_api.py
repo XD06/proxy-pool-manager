@@ -7,7 +7,7 @@ import time
 
 from app import api as api_module
 from app.api import create_app
-from app.models import AppState, EngineStatus, ExitIpCache, GeoIpResult, ImportResult, LatencyResult, PortMapping, ProxyNode
+from app.models import AppState, EngineStatus, ExitIpCache, GeoIpResult, ImportResult, LatencyResult, PoolMember, PortMapping, ProxyNode, ProxyPool
 from app.settings import ASSET_VERSION, PerformanceSettings
 from app.store import StateStore
 
@@ -2156,3 +2156,157 @@ def test_api_sing_box_version_update_and_rollback(tmp_path):
     assert info.json()["update_available"] is True
     assert updated.json()["current_version"] == "1.13.14"
     assert rolled_back.json()["current_version"] == "1.13.13"
+
+
+def test_api_assign_clear_stops_pool_router_and_clears_caches(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_module.PoolRouterManager, "available", lambda self: True)
+    router_stopped = {"n": 0}
+    engine_stopped = {"n": 0}
+
+    async def fake_router_stop(self):
+        router_stopped["n"] += 1
+
+    monkeypatch.setattr(api_module.PoolRouterManager, "stop", fake_router_stop)
+    monkeypatch.setattr(
+        api_module.PoolRouterManager,
+        "payload",
+        lambda self: {"available": True, "running": router_stopped["n"] == 0, "pid": 4321 if router_stopped["n"] == 0 else None, "last_error": None},
+    )
+
+    class TrackingEngine(RunningEngine):
+        async def stop(self):
+            engine_stopped["n"] += 1
+
+    store = StateStore(tmp_path / "assignments.json")
+    store.save(
+        AppState(
+            nodes=[
+                ProxyNode(
+                    tag="node-a",
+                    name="A",
+                    type="vless",
+                    server="a.example.com",
+                    server_port=443,
+                    outbound={"type": "vless", "server": "a.example.com", "server_port": 443, "uuid": "u", "tag": "node-a"},
+                )
+            ],
+            port_mappings={"8001": PortMapping(node_tag="node-a")},
+        )
+    )
+    app = create_app(store=store, engine=TrackingEngine())
+    cache = _listening_ports_cache_from_app(app)
+    cache["ports"] = {8001}
+    cache["expected"] = [8001]
+    client = TestClient(app)
+
+    response = client.put("/api/assign", json={"mappings": {}})
+
+    assert response.status_code == 200
+    assert response.json()["engine_stopped"] is True
+    assert router_stopped["n"] == 1
+    assert engine_stopped["n"] == 1
+    assert cache["ports"] == set()
+    assert cache["expected"] == []
+
+
+def test_api_assign_rejects_pool_port_conflict_including_disabled_pool(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_module.PoolRouterManager, "available", lambda self: True)
+    store = StateStore(tmp_path / "assignments.json")
+    node = ProxyNode(
+        tag="node-a",
+        name="A",
+        type="vless",
+        server="a.example.com",
+        server_port=443,
+        outbound={"type": "vless", "server": "a.example.com", "server_port": 443, "uuid": "u", "tag": "node-a"},
+    )
+    store.save(
+        AppState(
+            nodes=[node],
+            pools=[
+                ProxyPool(
+                    name="DisabledPool",
+                    listen_port=8201,
+                    enabled=False,
+                    members=[PoolMember(node_tag="node-a")],
+                )
+            ],
+        )
+    )
+    app = create_app(store=store, engine=StoppedEngine())
+    client = TestClient(app)
+
+    response = client.put("/api/assign", json={"mappings": {"8201": "node-a"}})
+
+    assert response.status_code == 409
+    assert "DisabledPool" in response.json()["detail"]
+
+
+def test_api_ports_check_and_allocate_handle_ignore_ports_pools_and_large_excludes(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_module, "_can_bind_tcp_port", lambda port: port != 8003)
+    monkeypatch.setattr(api_module, "_listening_local_ports", lambda ports: [p for p in ports if p == 8001])
+    monkeypatch.setattr(api_module, "inspect_tcp_ports", lambda ports: {})
+    monkeypatch.setattr(api_module, "current_clash_api_addr", lambda: "127.0.0.1:10000")
+    monkeypatch.setattr(api_module, "current_pool_router_control_addr", lambda: "127.0.0.1:9091")
+    store = StateStore(tmp_path / "assignments.json")
+    nodes = [
+        ProxyNode(
+            tag=f"node-{i}",
+            name=f"N{i}",
+            type="vless",
+            server="a.example.com",
+            server_port=443,
+            outbound={"type": "vless", "server": "a.example.com", "server_port": 443, "uuid": "u", "tag": f"node-{i}"},
+        )
+        for i in range(3)
+    ]
+    store.save(
+        AppState(
+            nodes=nodes,
+            port_mappings={"8001": PortMapping(node_tag="node-0"), "8003": PortMapping(node_tag="node-1")},
+            pools=[
+                ProxyPool(
+                    name="MainPool",
+                    listen_port=8002,
+                    enabled=False,
+                    members=[PoolMember(node_tag="node-2")],
+                )
+            ],
+        )
+    )
+    app = create_app(store=store, engine=RunningEngine())
+    cache = _listening_ports_cache_from_app(app)
+    cache["ports"] = {8001}
+    cache["expected"] = [8001, 8003]
+    client = TestClient(app)
+
+    # 8001 is reusable via ignore_ports; 8002 is blocked by pool; 8003 is foreign conflict even in ignore_ports.
+    checked = client.post(
+        "/api/ports/check",
+        json={"ports": [8001, 8002, 8003], "ignore_ports": [8001, 8003]},
+    )
+    assert checked.status_code == 200
+    cports = checked.json()["ports"]
+    assert cports["8001"]["available"] is True
+    assert cports["8001"]["reason"] == "reusable"
+    assert cports["8002"]["available"] is False
+    assert cports["8002"]["reason"] == "project-pool"
+    assert cports["8003"]["available"] is False
+    assert cports["8003"]["reason"] == "project-mapped-conflict"
+
+    # Reallocate reusing ignored 8001 while skipping 8002 (pool) and 8003 (busy).
+    allocated = client.post(
+        "/api/ports/allocate",
+        json={"start_port": 8001, "count": 2, "exclude": [], "ignore_ports": [8001]},
+    )
+    assert allocated.status_code == 200
+    assert allocated.json()["ports"] == [8001, 8004]
+
+    # Large exclude set (>512 ports) must not exhaust probe budget prematurely.
+    large_excludes = list(range(11000, 11600))
+    allocated_large = client.post(
+        "/api/ports/allocate",
+        json={"start_port": 11000, "count": 2, "exclude": large_excludes},
+    )
+    assert allocated_large.status_code == 200
+    assert allocated_large.json()["ports"] == [11600, 11601]

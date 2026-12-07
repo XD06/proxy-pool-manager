@@ -1874,15 +1874,25 @@ code {
   white-space: nowrap;
 }
 
-button[data-remove-port] {
+button[data-remove-port],
+button[data-assign-release] {
   border-color: rgba(180, 35, 24, 0.22);
   color: var(--bad);
   background: var(--pastel-red);
 }
 
-button[data-remove-port]:hover {
+button[data-remove-port]:hover,
+button[data-assign-release]:hover {
   border-color: rgba(180, 35, 24, 0.42);
   background: #f9dddd;
+}
+
+button[data-assign-release],
+button[data-assign-clear-row] {
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .empty {

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import errno
 import json
 import logging
 import os
@@ -9,6 +11,7 @@ import re
 import signal
 import shutil
 import socket
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -526,6 +529,7 @@ class EngineManager:
         # try to auto-recover an engine the operator shut down on purpose.
         self.fatal = False
         self._monitor_failures = 0
+        self._orphan_processes = []
         if not self.process:
             await asyncio.to_thread(self._kill_managed_orphans, config_path=config_path)
             return
@@ -732,22 +736,269 @@ def _atomic_write_json(config_path: Path, data: dict) -> None:
     os.replace(tmp_path, path)
 
 
+_IPV6_UNSUPPORTED_ERRNOS = {
+    value
+    for value in (
+        getattr(errno, "EAFNOSUPPORT", None),
+        getattr(errno, "EPROTONOSUPPORT", None),
+        getattr(errno, "EADDRNOTAVAIL", None),
+    )
+    if value is not None
+}
+
+_WIN_TCP_STATE_NAMES = {
+    2: "LISTEN",
+    6: "FIN_WAIT_1",
+    7: "FIN_WAIT_2",
+    8: "CLOSE_WAIT",
+    9: "CLOSING",
+    10: "LAST_ACK",
+    11: "TIME_WAIT",
+}
+
+_LINUX_TCP_STATE_NAMES = {
+    "0A": "LISTEN",
+    "04": "FIN_WAIT_1",
+    "05": "FIN_WAIT_2",
+    "06": "TIME_WAIT",
+    "08": "CLOSE_WAIT",
+    "09": "LAST_ACK",
+    "0B": "CLOSING",
+}
+
+
+def _windows_process_name(pid: int) -> str | None:
+    if pid <= 0:
+        return None
+    if pid == 4:
+        return "System"
+    try:
+        import ctypes.wintypes as wt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenProcess.restype = wt.HANDLE
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wt.HANDLE,
+            wt.DWORD,
+            wt.LPWSTR,
+            ctypes.POINTER(wt.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(520)
+            size = wt.DWORD(520)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value) or None
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+    return None
+
+
+def _inspect_tcp_ports_windows(target_ports: set[int]) -> dict[int, dict[str, Any]]:
+    result: dict[int, dict[str, Any]] = {}
+    if not target_ports:
+        return result
+    try:
+        import ctypes.wintypes as wt
+
+        class _TcpRow(ctypes.Structure):
+            _fields_ = [
+                ("dwState", wt.DWORD),
+                ("dwLocalAddr", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("dwRemoteAddr", wt.DWORD),
+                ("dwRemotePort", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        class _Tcp6Row(ctypes.Structure):
+            _fields_ = [
+                ("ucLocalAddr", ctypes.c_ubyte * 16),
+                ("dwLocalScopeId", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("ucRemoteAddr", ctypes.c_ubyte * 16),
+                ("dwRemoteScopeId", wt.DWORD),
+                ("dwRemotePort", wt.DWORD),
+                ("dwState", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+        pid_names: dict[int, str | None] = {}
+        for af, row_cls in ((socket.AF_INET, _TcpRow), (socket.AF_INET6, _Tcp6Row)):
+            size = wt.DWORD(0)
+            iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, af, 5, 0)
+            if size.value <= 0:
+                continue
+            buf = (ctypes.c_ubyte * size.value)()
+            if iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, af, 5, 0) != 0:
+                continue
+            count = ctypes.cast(buf, ctypes.POINTER(wt.DWORD)).contents.value
+            row_size = ctypes.sizeof(row_cls)
+            base = ctypes.addressof(buf) + ctypes.sizeof(wt.DWORD)
+            for idx in range(count):
+                row = row_cls.from_address(base + idx * row_size)
+                port = socket.ntohs(row.dwLocalPort & 0xFFFF)
+                if port not in target_ports:
+                    continue
+                state_name = _WIN_TCP_STATE_NAMES.get(int(row.dwState))
+                if not state_name:
+                    continue
+                if af == socket.AF_INET:
+                    addr = socket.inet_ntoa(struct.pack("<I", row.dwLocalAddr))
+                else:
+                    addr = socket.inet_ntop(socket.AF_INET6, bytes(row.ucLocalAddr))
+                entry = result.setdefault(
+                    port,
+                    {"listening": [], "draining_states": set()},
+                )
+                if state_name == "LISTEN":
+                    pid = int(row.dwOwningPid)
+                    if pid not in pid_names:
+                        pid_names[pid] = _windows_process_name(pid)
+                    entry["listening"].append(
+                        {"pid": pid, "process": pid_names[pid], "address": addr}
+                    )
+                else:
+                    entry["draining_states"].add(state_name)
+    except Exception:
+        return {}
+    return result
+
+
+def _inspect_tcp_ports_linux(target_ports: set[int]) -> dict[int, dict[str, Any]]:
+    result: dict[int, dict[str, Any]] = {}
+    if not target_ports:
+        return result
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                lines = handle.readlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            columns = line.split()
+            if len(columns) < 4:
+                continue
+            state_name = _LINUX_TCP_STATE_NAMES.get(columns[3].upper())
+            if not state_name:
+                continue
+            try:
+                port = int(columns[1].rsplit(":", 1)[-1], 16)
+            except ValueError:
+                continue
+            if port not in target_ports:
+                continue
+            entry = result.setdefault(port, {"listening": [], "draining_states": set()})
+            if state_name == "LISTEN":
+                entry["listening"].append({"pid": None, "process": None, "address": columns[1]})
+            else:
+                entry["draining_states"].add(state_name)
+    return result
+
+
+def inspect_tcp_ports(ports: list[int] | set[int] | tuple[int, ...]) -> dict[int, dict[str, Any]]:
+    """Return live LISTEN owners and draining TCP states for the requested ports."""
+    target_ports = {int(port) for port in ports if 1 <= int(port) <= 65535}
+    if not target_ports:
+        return {}
+    if os.name == "nt":
+        raw = _inspect_tcp_ports_windows(target_ports)
+    else:
+        raw = _inspect_tcp_ports_linux(target_ports)
+    cleaned: dict[int, dict[str, Any]] = {}
+    for port, info in raw.items():
+        cleaned[port] = {
+            "listening": info["listening"],
+            "draining_states": sorted(info["draining_states"]),
+        }
+    return cleaned
+
+
+def _bind_probe_error(port: int) -> int | None:
+    targets = (
+        (socket.AF_INET, "0.0.0.0"),
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET6, "::"),
+        (socket.AF_INET6, "::1"),
+    )
+    for family, host in targets:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                if os.name != "nt":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((host, port))
+        except OSError as exc:
+            err_code = getattr(exc, "winerror", None) or exc.errno
+            if family == socket.AF_INET6 and exc.errno in _IPV6_UNSUPPORTED_ERRNOS:
+                continue
+            return int(err_code) if err_code is not None else -1
+    return None
+
+
+def diagnose_bind_failure(
+    port: int,
+    tcp_info: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Classify why a TCP port cannot be bound (foreign process, draining, or OS reserved)."""
+    info = (tcp_info or {}).get(port)
+    if info is None:
+        info = inspect_tcp_ports([port]).get(port, {})
+    listeners = info.get("listening") or []
+    if listeners:
+        primary = listeners[0]
+        pid = primary.get("pid")
+        process = primary.get("process")
+        if process and pid:
+            label = f"被 {process} (PID {pid}) 占用"
+        elif pid:
+            label = f"被其他程序占用 (PID {pid})"
+        else:
+            label = "已被其他程序监听"
+        extra: dict[str, Any] = {}
+        if pid:
+            extra["owner_pid"] = pid
+        if process:
+            extra["owner_process"] = process
+        return {"available": False, "reason": "busy", "label": label, **extra}
+
+    draining = info.get("draining_states") or []
+    err_code = _bind_probe_error(port)
+    if draining:
+        return {
+            "available": False,
+            "reason": "releasing",
+            "label": f"端口释放中 ({'/'.join(draining)})",
+        }
+    if os.name == "nt" and err_code == 10013:
+        return {
+            "available": False,
+            "reason": "system-reserved",
+            "label": "系统保留端口段 (Hyper-V/WinNAT)",
+        }
+    return {"available": False, "reason": "busy", "label": "系统不可绑定"}
+
+
 def _can_bind_tcp_port(port: int) -> bool:
-    """Return True when the port can be bound for both wildcard and loopback.
+    """Return True when the port can be bound across IPv4 and IPv6 wildcard/loopback.
 
     Checking only 0.0.0.0 misses exclusive 127.0.0.1 listeners on some stacks,
-    and checking only loopback misses foreign wildcard binds. Require both.
+    checking only IPv4 misses IPv6 (:: / ::1) listeners, and checking only
+    loopback misses foreign wildcard binds.
 
-    Do not enable SO_REUSEADDR here: on Windows it can make an occupied port
-    look free, which defeats allocation skip-busy behaviour.
+    On Windows, do NOT enable SO_REUSEADDR here: Winsock SO_REUSEADDR lets a
+    probe bind over an active listener. On Linux/POSIX, enable SO_REUSEADDR so
+    recently closed TIME_WAIT sockets do not falsely fail allocation.
     """
-    for host in ("0.0.0.0", "127.0.0.1"):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            try:
-                sock.bind((host, port))
-            except OSError:
-                return False
-    return True
+    return _bind_probe_error(port) is None
 
 
 def _stderr_log_path(config_path: Path) -> Path:

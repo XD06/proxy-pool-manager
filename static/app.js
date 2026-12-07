@@ -35,8 +35,13 @@ let trafficEntities = [];
 let _trafficReqSeq = 0;
 const ACTIVE_TAB_KEY = "proxyPoolManager.activeTab";
 let authState = { enabled: false, authenticated: true };
+const PORT_CHECK_CACHE_TTL_MS = 2000;
 let portAvailabilityCache = {};
-let _portCheckTimer = null;
+const _portCheckSeqByTag = new Map();
+
+function clearPortAvailabilityCache() {
+  portAvailabilityCache = {};
+}
 
 const DEFAULT_VALIDATION_URLS = [
   "https://www.google.com/generate_204",
@@ -597,18 +602,26 @@ function renderAssignTable() {
           <th>出口 IP</th>
           <th>地区</th>
           <th>状态</th>
+          <th>操作</th>
         </tr>
       </thead>
       <tbody>${assignNodes.map((entry) => {
         const { node } = entry;
         const checked = isSelected(entry) ? "checked" : "";
+        const val = String(portValue(entry));
+        const actionHtml = entry.assignedPort
+          ? `<button type="button" data-assign-release="${escapeHtml(entry.assignedPort)}" data-tag="${escapeHtml(node.tag)}" title="释放端口 ${escapeHtml(entry.assignedPort)}">释放</button>`
+          : (val || checked
+            ? `<button type="button" data-assign-clear-row="${escapeHtml(node.tag)}" title="清除当前行选择与端口">清除</button>`
+            : `<span class="muted">—</span>`);
         return `<tr>
           <td data-label="使用"><input type="checkbox" class="assign-check" data-tag="${escapeHtml(node.tag)}" aria-label="分配节点 ${escapeHtml(node.name)}" ${checked}></td>
-          <td data-label="端口"><input class="port-input" type="number" data-port-for="${escapeHtml(node.tag)}" value="${escapeHtml(String(portValue(entry)))}" min="1024" max="65535"></td>
+          <td data-label="端口"><input class="port-input" type="number" data-port-for="${escapeHtml(node.tag)}" value="${escapeHtml(val)}" min="1024" max="65535"></td>
           <td data-label="节点">${escapeHtml(node.name)}</td>
           <td data-label="出口 IP" class="mono">${escapeHtml(node.latency?.exit_ip || "-")}</td>
           <td data-label="地区">${geoChipHtml(geoContextForNode(node))}</td>
           <td data-label="状态">${statusBadge(node.latency)}</td>
+          <td data-label="操作">${actionHtml}</td>
         </tr>`;
       }).join("")}</tbody>
     </table>`;
@@ -1335,6 +1348,10 @@ async function refresh() {
   statusSnapshot = status;
   nodes = nodeData.nodes;
   ports = portData.ports;
+  if (Object.keys(ports).length > 0) {
+    autoSelectAliveForAssign = false;
+  }
+  clearPortAvailabilityCache();
   localProxyCheckResults = portData.local_proxy_checks || {};
   pools = poolData.pools || [];
   nodeGroups = groupData.groups || [];
@@ -1515,9 +1532,11 @@ function collectMappings() {
 
 async function saveMappings(mappings) {
   const result = await request("/api/assign", { method: "PUT", body: JSON.stringify({ mappings }) });
-  // Server state is now the source of truth; stale drafts would otherwise
-  // shadow the freshly saved values on the next render.
+  // Server state is now the source of truth; stale drafts and availability
+  // cache would otherwise shadow freshly saved/released ports on re-render.
+  autoSelectAliveForAssign = false;
   clearAssignDrafts();
+  clearPortAvailabilityCache();
   return result;
 }
 
@@ -1532,26 +1551,18 @@ function compactPortMappings(startPort) {
 }
 
 async function assertCompactPortsAvailable(mappings) {
-  const currentPorts = new Set(Object.keys(ports).map(String));
+  clearPortAvailabilityCache();
+  const currentPorts = Object.keys(ports).map(Number);
   const targetPorts = Object.keys(mappings).map(Number);
   const checked = await request("/api/ports/check", {
     method: "POST",
-    body: JSON.stringify({ ports: targetPorts })
+    body: JSON.stringify({ ports: targetPorts, ignore_ports: currentPorts })
   });
   const checkedPorts = Object.entries(checked.ports || {}).map(([port, item]) => ({
     port: Number(port),
     ...item
   }));
-  const blocked = checkedPorts.filter((item) => {
-    const port = String(item.port);
-    if (item.available) return false;
-    // Keeping an already-owned mapping (or reshuffling onto a port this
-    // project already listens on) is fine; only foreign occupations block.
-    if (currentPorts.has(port) && (item.reason === "project-listening" || item.reason === "project-mapped")) {
-      return false;
-    }
-    return true;
-  });
+  const blocked = checkedPorts.filter((item) => !item.available);
   if (blocked.length) {
     const detail = blocked
       .slice(0, 6)
@@ -1562,19 +1573,28 @@ async function assertCompactPortsAvailable(mappings) {
 }
 
 async function removePortMapping(port) {
-  await runTask(`移除端口 ${port} 映射`, async () => {
+  await runTask(`释放端口 ${port}`, async () => {
     const mappings = {};
+    let removedTag = null;
     Object.entries(ports).forEach(([existingPort, item]) => {
-      if (String(existingPort) !== String(port)) mappings[existingPort] = item.node_tag;
+      if (String(existingPort) === String(port)) {
+        removedTag = item.node_tag;
+      } else {
+        mappings[existingPort] = item.node_tag;
+      }
     });
     const result = await saveMappings(mappings);
+    if (removedTag) {
+      assignDraftPorts.delete(removedTag);
+      assignDraftChecks.set(removedTag, false);
+    }
     delete ports[String(port)];
     delete validationDetails[String(port)];
     validatingPorts.delete(String(port));
     await refresh();
-    if (result.engine_restarted) return `端口 ${port} 已移除，已自动重启引擎`;
-    if (result.engine_stopped) return `端口 ${port} 已移除，已停止引擎`;
-    return `端口 ${port} 已移除`;
+    if (result.engine_restarted) return `端口 ${port} 已释放，已自动重启引擎`;
+    if (result.engine_stopped) return `端口 ${port} 已释放，已停止引擎`;
+    return `端口 ${port} 已释放`;
   });
 }
 
@@ -2160,16 +2180,65 @@ $("nodeTable").addEventListener("change", (event) => {
 $("assignTable").addEventListener("change", (event) => {
   const target = event.target;
   if (target.id === "checkAllAssign") {
+    autoSelectAliveForAssign = false;
     document.querySelectorAll(".assign-check").forEach((box) => {
       box.checked = target.checked;
       assignDraftChecks.set(box.dataset.tag, target.checked);
+      if (!target.checked) {
+        const input = document.querySelector(`[data-port-for="${CSS.escape(box.dataset.tag)}"]`);
+        if (input) {
+          input.classList.remove("port-busy");
+          input.parentElement.querySelector(".port-hint")?.remove();
+        }
+      }
     });
   }
   if (target.classList.contains("assign-check")) {
+    autoSelectAliveForAssign = false;
     assignDraftChecks.set(target.dataset.tag, target.checked);
+    const input = document.querySelector(`[data-port-for="${CSS.escape(target.dataset.tag)}"]`);
+    if (input) {
+      if (target.checked && input.value.trim()) {
+        checkPortInputAvailability(input);
+      } else if (!target.checked) {
+        input.classList.remove("port-busy");
+        input.parentElement.querySelector(".port-hint")?.remove();
+      }
+    }
   }
   if (target.id === "checkAllAssign" || target.classList.contains("assign-check")) {
     syncAssignSelectionControl();
+  }
+});
+
+$("assignTable").addEventListener("click", async (event) => {
+  const releaseBtn = event.target.closest("[data-assign-release]");
+  if (releaseBtn) {
+    const port = releaseBtn.dataset.assignRelease;
+    const tag = releaseBtn.dataset.tag;
+    if (tag) {
+      assignDraftPorts.delete(tag);
+      assignDraftChecks.set(tag, false);
+    }
+    await removePortMapping(port);
+    return;
+  }
+  const clearRowBtn = event.target.closest("[data-assign-clear-row]");
+  if (clearRowBtn) {
+    const tag = clearRowBtn.dataset.assignClearRow;
+    autoSelectAliveForAssign = false;
+    assignDraftPorts.set(tag, "");
+    assignDraftChecks.set(tag, false);
+    const box = document.querySelector(`.assign-check[data-tag="${CSS.escape(tag)}"]`);
+    const input = document.querySelector(`[data-port-for="${CSS.escape(tag)}"]`);
+    if (box) box.checked = false;
+    if (input) {
+      input.value = "";
+      input.classList.remove("port-busy");
+      input.parentElement.querySelector(".port-hint")?.remove();
+    }
+    syncAssignSelectionControl();
+    renderAssignTable();
   }
 });
 
@@ -2201,22 +2270,58 @@ $("clearNodesBtn").addEventListener("click", () => confirmTask("清空节点", `
   await refresh();
 }));
 
-$("autoAssignBtn").addEventListener("click", () => runTask("自动分配可用端口", async () => {
-  let nextPort = Number($("startPort").value || 8001);
-  const usedPorts = new Set();
-  // Exclude every already-owned public port, not just values visible in the
-  // current DOM page (pagination / unsaved drafts otherwise collide).
-  Object.keys(ports).forEach((port) => usedPorts.add(Number(port)));
+function visibleAssignTags() {
+  return new Set([...document.querySelectorAll(".assign-check")].map((box) => box.dataset.tag));
+}
+
+function visibleMappedPortsForAssign() {
+  const visible = visibleAssignTags();
+  return Object.entries(ports)
+    .filter(([, item]) => visible.has(item.node_tag))
+    .map(([port]) => Number(port))
+    .filter((port) => Number.isInteger(port) && port >= 1024 && port <= 65535);
+}
+
+function checkedPortDraftSet() {
+  const used = new Set();
+  const visible = visibleAssignTags();
+  Object.entries(ports).forEach(([port, item]) => {
+    if (!visible.has(item.node_tag)) used.add(Number(port));
+  });
   pools.forEach((pool) => {
-    if (pool?.listen_port) usedPorts.add(Number(pool.listen_port));
+    if (pool?.listen_port) used.add(Number(pool.listen_port));
   });
-  document.querySelectorAll(".port-input").forEach((input) => {
-    if (input.value) usedPorts.add(Number(input.value));
+  document.querySelectorAll(".assign-check").forEach((box) => {
+    if (!box.checked) return;
+    const input = document.querySelector(`[data-port-for="${CSS.escape(box.dataset.tag)}"]`);
+    const val = Number(input?.value || 0);
+    if (Number.isInteger(val) && val >= 1024 && val <= 65535) {
+      used.add(val);
+    }
   });
+  return used;
+}
+
+function pendingReleasePortsForAssign() {
+  const keep = checkedPortDraftSet();
+  return Object.keys(ports)
+    .map(Number)
+    .filter((port) => !keep.has(port));
+}
+
+$("autoAssignBtn").addEventListener("click", () => runTask("自动分配可用端口", async () => {
+  clearPortAvailabilityCache();
+  let nextPort = Number($("startPort").value || 8001);
+  if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
+    throw new Error("起始端口无效（需在 1024-65535 之间）");
+  }
+  const usedPorts = checkedPortDraftSet();
+  const ignorePorts = pendingReleasePortsForAssign();
+
   let targets = [...document.querySelectorAll(".assign-check")].filter((box) => {
     if (!box.checked) return false;
     const input = document.querySelector(`[data-port-for="${CSS.escape(box.dataset.tag)}"]`);
-    return !input.value;
+    return !String(input?.value || "").trim();
   });
   if (!targets.length) {
     const visibleBoxes = [...document.querySelectorAll(".assign-check")];
@@ -2227,14 +2332,14 @@ $("autoAssignBtn").addEventListener("click", () => runTask("自动分配可用�
     targets = aliveBoxes.length ? aliveBoxes : visibleBoxes;
     targets.forEach((box) => {
       const input = document.querySelector(`[data-port-for="${CSS.escape(box.dataset.tag)}"]`);
-      if (!input.value) {
+      if (!String(input?.value || "").trim()) {
         box.checked = true;
         assignDraftChecks.set(box.dataset.tag, true);
       }
     });
     targets = targets.filter((box) => {
       const input = document.querySelector(`[data-port-for="${CSS.escape(box.dataset.tag)}"]`);
-      return !input.value;
+      return !String(input?.value || "").trim();
     });
   }
   if (!targets.length) return "没有需要分配的新节点";
@@ -2243,15 +2348,33 @@ $("autoAssignBtn").addEventListener("click", () => runTask("自动分配可用�
     body: JSON.stringify({
       start_port: nextPort,
       count: targets.length,
-      exclude: [...usedPorts]
+      exclude: [...usedPorts],
+      ignore_ports: ignorePorts
     })
+  });
+  const newlyAssigned = new Set(allocation.ports.map(Number));
+  // Clear stale port text on unchecked rows if that port was reallocated.
+  document.querySelectorAll(".assign-check").forEach((box) => {
+    if (box.checked) return;
+    const tag = box.dataset.tag;
+    const input = document.querySelector(`[data-port-for="${CSS.escape(tag)}"]`);
+    if (input && newlyAssigned.has(Number(input.value))) {
+      input.value = "";
+      assignDraftPorts.set(tag, "");
+      input.classList.remove("port-busy");
+      input.parentElement.querySelector(".port-hint")?.remove();
+    }
   });
   targets.forEach((box, index) => {
     const input = document.querySelector(`[data-port-for="${CSS.escape(box.dataset.tag)}"]`);
-    input.value = allocation.ports[index];
-    assignDraftPorts.set(box.dataset.tag, String(allocation.ports[index]));
+    const assigned = String(allocation.ports[index]);
+    input.value = assigned;
+    assignDraftPorts.set(box.dataset.tag, assigned);
+    input.classList.remove("port-busy");
+    input.parentElement.querySelector(".port-hint")?.remove();
     usedPorts.add(allocation.ports[index]);
   });
+  syncAssignSelectionControl();
   const skipped = allocation.skipped || {};
   const skippedEntries = Object.entries(skipped);
   if (skippedEntries.length) {
@@ -2293,20 +2416,23 @@ $("clearAssignBtn").addEventListener("click", () => confirmTask("清空端口分
   autoSelectAliveForAssign = false;
   assignFilterTags = null;
   clearAssignDrafts();
+  clearPortAvailabilityCache();
   document.querySelectorAll(".assign-check").forEach((box) => {
     box.checked = false;
   });
   document.querySelectorAll(".port-input").forEach((input) => {
     input.value = "";
+    input.classList.remove("port-busy");
+    input.parentElement.querySelector(".port-hint")?.remove();
   });
-  await request("/api/assign", { method: "PUT", body: JSON.stringify({ mappings: {} }) });
+  const result = await saveMappings({});
   ports = {};
   validationDetails = {};
   validatingPorts.clear();
-  renderAssignTable();
-  renderPortsTable();
-  renderValidationResults();
-  await refreshStatusOnly();
+  localProxyCheckResults = {};
+  await refresh();
+  if (result.engine_stopped) return "端口分配已清空，已停止引擎并释放端口";
+  if (result.engine_restarted) return "端口分配已清空，已重启节点池路由";
   return "端口分配已清空";
 }));
 
@@ -2314,8 +2440,19 @@ function attachPortInputListeners() {
   document.querySelectorAll(".port-input").forEach((input) => {
     input.addEventListener("blur", () => checkPortInputAvailability(input));
     input.addEventListener("input", () => {
+      const tag = input.dataset.portFor;
+      const raw = input.value.trim();
       // Record the draft so poll-driven re-renders keep the user's edit.
-      assignDraftPorts.set(input.dataset.portFor, input.value);
+      assignDraftPorts.set(tag, input.value);
+      // Typing a port automatically checks the row so saving won't silently drop it.
+      if (raw) {
+        const box = document.querySelector(`.assign-check[data-tag="${CSS.escape(tag)}"]`);
+        if (box && !box.checked) {
+          box.checked = true;
+          assignDraftChecks.set(tag, true);
+          syncAssignSelectionControl();
+        }
+      }
       input.classList.remove("port-busy");
       const hint = input.parentElement.querySelector(".port-hint");
       if (hint) hint.remove();
@@ -2323,35 +2460,61 @@ function attachPortInputListeners() {
   });
 }
 
+function findDuplicateCheckedInput(targetInput, port) {
+  const targetTag = targetInput.dataset.portFor;
+  for (const box of document.querySelectorAll(".assign-check")) {
+    if (!box.checked || box.dataset.tag === targetTag) continue;
+    const otherInput = document.querySelector(`[data-port-for="${CSS.escape(box.dataset.tag)}"]`);
+    if (otherInput && Number(otherInput.value) === port) {
+      return otherInput;
+    }
+  }
+  return null;
+}
+
 async function checkPortInputAvailability(input) {
-  const port = parseInt(input.value, 10);
-  if (!port || port < 1024 || port > 65535) {
+  const tag = input.dataset.portFor;
+  const seq = (_portCheckSeqByTag.get(tag) || 0) + 1;
+  _portCheckSeqByTag.set(tag, seq);
+
+  const raw = input.value.trim();
+  if (!raw) {
     input.classList.remove("port-busy");
-    const hint = input.parentElement.querySelector(".port-hint");
-    if (hint) hint.remove();
+    input.parentElement.querySelector(".port-hint")?.remove();
     return;
   }
-  if (portAvailabilityCache[port] !== undefined) {
-    applyPortAvailability(input, port, portAvailabilityCache[port]);
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    applyPortAvailability(input, port, { available: false, reason: "invalid", label: "端口需在 1024-65535" });
+    return;
+  }
+  const box = document.querySelector(`.assign-check[data-tag="${CSS.escape(tag)}"]`);
+  if (box?.checked && findDuplicateCheckedInput(input, port)) {
+    applyPortAvailability(input, port, { available: false, reason: "duplicate", label: "当前列表中端口重复" });
+    return;
+  }
+  const cached = portAvailabilityCache[port];
+  if (cached && (Date.now() - cached.checkedAt) < PORT_CHECK_CACHE_TTL_MS) {
+    applyPortAvailability(input, port, cached.info);
     return;
   }
   input.classList.remove("port-busy");
-  const hint = input.parentElement.querySelector(".port-hint");
-  if (hint) hint.remove();
-  if (_portCheckTimer) clearTimeout(_portCheckTimer);
-  _portCheckTimer = setTimeout(async () => {
-    try {
-      const result = await request("/api/ports/check", {
-        method: "POST",
-        body: JSON.stringify({ ports: [port] }),
-      });
-      const info = result.ports?.[String(port)];
-      if (info) {
-        portAvailabilityCache[port] = info;
-        applyPortAvailability(input, port, info);
-      }
-    } catch (e) { /* ignore */ }
-  }, 200);
+  input.parentElement.querySelector(".port-hint")?.remove();
+  try {
+    const result = await request("/api/ports/check", {
+      method: "POST",
+      body: JSON.stringify({
+        ports: [port],
+        ignore_ports: visibleMappedPortsForAssign()
+      }),
+    });
+    if (_portCheckSeqByTag.get(tag) !== seq) return;
+    const info = result.ports?.[String(port)];
+    if (info) {
+      portAvailabilityCache[port] = { info, checkedAt: Date.now() };
+      applyPortAvailability(input, port, info);
+    }
+  } catch (e) { /* ignore */ }
 }
 
 function applyPortAvailability(input, port, info) {
@@ -2374,27 +2537,69 @@ function applyPortAvailability(input, port, info) {
 }
 
 async function preCheckAllPorts() {
+  clearPortAvailabilityCache();
+  document.querySelectorAll(".port-input").forEach((input) => {
+    input.classList.remove("port-busy");
+    input.parentElement.querySelector(".port-hint")?.remove();
+  });
+
+  const seenByPort = new Map();
+  const invalidEntries = [];
+  document.querySelectorAll(".assign-check").forEach((box) => {
+    if (!box.checked) return;
+    const tag = box.dataset.tag;
+    const input = document.querySelector(`[data-port-for="${CSS.escape(tag)}"]`);
+    const raw = String(input?.value || "").trim();
+    if (!raw) return;
+    const port = Number(raw);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      invalidEntries.push({ input, raw });
+      return;
+    }
+    if (!seenByPort.has(port)) seenByPort.set(port, []);
+    seenByPort.get(port).push(input);
+  });
+
+  if (invalidEntries.length) {
+    invalidEntries.forEach(({ input }) => applyPortAvailability(input, 0, { available: false, label: "端口需在 1024-65535" }));
+    return {
+      ok: false,
+      error: `存在无效端口：${invalidEntries.map((item) => item.raw).join("，")}（需在 1024-65535 之间）`,
+      busyPorts: []
+    };
+  }
+
+  const duplicatePorts = [];
+  for (const [port, inputs] of seenByPort.entries()) {
+    if (inputs.length > 1) {
+      duplicatePorts.push(port);
+      inputs.forEach((input) => applyPortAvailability(input, port, { available: false, label: "当前列表中端口重复" }));
+    }
+  }
+  if (duplicatePorts.length) {
+    return {
+      ok: false,
+      error: `存在重复端口：${duplicatePorts.join("，")}。请为每个勾选节点分配不同端口。`,
+      busyPorts: []
+    };
+  }
+
   const mappings = collectMappings();
   const portList = Object.keys(mappings).map(Number);
   if (!portList.length) return { ok: true, mappings };
-  const currentPorts = new Set(Object.keys(ports).map(String));
   try {
     const result = await request("/api/ports/check", {
       method: "POST",
-      body: JSON.stringify({ ports: portList }),
+      body: JSON.stringify({
+        ports: portList,
+        ignore_ports: visibleMappedPortsForAssign()
+      }),
     });
     const busyPorts = [];
     for (const [portText, info] of Object.entries(result.ports || {})) {
+      portAvailabilityCache[Number(portText)] = { info, checkedAt: Date.now() };
       if (info.available) continue;
-      // Re-saving an existing mapping must not be treated as a conflict.
-      if (
-        currentPorts.has(String(portText))
-        && (info.reason === "project-listening" || info.reason === "project-mapped")
-      ) {
-        continue;
-      }
       busyPorts.push({ port: Number(portText), ...info });
-      portAvailabilityCache[Number(portText)] = info;
     }
     if (busyPorts.length) {
       const detail = busyPorts
@@ -2404,7 +2609,7 @@ async function preCheckAllPorts() {
       return { ok: false, error: `以下端口不可用：${detail}。请更换后再保存。`, busyPorts };
     }
   } catch (e) {
-    /* 如果检查失败，继续保存 */
+    /* 如果检查接口本身异常，继续交由保存接口兜底校验 */
   }
   return { ok: true, mappings };
 }
@@ -2415,16 +2620,8 @@ $("saveAssignBtn").addEventListener("click", () => runTask("保存端口映射",
     document.querySelectorAll(".port-input").forEach((input) => {
       const port = parseInt(input.value, 10);
       if (port && check.busyPorts.some((item) => item.port === port)) {
-        input.classList.add("port-busy");
         const info = check.busyPorts.find((item) => item.port === port);
-        const label = info?.label || info?.reason || "不可用";
-        let hint = input.parentElement.querySelector(".port-hint");
-        if (!hint) {
-          hint = document.createElement("span");
-          hint.className = "port-hint";
-          input.parentElement.appendChild(hint);
-        }
-        hint.textContent = label;
+        applyPortAvailability(input, port, info);
       }
     });
     throw new Error(check.error);
@@ -2444,6 +2641,7 @@ $("engineToggleBtn").addEventListener("click", () => {
     || (statusSnapshot.failed_listeners || []).length > 0
   );
   return runTask(needsRecovery ? "修复引擎" : running ? "暂停引擎" : "启动引擎", async () => {
+    clearPortAvailabilityCache();
     await request(needsRecovery || !running ? "/api/start" : "/api/stop", { method: "POST", body: "{}" });
     await refresh();
   });

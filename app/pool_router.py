@@ -226,6 +226,7 @@ class PoolRouterManager:
         process = self.process
         self.process = None
         self.started_at = None
+        self._orphan_pids = []
         if not process or process.poll() is not None:
             await asyncio.to_thread(self._stop_managed_orphans)
             return
@@ -322,7 +323,10 @@ def _unavailable_router_listeners(
 
 
 def _parse_listen_addr(addr: str) -> tuple[str, int | None]:
-    """Parse a host:port listen address, returning (host, port)."""
+    """Parse a host:port or [ipv6]:port listen address, returning (host, port)."""
+    match = re.match(r"^\[([^\]]+)\]:([0-9]+)$", addr)
+    if match:
+        return match.group(1), int(match.group(2))
     match = re.match(r"^(.+):([0-9]+)$", addr)
     if not match:
         return addr, None
@@ -330,7 +334,10 @@ def _parse_listen_addr(addr: str) -> tuple[str, int | None]:
 
 
 def _can_bind_tcp_port(host: str, port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((host, port))
         except OSError:

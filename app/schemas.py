@@ -79,12 +79,14 @@ class PortTestRequest(BaseModel):
 
 class PortAvailabilityRequest(BaseModel):
     ports: list[int]
+    ignore_ports: list[int] = Field(default_factory=list)
 
 
 class PortAllocateRequest(BaseModel):
     start_port: int = 8001
     count: int
-    exclude: list[int] = []
+    exclude: list[int] = Field(default_factory=list)
+    ignore_ports: list[int] = Field(default_factory=list)
 
 
 class LocalProxyCheckRequest(BaseModel):

@@ -23,10 +23,9 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger("proxy_pool_manager")
 
-from .engine import EngineError, EngineManager
+from .engine import EngineError, EngineManager, _can_bind_tcp_port, diagnose_bind_failure, inspect_tcp_ports
 from .jobs import JobManager
 from .routes.auth import AUTH_SESSION_TTL_SECONDS, AuthContext, create_auth_router
-from .engine import _can_bind_tcp_port
 from .generator import ConfigError, generate_config, generate_pool_router_config
 from .geoip import geoip_compact_summary, geoip_summary, lookup_geoip, prune_expired_geoip
 from .models import (
@@ -884,6 +883,8 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         engine_running: bool | None = None,
         project_listening: set[int] | None = None,
         reserved: dict[int, tuple[str, str]] | None = None,
+        pool_by_port: dict[int, ProxyPool] | None = None,
+        tcp_info: dict[int, dict] | None = None,
     ) -> dict:
         if port < 1024 or port > 65535:
             return {"available": False, "reason": "invalid", "label": "端口无效"}
@@ -898,23 +899,32 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         if port in reserved:
             reason, label = reserved[port]
             return {"available": False, "reason": reason, "label": label}
+        if pool_by_port is None:
+            pool_by_port = {pool.listen_port: pool for pool in app_state.pools}
+        if port in pool_by_port:
+            pool = pool_by_port[port]
+            return {
+                "available": False,
+                "reason": "project-pool",
+                "label": f"已被节点池「{pool.name}」占用",
+            }
         if engine_running is None:
             engine_running = engine_manager.status().running
         if project_listening is None:
             project_listening = set(_listening_local_ports([port])) if engine_running else set()
-        if engine_running:
-            if port in project_listening:
-                return {
-                    "available": False,
-                    "reason": "project-listening",
-                    "label": "本项目正在监听",
-                }
-        available = _can_bind_tcp_port(port)
-        return {
-            "available": available,
-            "reason": "available" if available else "busy",
-            "label": "可用" if available else "系统不可绑定",
-        }
+        if engine_running and port in project_listening:
+            return {
+                "available": False,
+                "reason": "project-listening",
+                "label": "本项目正在监听",
+            }
+        if _can_bind_tcp_port(port):
+            return {
+                "available": True,
+                "reason": "available",
+                "label": "可用",
+            }
+        return diagnose_bind_failure(port, tcp_info=tcp_info)
 
     async def local_proxy_port_open(port: int) -> bool:
         def check() -> bool:
@@ -973,31 +983,39 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             )
         return result
 
-    def allocate_available_ports(start_port: int, count: int, exclude: list[int]) -> dict:
+    def allocate_available_ports(
+        start_port: int,
+        count: int,
+        exclude: list[int],
+        ignore_ports: list[int] | None = None,
+    ) -> dict:
         if count < 0 or count > 1000:
             raise HTTPException(status_code=400, detail="Invalid allocation count")
         if start_port < 1024 or start_port > 65535:
             raise HTTPException(status_code=400, detail=f"Invalid start port: {start_port}")
-        # Caller-provided excludes (UI drafts) plus every port this app already owns.
-        # Ownership must be skipped even when the engine is stopped, otherwise auto
-        # assign reuses mapped/pool ports that are only present in state, not DOM.
+        # Caller-provided excludes (UI drafts) plus every port this app already owns,
+        # minus mapped ports explicitly marked as pending release/reassignment.
         excluded = {int(port) for port in exclude}
-        owned_ports = set(runtime_ports())
+        ignored = {int(port) for port in (ignore_ports or [])}
+        mapped_set = set(mapped_ports())
+        active_mapped = mapped_set - ignored
+        pool_by_port = {pool.listen_port: pool for pool in app_state.pools}
         reserved = reserved_ports()
         engine_running = engine_manager.status().running
-        project_listening = (
-            set(cached_listening_ports(mapped_ports()))
-            if engine_running
-            else set()
-        )
+        if not engine_running:
+            project_listening: set[int] = set()
+        elif router_mode():
+            project_listening = set(router_listener_ports) if pool_router.payload()["running"] else set()
+        else:
+            project_listening = set(cached_listening_ports(mapped_ports()))
         ports: list[int] = []
         skipped: dict[str, dict] = {}
+        tcp_info: dict[int, dict] | None = None
         port = start_port
-        scanned = 0
-        # Cap scan window so a pathological start port cannot walk the whole range.
-        max_scan = max(count * 20, 512)
-        while len(ports) < count and port <= 65535 and scanned < max_scan:
-            scanned += 1
+        probes = 0
+        # Cap actual OS bind probes (do not burn budget skipping already-known exclusions/mappings).
+        max_probes = max(count * 20, 512)
+        while len(ports) < count and port <= 65535 and probes < max_probes:
             if port in excluded:
                 skipped.setdefault(
                     str(port),
@@ -1005,34 +1023,89 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 )
                 port += 1
                 continue
-            if port in owned_ports:
+            if port in reserved:
+                reason, label = reserved[port]
+                skipped[str(port)] = {"available": False, "reason": reason, "label": label}
+                port += 1
+                continue
+            if port in pool_by_port:
                 skipped[str(port)] = {
                     "available": False,
-                    "reason": "project-mapped",
-                    "label": "已分配/池端口",
+                    "reason": "project-pool",
+                    "label": f"已被节点池「{pool_by_port[port].name}」占用",
                 }
                 port += 1
                 continue
-            diagnostic = port_diagnostic(
-                port,
-                engine_running=engine_running,
-                project_listening=project_listening,
-                reserved=reserved,
-            )
-            if diagnostic["available"]:
-                ports.append(port)
+            if port in active_mapped:
+                skipped[str(port)] = {
+                    "available": False,
+                    "reason": "project-mapped",
+                    "label": "已分配端口",
+                }
+                port += 1
+                continue
+            if port in ignored and port in mapped_set:
+                if engine_running and port in project_listening:
+                    ports.append(port)
+                    port += 1
+                    continue
+                probes += 1
+                if engine_running and port not in project_listening and not _can_bind_tcp_port(port):
+                    skipped[str(port)] = {
+                        "available": False,
+                        "reason": "project-mapped-conflict",
+                        "label": "已分配但被其他程序占用",
+                    }
+                    port += 1
+                    continue
+                if _can_bind_tcp_port(port):
+                    ports.append(port)
+                else:
+                    if tcp_info is None:
+                        tcp_info = inspect_tcp_ports(range(port, min(65536, port + 256)))
+                    skipped[str(port)] = diagnose_bind_failure(port, tcp_info=tcp_info)
+                port += 1
+                continue
+            probes += 1
+            if not _can_bind_tcp_port(port):
+                if tcp_info is None:
+                    tcp_info = inspect_tcp_ports(range(port, min(65536, port + 256)))
+                skipped[str(port)] = diagnose_bind_failure(port, tcp_info=tcp_info)
             else:
-                skipped[str(port)] = diagnostic
+                ports.append(port)
             port += 1
         if len(ports) < count:
             raise HTTPException(
                 status_code=409,
                 detail=(
                     f"Could not allocate {count} ports from {start_port}; "
-                    f"found {len(ports)} available ports after scanning {scanned}."
+                    f"found {len(ports)} available ports after probing {probes} candidates."
                 ),
             )
         return {"ports": ports, "skipped": skipped}
+
+    def clear_runtime_port_caches(*, expected_ports: list[int] | None = None) -> None:
+        nonlocal router_listener_ports, router_failed_listeners
+        router_listener_ports = set()
+        router_failed_listeners = []
+        listening_ports_cache["ports"] = set()
+        listening_ports_cache["expected"] = (
+            list(expected_ports) if expected_ports is not None else runtime_ports()
+        )
+        listening_ports_cache["checked_at"] = time.time()
+
+    async def wait_for_ports_released(ports: list[int], timeout_seconds: float = 1.5) -> None:
+        targets = sorted({int(port) for port in ports if 1024 <= int(port) <= 65535})
+        if not targets:
+            return
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
+        while True:
+            pending = await asyncio.to_thread(
+                lambda: [port for port in targets if not _can_bind_tcp_port(port)]
+            )
+            if not pending or asyncio.get_running_loop().time() >= deadline:
+                return
+            await asyncio.sleep(0.05)
 
     async def wait_for_runtime_ports(timeout_seconds: float = 8.0) -> None:
         expected = runtime_ports()
@@ -2014,22 +2087,41 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
         previous_mappings = app_state.port_mappings
         reserved = reserved_ports()
+        pool_by_port = {pool.listen_port: pool for pool in app_state.pools}
         unavailable: list[str] = []
+        tcp_info: dict[int, dict] | None = None
         for port_text in mappings:
+            port = int(port_text)
+            if port in pool_by_port:
+                unavailable.append(f"{port}（已被节点池「{pool_by_port[port].name}」占用）")
+                continue
             if port_text in previous_mappings:
                 continue
-            port = int(port_text)
             if port in reserved:
                 unavailable.append(f"{port}（{reserved[port][1]}）")
                 continue
             if not _can_bind_tcp_port(port):
-                unavailable.append(f"{port}（系统不可绑定）")
+                if tcp_info is None:
+                    tcp_info = await asyncio.to_thread(
+                        inspect_tcp_ports, [int(p) for p in mappings]
+                    )
+                diag = diagnose_bind_failure(port, tcp_info=tcp_info)
+                unavailable.append(f"{port}（{diag['label']}）")
         if unavailable:
             raise HTTPException(
                 status_code=409,
                 detail=f"以下端口不可用，无法分配：{', '.join(unavailable)}。请更换端口后重试。",
             )
 
+        was_engine_running = engine_manager.status().running
+        was_router_running = bool(pool_router.payload().get("running"))
+        if (was_engine_running or was_router_running) and node_test_running():
+            raise HTTPException(
+                status_code=409,
+                detail="A node test is running. Wait for it to finish before restarting the engine.",
+            )
+
+        released_ports = [int(port) for port in previous_mappings if port not in mappings]
         app_state.port_mappings = dict(sorted(mappings.items(), key=lambda item: int(item[0])))
 
         def same_port_node(port: str) -> bool:
@@ -2050,20 +2142,22 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         await save_async()
         restarted = False
         stopped = False
-        if engine_manager.status().running:
-            if node_test_running():
-                raise HTTPException(
-                    status_code=409,
-                    detail="A node test is running. Wait for it to finish before restarting the engine.",
-                )
+        if was_engine_running or was_router_running:
             if runtime_ports():
                 try:
                     await restart_runtime()
+                    remaining_runtime = set(runtime_ports())
+                    await wait_for_ports_released(
+                        [port for port in released_ports if port not in remaining_runtime]
+                    )
                     restarted = True
                 except (ConfigError, EngineError, PoolRouterError) as exc:
                     raise HTTPException(status_code=400, detail=f"Port mappings saved, but engine restart failed: {exc}") from exc
             else:
+                await pool_router.stop()
                 await engine_manager.stop()
+                clear_runtime_port_caches(expected_ports=[])
+                await wait_for_ports_released(released_ports)
                 stopped = True
         return {
             "ok": True,
@@ -2138,6 +2232,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         else:
             await pool_router.stop()
             await engine_manager.stop()
+            clear_runtime_port_caches(expected_ports=[])
 
     def require_pool_router() -> None:
         if not pool_router.available():
@@ -2323,9 +2418,17 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
     @app.post("/api/ports/check")
     async def check_ports(payload: PortAvailabilityRequest):
+        if engine_manager.status().running and router_mode() and pool_router.payload().get("running"):
+            try:
+                await refresh_router_listener_ports()
+            except PoolRouterError:
+                pass
+
         def run_check() -> dict:
             checked = {}
             reserved = reserved_ports()
+            pool_by_port = {pool.listen_port: pool for pool in app_state.pools}
+            ignored = {int(port) for port in payload.ignore_ports}
             engine_running = engine_manager.status().running
             if not engine_running:
                 project_listening: set[int] = set()
@@ -2338,44 +2441,83 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             else:
                 # Fresh probe for explicit check requests; keep it off the event loop.
                 project_listening = set(_listening_local_ports(mapped_ports()))
-            owned = set(runtime_ports())
+            tcp_info: dict[int, dict] | None = None
             for port in payload.ports:
-                if port in owned and str(port) in app_state.port_mappings:
-                    # Already mapped ports are "in use by this project" even when
-                    # the engine is stopped (bind would otherwise look free).
-                    if not engine_running or port not in project_listening:
-                        if engine_running and not _can_bind_tcp_port(port):
-                            # Mapped but not served and not bindable: a foreign
-                            # process holds the port, so the runtime skipped it.
-                            checked[str(port)] = {
-                                "available": False,
-                                "reason": "project-mapped-conflict",
-                                "label": "已分配但被其他程序占用",
-                            }
-                        else:
-                            checked[str(port)] = {
-                                "available": False,
-                                "reason": "project-mapped",
-                                "label": "已分配端口",
-                            }
+                if port < 1024 or port > 65535:
+                    checked[str(port)] = {"available": False, "reason": "invalid", "label": "端口无效"}
+                    continue
+                if port in reserved:
+                    reason, label = reserved[port]
+                    checked[str(port)] = {"available": False, "reason": reason, "label": label}
+                    continue
+                if port in pool_by_port:
+                    checked[str(port)] = {
+                        "available": False,
+                        "reason": "project-pool",
+                        "label": f"已被节点池「{pool_by_port[port].name}」占用",
+                    }
+                    continue
+                if str(port) in app_state.port_mappings:
+                    if engine_running and port not in project_listening and not _can_bind_tcp_port(port):
+                        # Mapped but not served and not bindable: a foreign
+                        # process holds the port, so the runtime skipped it.
+                        if tcp_info is None:
+                            tcp_info = inspect_tcp_ports(payload.ports)
+                        extra = diagnose_bind_failure(port, tcp_info=tcp_info)
+                        item = {
+                            "available": False,
+                            "reason": "project-mapped-conflict",
+                            "label": "已分配但被其他程序占用",
+                        }
+                        if extra.get("owner_pid"):
+                            item["owner_pid"] = extra["owner_pid"]
+                        if extra.get("owner_process"):
+                            item["owner_process"] = extra["owner_process"]
+                        checked[str(port)] = item
                         continue
-                checked[str(port)] = port_diagnostic(
-                    port,
-                    engine_running=engine_running,
-                    project_listening=project_listening,
-                    reserved=reserved,
-                )
+                    if port in ignored:
+                        checked[str(port)] = {
+                            "available": True,
+                            "reason": "reusable",
+                            "label": "可复用（保存后释放原映射）",
+                        }
+                        continue
+                    if engine_running and port in project_listening:
+                        checked[str(port)] = {
+                            "available": False,
+                            "reason": "project-listening",
+                            "label": "本项目正在监听",
+                        }
+                    else:
+                        checked[str(port)] = {
+                            "available": False,
+                            "reason": "project-mapped",
+                            "label": "已分配端口",
+                        }
+                    continue
+                if not _can_bind_tcp_port(port):
+                    if tcp_info is None:
+                        tcp_info = inspect_tcp_ports(payload.ports)
+                    checked[str(port)] = diagnose_bind_failure(port, tcp_info=tcp_info)
+                else:
+                    checked[str(port)] = {"available": True, "reason": "available", "label": "可用"}
             return checked
 
         return {"ports": await asyncio.to_thread(run_check)}
 
     @app.post("/api/ports/allocate")
     async def allocate_ports(payload: PortAllocateRequest):
+        if engine_manager.status().running and router_mode() and pool_router.payload().get("running"):
+            try:
+                await refresh_router_listener_ports()
+            except PoolRouterError:
+                pass
         return await asyncio.to_thread(
             allocate_available_ports,
             payload.start_port,
             payload.count,
             payload.exclude,
+            payload.ignore_ports,
         )
 
     @app.post("/api/proxy-check")
@@ -2610,8 +2752,17 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
     @app.post("/api/stop")
     async def stop():
+        previously_listening = sorted(
+            set(router_listener_ports)
+            | set(listening_ports_cache.get("ports") or set())
+            | set(runtime_ports())
+        )
+        was_running = engine_manager.status().running or bool(pool_router.payload().get("running"))
         await pool_router.stop()
         await engine_manager.stop()
+        clear_runtime_port_caches()
+        if was_running and previously_listening:
+            await wait_for_ports_released(previously_listening)
         return {"ok": True, "engine": engine_manager.status().model_dump()}
 
     @app.post("/api/doctor")

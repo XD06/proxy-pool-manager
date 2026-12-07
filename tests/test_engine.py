@@ -1,13 +1,22 @@
 import asyncio
 import io
 import json
+import os
 import platform
+import socket
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from app.engine import EngineError, EngineManager, _config_listen_ports, _drop_unavailable_inbounds
+from app.engine import (
+    EngineError,
+    EngineManager,
+    _can_bind_tcp_port,
+    _config_listen_ports,
+    _drop_unavailable_inbounds,
+    diagnose_bind_failure,
+)
 from app.models import EngineStatus
 
 
@@ -336,3 +345,22 @@ def test_extract_binary_returns_expected_member(tmp_path):
 
     assert result.name == "sing-box.exe"
     assert result.read_text(encoding="utf-8") == "binary"
+
+
+def test_real_tcp_port_bind_and_diagnose_detects_listener_and_release():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    port = sock.getsockname()[1]
+    try:
+        assert _can_bind_tcp_port(port) is False
+        diag = diagnose_bind_failure(port)
+        assert diag["available"] is False
+        assert diag["reason"] == "busy"
+        if os.name == "nt":
+            assert diag.get("owner_pid") == os.getpid()
+            assert str(os.getpid()) in diag["label"]
+    finally:
+        sock.close()
+
+    assert _can_bind_tcp_port(port) is True
