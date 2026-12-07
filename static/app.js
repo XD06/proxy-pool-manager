@@ -1544,30 +1544,145 @@ function smoothTrafficPath(points) {
   return path;
 }
 
+let _trafficChartSeries = [];
+let _selectedTrafficId = "";
+
+function formatCompactTime(epochSeconds) {
+  const num = Number(epochSeconds || 0);
+  if (!num) return "—";
+  const d = new Date(num * 1000);
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return `${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+}
+
 function renderTrafficChart(series = []) {
   const chart = $("trafficChart");
   if (!chart) return;
+  _trafficChartSeries = Array.isArray(series) ? series : [];
   if (!series.length) {
     chart.innerHTML = `<div class="empty"><strong>暂无流量数据</strong><span>启动引擎后，监控会每 15 秒聚合一次公开端口的流量。</span></div>`;
     return;
   }
+  const hasTraffic = series.some((item) => Number(item.download || 0) > 0 || Number(item.upload || 0) > 0);
   const maxValue = Math.max(1, ...series.flatMap((item) => [Number(item.download || 0), Number(item.upload || 0)]));
   const downloadPoints = trafficPoints(smoothTrafficSeries(series, "download"), "download", maxValue);
   const uploadPoints = trafficPoints(smoothTrafficSeries(series, "upload"), "upload", maxValue);
   const download = smoothTrafficPath(downloadPoints);
   const upload = smoothTrafficPath(uploadPoints);
-  const downloadArea = `${download} L${downloadPoints.at(-1).x.toFixed(1)},124 L${downloadPoints[0].x.toFixed(1)},124 Z`;
-  const uploadArea = `${upload} L${uploadPoints.at(-1).x.toFixed(1)},124 L${uploadPoints[0].x.toFixed(1)},124 Z`;
+  const downloadArea = series.length > 1
+    ? `${download} L${downloadPoints.at(-1).x.toFixed(1)},124 L${downloadPoints[0].x.toFixed(1)},124 Z`
+    : "";
+  const uploadArea = series.length > 1
+    ? `${upload} L${uploadPoints.at(-1).x.toFixed(1)},124 L${uploadPoints[0].x.toFixed(1)},124 Z`
+    : "";
   const first = new Date(Number(series[0].bucket_start) * 1000).toLocaleString();
   const last = new Date(Number(series[series.length - 1].bucket_start) * 1000).toLocaleString();
-  const labels = [series[0], series[Math.floor(series.length / 2)], series.at(-1)].map((item) => new Date(Number(item.bucket_start) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
-  chart.innerHTML = `<svg viewBox="0 0 620 150" preserveAspectRatio="none" role="img" aria-labelledby="trafficChartTitle trafficChartDesc"><title id="trafficChartTitle">流量趋势</title><desc id="trafficChartDesc">范围从 ${escapeHtml(first)} 到 ${escapeHtml(last)}。下载总量 ${formatTraffic(series.reduce((sum, item) => sum + Number(item.download || 0), 0))}，上传总量 ${formatTraffic(series.reduce((sum, item) => sum + Number(item.upload || 0), 0))}。</desc><g class="traffic-grid"><path d="M0 24H620M0 74H620M0 124H620"/></g><path class="traffic-area download" d="${downloadArea}"/><path class="traffic-area upload" d="${uploadArea}"/><path class="traffic-line download" d="${download}"/><path class="traffic-line upload" d="${upload}"/><g class="traffic-axis"><text x="2" y="144">${escapeHtml(labels[0])}</text><text x="310" y="144" text-anchor="middle">${escapeHtml(labels[1])}</text><text x="618" y="144" text-anchor="end">${escapeHtml(labels[2])}</text></g></svg>`;
+  const fmtTick = (item) => new Date(Number(item.bucket_start) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  let axisHtml = "";
+  if (series.length === 1) {
+    axisHtml = `<text x="310" y="144" text-anchor="middle">${escapeHtml(fmtTick(series[0]))}（仅 1 个采样桶）</text>`;
+  } else if (series.length === 2) {
+    axisHtml = `<text x="4" y="144">${escapeHtml(fmtTick(series[0]))}</text><text x="616" y="144" text-anchor="end">${escapeHtml(fmtTick(series[1]))}</text>`;
+  } else {
+    const mid = series[Math.floor(series.length / 2)];
+    axisHtml = `<text x="4" y="144">${escapeHtml(fmtTick(series[0]))}</text><text x="310" y="144" text-anchor="middle">${escapeHtml(fmtTick(mid))}</text><text x="616" y="144" text-anchor="end">${escapeHtml(fmtTick(series.at(-1)))}</text>`;
+  }
+  const yTopLabel = hasTraffic ? formatTraffic(maxValue) : "0 B";
+  const yMidLabel = hasTraffic ? formatTraffic(maxValue / 2) : "";
+  const singleDots = series.length === 1
+    ? `<circle cx="${downloadPoints[0].x.toFixed(1)}" cy="${downloadPoints[0].y.toFixed(1)}" r="4" fill="var(--chart-down)"/><circle cx="${uploadPoints[0].x.toFixed(1)}" cy="${uploadPoints[0].y.toFixed(1)}" r="3.5" fill="var(--chart-up)"/>`
+    : "";
+  chart.innerHTML = `<svg viewBox="0 0 620 150" preserveAspectRatio="none" role="img" aria-labelledby="trafficChartTitle trafficChartDesc">
+    <title id="trafficChartTitle">流量趋势</title>
+    <desc id="trafficChartDesc">范围从 ${escapeHtml(first)} 到 ${escapeHtml(last)}。下载总量 ${formatTraffic(series.reduce((sum, item) => sum + Number(item.download || 0), 0))}，上传总量 ${formatTraffic(series.reduce((sum, item) => sum + Number(item.upload || 0), 0))}。</desc>
+    <defs>
+      <linearGradient id="ppmDownGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="var(--chart-down)" stop-opacity="0.28"/>
+        <stop offset="100%" stop-color="var(--chart-down)" stop-opacity="0.02"/>
+      </linearGradient>
+      <linearGradient id="ppmUpGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="var(--chart-up)" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="var(--chart-up)" stop-opacity="0.01"/>
+      </linearGradient>
+    </defs>
+    <g class="traffic-grid"><path d="M0 24H620M0 74H620M0 124H620" stroke-dasharray="3 3"/></g>
+    <g class="traffic-axis"><text x="616" y="20" text-anchor="end">${escapeHtml(yTopLabel)}</text>${yMidLabel ? `<text x="616" y="70" text-anchor="end">${escapeHtml(yMidLabel)}</text>` : ""}</g>
+    ${downloadArea ? `<path class="traffic-area download" d="${downloadArea}" style="fill:url(#ppmDownGrad)"/>` : ""}
+    ${uploadArea ? `<path class="traffic-area upload" d="${uploadArea}" style="fill:url(#ppmUpGrad)"/>` : ""}
+    <path class="traffic-line download" d="${download}"/>
+    <path class="traffic-line upload" d="${upload}"/>
+    ${singleDots}
+    <line class="traffic-crosshair hidden" x1="0" y1="16" x2="0" y2="124"/>
+    <g class="traffic-axis">${axisHtml}</g>
+  </svg>
+  <div class="traffic-chart-tip hidden" aria-hidden="true"></div>`;
+}
+
+function renderTrafficDonut(items = []) {
+  const box = $("trafficDonut");
+  const meta = $("trafficDonutMeta");
+  if (!box) return;
+  const palette = ["#199e70", "#3987e5", "#7c6ee6", "#c98500", "#94a3b8"];
+  const ranked = [...items]
+    .map((item) => ({
+      id: String(item.entity_id || ""),
+      label: item.name && item.name !== item.entity_id ? item.name : (trafficEntityType === "port" ? `:${item.entity_id}` : String(item.entity_id || "-")),
+      bytes: Number(item.download || 0) + Number(item.upload || 0)
+    }))
+    .filter((row) => row.bytes > 0)
+    .sort((a, b) => b.bytes - a.bytes);
+  const total = ranked.reduce((sum, row) => sum + row.bytes, 0);
+  if (meta) {
+    meta.textContent = total > 0 ? `${ranked.length} 活跃 / 共 ${items.length}` : `共 ${items.length} · 待流量`;
+  }
+  if (!total) {
+    box.innerHTML = `
+      <div class="donut-empty">
+        <svg viewBox="0 0 100 100" class="donut-svg" aria-hidden="true">
+          <circle cx="50" cy="50" r="38" fill="none" stroke="var(--soft-hover)" stroke-width="11"/>
+          <text x="50" y="49" text-anchor="middle" class="donut-total">0 B</text>
+          <text x="50" y="63" text-anchor="middle" class="donut-sub">等待流量</text>
+        </svg>
+        <p class="muted">当前时间窗内暂无流量占比分布，开启引擎并产生请求后自动绘制。</p>
+      </div>`;
+    return;
+  }
+  const top = ranked.slice(0, 4);
+  const restBytes = ranked.slice(4).reduce((sum, row) => sum + row.bytes, 0);
+  if (restBytes > 0) top.push({ id: "", label: "其他", bytes: restBytes });
+  const r = 38;
+  const circ = 2 * Math.PI * r;
+  let offset = 0;
+  const arcs = top.map((seg, idx) => {
+    const frac = seg.bytes / total;
+    const len = Math.max(2, frac * circ);
+    const dashOffset = -offset;
+    offset += frac * circ;
+    return `<circle cx="50" cy="50" r="${r}" fill="none" stroke="${palette[idx % palette.length]}" stroke-width="11" stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 50 50)"/>`;
+  }).join("");
+  box.innerHTML = `
+    <div class="donut-layout">
+      <svg viewBox="0 0 100 100" class="donut-svg" role="img" aria-label="流量分布环形图">
+        <circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--soft)" stroke-width="11"/>
+        ${arcs}
+        <text x="50" y="48" text-anchor="middle" class="donut-total">${escapeHtml(formatTraffic(total))}</text>
+        <text x="50" y="62" text-anchor="middle" class="donut-sub">总吞吐</text>
+      </svg>
+      <ul class="traffic-donut-legend">${top.map((seg, idx) => {
+        const pct = Math.max(1, Math.round((seg.bytes / total) * 100));
+        return `<li><i style="background:${palette[idx % palette.length]}"></i><span class="legend-name" title="${escapeHtml(seg.label)}">${escapeHtml(seg.label)}</span><b class="mono">${pct}%</b><small class="mono">${escapeHtml(formatTraffic(seg.bytes))}</small></li>`;
+      }).join("")}</ul>
+    </div>`;
 }
 
 function renderTrafficEvents(items = []) {
   const target = $("trafficEvents");
   if (!target) return;
-  target.innerHTML = items.length ? items.slice(0, 5).map((item) => `<article><strong>${escapeHtml(item.event_type || "事件")}</strong><span>${escapeHtml(item.message || "-")}</span><small>${new Date(Number(item.created_at) * 1000).toLocaleString()}</small></article>`).join("") : `<div class="empty"><strong>暂无运行事件</strong><span>节点池操作和运行状态变更将显示在这里。</span></div>`;
+  target.innerHTML = items.length
+    ? items.slice(0, 5).map((item) => `<article><strong>${escapeHtml(item.event_type || "事件")}</strong><span>${escapeHtml(item.message || "-")}</span><small>${escapeHtml(formatCompactTime(item.created_at))}</small></article>`).join("")
+    : `<div class="traffic-events-ok"><i aria-hidden="true"></i><span>运行平稳 · 暂无节点池变更或异常事件</span></div>`;
 }
 
 function renderTrafficTable(items = []) {
@@ -1579,25 +1694,119 @@ function renderTrafficTable(items = []) {
     target.innerHTML = `<div class="empty"><strong>暂无${trafficEntityType === "port" ? "端口" : trafficEntityType === "pool" ? "节点池" : "节点"}流量</strong><span>等待公开端口产生流量，或调整筛选条件。</span></div>`;
     return;
   }
-  const labels = { port: "端口", pool: "节点池", node: "节点" };
-  const visible = filtered.slice(0, trafficDisplayLimit);
-  const maxTraffic = Math.max(1, ...visible.map((item) => Number(item.download || 0)));
-  target.innerHTML = `<table><thead><tr><th>${labels[trafficEntityType]}</th><th>下载</th><th>上传</th><th>活跃连接</th><th>最后活动</th><th>查看</th></tr></thead><tbody>${visible.map((item) => {
-    const pct = Math.max(4, Math.min(100, Math.round((Number(item.download || 0) / maxTraffic) * 100)));
-    const bar = Number(item.download || 0) > 0 ? `<span class="traffic-prop-bar"><i style="width:${pct}%"></i></span>` : "";
-    return `<tr><td data-label="${labels[trafficEntityType]}"><strong>${escapeHtml(item.name || item.entity_id)}</strong><small class="mono">${escapeHtml(item.entity_id)}</small></td><td data-label="下载">${formatTraffic(item.download)}${bar}</td><td data-label="上传">${formatTraffic(item.upload)}</td><td data-label="活跃连接">${Number(item.active || 0)}</td><td data-label="最后活动">${item.last_activity ? new Date(Number(item.last_activity) * 1000).toLocaleString() : "—"}</td><td data-label="查看"><button data-traffic-detail="${escapeHtml(item.entity_id)}">详情</button></td></tr>`;
-  }).join("")}</tbody></table>${filtered.length > trafficDisplayLimit ? `<div class="traffic-table-more"><span>显示前 ${trafficDisplayLimit} 条活跃记录</span><button data-traffic-show-more>展开全部 ${filtered.length} 条</button></div>` : ""}`;
+  const activeItems = [];
+  const idleItems = [];
+  filtered.forEach((item) => {
+    const total = Number(item.download || 0) + Number(item.upload || 0);
+    if (total > 0 || Number(item.active || 0) > 0) activeItems.push(item);
+    else idleItems.push(item);
+  });
+  activeItems.sort((a, b) => (Number(b.download || 0) + Number(b.upload || 0)) - (Number(a.download || 0) + Number(a.upload || 0)));
+  const combined = [...activeItems, ...idleItems];
+  const visible = combined.slice(0, trafficDisplayLimit);
+  const visibleActive = visible.filter((item) => activeItems.includes(item));
+  const visibleIdle = visible.filter((item) => idleItems.includes(item));
+  const maxTotal = Math.max(1, ...visibleActive.map((item) => Number(item.download || 0) + Number(item.upload || 0)));
+
+  const displayParts = (item) => {
+    const id = String(item.entity_id || "");
+    const name = String(item.name || "");
+    const hasDistinctName = Boolean(name && name !== id);
+    const badge = trafficEntityType === "port" ? `:${id}` : id;
+    const title = hasDistinctName ? name : (trafficEntityType === "port" ? `端口 ${id}` : id);
+    return { id, badge, title, hasDistinctName };
+  };
+
+  const activeHtml = visibleActive.length ? `
+    <div class="traffic-rank-list">${visibleActive.map((item) => {
+      const { id, badge, title, hasDistinctName } = displayParts(item);
+      const down = Number(item.download || 0);
+      const up = Number(item.upload || 0);
+      const total = down + up;
+      const barPct = total > 0 ? Math.max(3, Math.round((total / maxTotal) * 100)) : 0;
+      const downShare = total > 0 ? Math.round((down / total) * 100) : 100;
+      const actCount = Number(item.active || 0);
+      const selected = _selectedTrafficId === id ? " is-selected" : "";
+      return `
+        <button type="button" class="traffic-rank-row${selected}" data-traffic-detail="${escapeHtml(id)}">
+          <div class="rank-row-main">
+            ${trafficEntityType === "port" ? `<span class="rank-id-pill mono">${escapeHtml(badge)}</span>` : ""}
+            <span class="rank-row-name" title="${escapeHtml(hasDistinctName ? `${title} (${id})` : title)}">${escapeHtml(title)}</span>
+            ${actCount > 0 ? `<span class="rank-active-pill">${actCount} 活跃</span>` : ""}
+            <small class="rank-row-time mono">${escapeHtml(formatCompactTime(item.last_activity))}</small>
+          </div>
+          <div class="rank-row-metrics">
+            <div class="rank-row-bytes mono">
+              <span class="b-down">↓ ${escapeHtml(formatTraffic(down))}</span>
+              <span class="b-up">↑ ${escapeHtml(formatTraffic(up))}</span>
+            </div>
+            <div class="traffic-dual-bar" aria-hidden="true">
+              <span class="dual-fill" style="width:${barPct}%">
+                <i class="seg-down" style="width:${downShare}%"></i><i class="seg-up" style="width:${100 - downShare}%"></i>
+              </span>
+            </div>
+          </div>
+          <span class="rank-row-chev" aria-hidden="true">›</span>
+        </button>`;
+    }).join("")}</div>` : "";
+
+  const idleHtml = visibleIdle.length ? `
+    <div class="traffic-idle-section">
+      <header class="traffic-idle-head">
+        <strong>${visibleActive.length ? `空闲${trafficEntityType === "port" ? "端口" : trafficEntityType === "pool" ? "节点池" : "节点"} (${idleItems.length})` : `暂无流量记录 (${idleItems.length})`}</strong>
+        <span class="muted">点击任意卡片查看明细</span>
+      </header>
+      <div class="traffic-idle-grid">${visibleIdle.map((item) => {
+        const { id, badge, title, hasDistinctName } = displayParts(item);
+        const selected = _selectedTrafficId === id ? " is-selected" : "";
+        return `
+          <button type="button" class="traffic-idle-chip${selected}" data-traffic-detail="${escapeHtml(id)}" title="${escapeHtml(hasDistinctName ? `${title} (${id})` : title)}">
+            <div class="idle-chip-top">
+              <span class="idle-chip-name">${escapeHtml(trafficEntityType === "port" && !hasDistinctName ? badge : title)}</span>
+              <span class="idle-chip-bytes mono">0 B</span>
+            </div>
+            <div class="idle-chip-sub mono">${trafficEntityType === "port" && hasDistinctName ? `${escapeHtml(badge)} · ` : ""}${escapeHtml(formatCompactTime(item.last_activity))}</div>
+          </button>`;
+      }).join("")}</div>
+    </div>` : "";
+
+  const moreHtml = combined.length > trafficDisplayLimit
+    ? `<div class="traffic-table-more"><span>显示前 ${trafficDisplayLimit} / ${combined.length} 条</span><button type="button" data-traffic-show-more>展开全部</button></div>`
+    : "";
+
+  target.innerHTML = `${activeHtml}${idleHtml}${moreHtml}`;
 }
 
 async function openTrafficDetail(entityId) {
+  _selectedTrafficId = String(entityId || "");
+  document.querySelectorAll("#trafficTable [data-traffic-detail]").forEach((el) => {
+    el.classList.toggle("is-selected", el.dataset.trafficDetail === _selectedTrafficId);
+  });
   const target = $("trafficDetail");
   target.classList.remove("hidden");
-  target.innerHTML = `<div class="traffic-drawer-head"><strong>正在读取详情…</strong><button data-close-traffic-detail>关闭</button></div>`;
+  target.innerHTML = `<div class="traffic-drawer-head"><strong>正在读取详情…</strong><button type="button" data-close-traffic-detail>关闭</button></div>`;
   try {
     const detail = await request(`/api/traffic/entities/${encodeURIComponent(trafficEntityType)}/${encodeURIComponent(entityId)}?range=${trafficRange}`);
-    target.innerHTML = `<div class="traffic-drawer-head"><div><strong>${escapeHtml(entityId)}</strong><span>${trafficEntityType === "port" ? "端口" : trafficEntityType === "pool" ? "节点池" : "节点"}流量明细</span></div><button data-close-traffic-detail>关闭</button></div><div class="traffic-drawer-kpis"><span>下载 <b>${formatTraffic(detail.download)}</b></span><span>上传 <b>${formatTraffic(detail.upload)}</b></span></div><div class="traffic-drawer-chart">${detail.series.length ? `${detail.series.length} 个时间桶 · 最近 ${trafficRange}` : "暂无历史数据"}</div>`;
+    const s = Array.isArray(detail.series) ? detail.series : [];
+    const maxV = Math.max(1, ...s.flatMap((pt) => [Number(pt.download || 0), Number(pt.upload || 0)]));
+    let sparkHtml = `<div class="traffic-drawer-empty muted">${s.length ? `${s.length} 个采样桶 · 暂无波动` : "暂无历史分桶数据"}</div>`;
+    if (s.length >= 2) {
+      const dPts = trafficPoints(s, "download", maxV, 260, 56).map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${(p.y + 8).toFixed(1)}`).join(" ");
+      const uPts = trafficPoints(s, "upload", maxV, 260, 56).map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${(p.y + 8).toFixed(1)}`).join(" ");
+      sparkHtml = `<svg viewBox="0 0 260 56" preserveAspectRatio="none" class="traffic-drawer-mini-svg" aria-hidden="true"><path d="${dPts}" fill="none" stroke="var(--chart-down)" stroke-width="2" stroke-linecap="round"/><path d="${uPts}" fill="none" stroke="var(--chart-up)" stroke-width="1.6" stroke-linecap="round" opacity="0.85"/></svg>`;
+    }
+    target.innerHTML = `
+      <div class="traffic-drawer-head">
+        <div><strong>${escapeHtml(trafficEntityType === "port" ? `:${entityId}` : entityId)}</strong><span>${trafficEntityType === "port" ? "端口" : trafficEntityType === "pool" ? "节点池" : "节点"}明细 (${escapeHtml(trafficRange)})</span></div>
+        <button type="button" data-close-traffic-detail>关闭</button>
+      </div>
+      <div class="traffic-drawer-kpis">
+        <span>下载 <b>${escapeHtml(formatTraffic(detail.download))}</b></span>
+        <span>上传 <b>${escapeHtml(formatTraffic(detail.upload))}</b></span>
+      </div>
+      <div class="traffic-drawer-chart">${sparkHtml}</div>`;
   } catch (error) {
-    target.innerHTML = `<div class="traffic-drawer-head"><strong>详情不可用</strong><button data-close-traffic-detail>关闭</button></div><p>${escapeHtml(error.message)}</p>`;
+    target.innerHTML = `<div class="traffic-drawer-head"><strong>详情不可用</strong><button type="button" data-close-traffic-detail>关闭</button></div><p>${escapeHtml(error.message)}</p>`;
   }
 }
 
@@ -1761,9 +1970,10 @@ async function refreshTraffic() {
       : router.running ? "Router 计量中" : router.available ? "等待本地端口启用" : "Router 未安装";
     const attention = Number(Boolean(statusSnapshot.running && !relayOnlyActive && router.available && !router.running)) + Number(!router.available && (Object.keys(ports).length > 0 || pools.length > 0));
     $("trafficAttention").textContent = attention ? `${attention} 项` : "正常";
-    $("trafficChartSummary").textContent = `${overview.series.length} 个时间桶 · ${trafficRange}`;
+    $("trafficChartSummary").textContent = `${overview.series.length} 个采样桶 · ${trafficRange}`;
     renderTrafficChart(overview.series || []);
     trafficEntities = entityData.items || [];
+    renderTrafficDonut(trafficEntities);
     renderTrafficEvents(eventData.items || []);
     renderTrafficTable(trafficEntities);
   } catch (error) {
@@ -2435,7 +2645,43 @@ $("trafficTable").addEventListener("click", (event) => {
 });
 
 $("trafficDetail").addEventListener("click", (event) => {
-  if (event.target.closest("[data-close-traffic-detail]")) $("trafficDetail").classList.add("hidden");
+  if (event.target.closest("[data-close-traffic-detail]")) {
+    $("trafficDetail").classList.add("hidden");
+    _selectedTrafficId = "";
+    document.querySelectorAll("#trafficTable [data-traffic-detail].is-selected").forEach((el) => el.classList.remove("is-selected"));
+  }
+});
+
+$("trafficChart")?.addEventListener("pointermove", (event) => {
+  const series = _trafficChartSeries;
+  const chart = $("trafficChart");
+  if (!chart || !series.length) return;
+  const rect = chart.getBoundingClientRect();
+  if (!rect.width) return;
+  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+  const idx = series.length === 1 ? 0 : Math.min(series.length - 1, Math.round(ratio * (series.length - 1)));
+  const item = series[idx];
+  const tip = chart.querySelector(".traffic-chart-tip");
+  const line = chart.querySelector(".traffic-crosshair");
+  const xSvg = series.length === 1 ? 310 : (idx / (series.length - 1)) * 620;
+  if (line) {
+    line.setAttribute("x1", xSvg.toFixed(1));
+    line.setAttribute("x2", xSvg.toFixed(1));
+    line.classList.remove("hidden");
+  }
+  if (tip) {
+    tip.classList.remove("hidden");
+    const ts = new Date(Number(item.bucket_start) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    tip.textContent = `${ts} · ↓ ${formatTraffic(item.download)}  ↑ ${formatTraffic(item.upload)}`;
+    const leftPct = ratio * 100;
+    tip.style.left = `${Math.max(18, Math.min(82, leftPct)).toFixed(1)}%`;
+  }
+});
+
+$("trafficChart")?.addEventListener("pointerleave", () => {
+  const chart = $("trafficChart");
+  chart?.querySelector(".traffic-crosshair")?.classList.add("hidden");
+  chart?.querySelector(".traffic-chart-tip")?.classList.add("hidden");
 });
 
 document.querySelectorAll(".run-subtab").forEach((button) => {

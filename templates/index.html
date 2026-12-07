@@ -136,64 +136,74 @@
         </div>
       </div>
 
-      <div class="traffic-kpis" aria-live="polite">
-        <article class="kpi-tile kpi-down">
-          <div class="kpi-head">
-            <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M12 4v14m0 0-5-5m5 5 5-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-            <span>下载（目标 → 客户端）</span>
+      <section class="traffic-hero-card surface-card">
+        <div class="traffic-hero-stats" aria-live="polite">
+          <div class="traffic-hero-primary">
+            <div class="traffic-hero-label">
+              <span><i class="dot-metric down" aria-hidden="true"></i>下载流量</span>
+              <small id="trafficDownloadRate">—</small>
+            </div>
+            <strong id="trafficDownload">—</strong>
           </div>
-          <strong id="trafficDownload">—</strong>
-          <small id="trafficDownloadRate">—</small>
-        </article>
-        <article class="kpi-tile kpi-up">
-          <div class="kpi-head">
-            <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M12 20V6m0 0-5 5m5-5 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-            <span>上传（客户端 → 目标）</span>
+          <div class="traffic-hero-substats">
+            <div class="substat-row">
+              <span><i class="dot-metric up" aria-hidden="true"></i>上传</span>
+              <strong id="trafficUpload">—</strong>
+              <small id="trafficUploadRate">—</small>
+            </div>
+            <div class="substat-row">
+              <span><i class="dot-metric active" aria-hidden="true"></i>活跃连接</span>
+              <strong id="trafficActive">—</strong>
+              <small id="trafficRouterState">读取中</small>
+            </div>
+            <div class="substat-row">
+              <span><i class="dot-metric health" aria-hidden="true"></i>运行状态</span>
+              <strong id="trafficAttention">—</strong>
+              <small>Router 计量</small>
+            </div>
           </div>
-          <strong id="trafficUpload">—</strong>
-          <small id="trafficUploadRate">—</small>
-        </article>
-        <article class="kpi-tile kpi-active">
-          <div class="kpi-head">
-            <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M4 12h4l2.5-6 4 12 2.5-6h3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-            <span>实时活跃连接</span>
-          </div>
-          <strong id="trafficActive">—</strong>
-          <small id="trafficRouterState">读取中</small>
-        </article>
-        <article class="kpi-tile kpi-health">
-          <div class="kpi-head">
-            <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg></span>
-            <span>运行异常</span>
-          </div>
-          <strong id="trafficAttention">—</strong>
-          <small>成员健康与 Router</small>
-        </article>
-      </div>
-
-      <div class="traffic-layout">
-        <section class="traffic-chart-card surface-card">
-          <header><div><strong>流量趋势</strong><span id="trafficChartSummary" class="muted">读取中</span></div><span class="traffic-live"><i></i>实时聚合</span></header>
-          <div id="trafficChart" class="traffic-chart" role="img" aria-label="下载和上传流量趋势图"></div>
-          <div class="traffic-legend"><span><i class="download"></i>下载</span><span><i class="upload"></i>上传</span></div>
-        </section>
-        <section class="traffic-event-card surface-card">
-          <header><strong>运行动态</strong><span class="muted">不含请求内容</span></header>
-          <div id="trafficEvents" class="traffic-events"></div>
-        </section>
-      </div>
-
-      <div class="traffic-detail-head">
-        <div class="entity-switch" role="group" aria-label="明细维度">
-          <span class="seg-indicator" aria-hidden="true"></span>
-          <button class="traffic-entity active" data-entity="port" type="button">端口</button>
-          <button class="traffic-entity" data-entity="pool" type="button">节点池</button>
-          <button class="traffic-entity" data-entity="node" type="button">节点</button>
         </div>
-        <label class="inline-field"><span class="sr-only">筛选明细</span><input id="trafficSearch" type="search" placeholder="筛选端口、节点或节点池"></label>
+        <div class="traffic-hero-chart-col">
+          <header class="traffic-chart-head">
+            <div>
+              <strong>流量趋势</strong>
+              <span id="trafficChartSummary" class="muted">读取中</span>
+            </div>
+            <div class="traffic-chart-meta">
+              <div class="traffic-legend"><span><i class="download"></i>下载</span><span><i class="upload"></i>上传</span></div>
+              <span class="traffic-live"><i></i>实时聚合</span>
+            </div>
+          </header>
+          <div id="trafficChart" class="traffic-chart" role="img" aria-label="下载和上传流量趋势图"></div>
+        </div>
+      </section>
+
+      <div class="traffic-bento-grid">
+        <section class="traffic-rank-card surface-card">
+          <div class="traffic-detail-head">
+            <div class="entity-switch" role="group" aria-label="明细维度">
+              <span class="seg-indicator" aria-hidden="true"></span>
+              <button class="traffic-entity active" data-entity="port" type="button">端口</button>
+              <button class="traffic-entity" data-entity="pool" type="button">节点池</button>
+              <button class="traffic-entity" data-entity="node" type="button">节点</button>
+            </div>
+            <label class="inline-field traffic-search-field"><span class="sr-only">筛选明细</span><input id="trafficSearch" type="search" placeholder="筛选端口、节点或节点池"></label>
+          </div>
+          <div id="trafficTable" class="traffic-table-host"></div>
+        </section>
+
+        <div class="traffic-side-rail">
+          <section class="traffic-donut-card surface-card">
+            <header><strong>流量占比</strong><span id="trafficDonutMeta" class="muted">Top 分布</span></header>
+            <div id="trafficDonut" class="traffic-donut"></div>
+          </section>
+          <aside id="trafficDetail" class="traffic-drawer surface-card hidden" aria-live="polite"></aside>
+          <section class="traffic-event-card surface-card">
+            <header><strong>运行动态</strong><span class="muted">不含请求内容</span></header>
+            <div id="trafficEvents" class="traffic-events"></div>
+          </section>
+        </div>
       </div>
-      <div id="trafficTable" class="table-card traffic-table surface-card"></div>
-      <aside id="trafficDetail" class="traffic-drawer surface-card hidden" aria-live="polite"></aside>
     </section>
 
     <section id="test" class="panel">
