@@ -271,7 +271,8 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `GET/POST` | `/api/relay/routes` | 编排对外直连/链式节点（`direct` / 单节点 / `selector` 热切换 / `pool`） |
 | `POST` | `/api/relay/routes/{id}/switch-exit` | 通过 Clash API 零重启热切换 `selector` 出口 |
 | `POST` | `/api/relay/apply` | 预检配置并应用重载 VPS 中转引擎 |
-| `GET` | `/api/relay/subscribe/{token}` | 免后台 Cookie 的 Token 鉴权客户端订阅（Base64 / Clash Meta / sing-box） |
+| `GET` | `/api/relay/routes/{id}/export` | 生成单节点分享 URI、`clash://` 扫码链接、完整 Clash Meta YAML 与 sing-box JSON |
+| `GET` | `/api/relay/subscribe/{token}` | 免后台 Cookie 的 Token 鉴权客户端订阅（支持 `?routes=` 多节点过滤与 `?rule_mode=cn_direct\|global_proxy`） |
 
 ## 测试
 

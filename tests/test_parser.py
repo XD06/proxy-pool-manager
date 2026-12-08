@@ -634,6 +634,57 @@ def test_parse_raw_residential_proxy_lines_with_protocol_choice():
     assert res_socks.nodes[0].outbound["version"] == "5"
 
 
+def test_parse_all_six_single_line_proxy_variants_and_edge_cases():
+    lines = "\n".join([
+        "198.51.100.1:8080:u_col_front:p_col_front#Fmt1",
+        "u_col_back:p_col_back:198.51.100.2:8081#Fmt2",
+        "user.dot:9090:198.51.100.3:8082#Fmt2Dot",
+        "u_at_front:p@ss:198@198.51.100.4:8083#Fmt3",
+        "198.51.100.5:8084@u_at_back:p_at_back#Fmt4",
+        "hk.res.example.com:8085@u_dom:p_dom#Fmt4Dom",
+        "198.51.100.6:8086#Fmt5Whitelist",
+        "http://u_uri:p_uri@198.51.100.7:8087#Fmt6Http",
+        "socks5h://u_sh:p_sh@198.51.100.8:1080#Fmt6Socks5h",
+        "http://198.51.100.9:8088:u_scol:p_scol#Fmt6SchemeColon",
+        "socks5://198.51.100.10:1081@u_sat:p_sat#Fmt6SchemeAt",
+        "u_v6:p_v6:[2001:db8::2]:3129#Fmt2V6",
+    ])
+    result = parse_text(lines, raw_proxy_protocol="http")
+    assert result.count == 12, f"warnings={result.warnings}"
+    by_name = {node.name: node for node in result.nodes}
+    assert by_name["Fmt1"].server == "198.51.100.1"
+    assert by_name["Fmt1"].outbound["server_port"] == 8080
+    assert by_name["Fmt1"].outbound["username"] == "u_col_front"
+    assert by_name["Fmt2"].server == "198.51.100.2"
+    assert by_name["Fmt2"].outbound["server_port"] == 8081
+    assert by_name["Fmt2"].outbound["username"] == "u_col_back"
+    assert by_name["Fmt2"].outbound["password"] == "p_col_back"
+    assert by_name["Fmt2Dot"].server == "198.51.100.3"
+    assert by_name["Fmt2Dot"].outbound["username"] == "user.dot"
+    assert by_name["Fmt3"].server == "198.51.100.4"
+    assert by_name["Fmt3"].outbound["username"] == "u_at_front"
+    assert by_name["Fmt3"].outbound["password"] == "p@ss:198"
+    assert by_name["Fmt4"].server == "198.51.100.5"
+    assert by_name["Fmt4"].outbound["server_port"] == 8084
+    assert by_name["Fmt4"].outbound["username"] == "u_at_back"
+    assert by_name["Fmt4"].outbound["password"] == "p_at_back"
+    assert by_name["Fmt4Dom"].server == "hk.res.example.com"
+    assert by_name["Fmt4Dom"].outbound["username"] == "u_dom"
+    assert by_name["Fmt5Whitelist"].server == "198.51.100.6"
+    assert "username" not in by_name["Fmt5Whitelist"].outbound
+    assert by_name["Fmt6Http"].type == "http"
+    assert by_name["Fmt6Http"].server == "198.51.100.7"
+    assert by_name["Fmt6Socks5h"].type == "socks"
+    assert by_name["Fmt6Socks5h"].outbound["version"] == "5"
+    assert by_name["Fmt6SchemeColon"].server == "198.51.100.9"
+    assert by_name["Fmt6SchemeColon"].outbound["username"] == "u_scol"
+    assert by_name["Fmt6SchemeAt"].type == "socks"
+    assert by_name["Fmt6SchemeAt"].server == "198.51.100.10"
+    assert by_name["Fmt6SchemeAt"].outbound["password"] == "p_sat"
+    assert by_name["Fmt2V6"].server == "2001:db8::2"
+    assert by_name["Fmt2V6"].outbound["username"] == "u_v6"
+
+
 def test_parse_clash_yaml_http_and_socks5():
     text = """
 proxies:

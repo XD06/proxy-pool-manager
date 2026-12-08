@@ -6,6 +6,7 @@ import secrets
 import uuid
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -1093,8 +1094,21 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
             "error": result.error,
         }
 
+    def _subscription_base_url(request: Request, token: str) -> str:
+        forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        scheme = forwarded_proto if forwarded_proto in {"http", "https"} else (request.url.scheme or "http")
+        forwarded_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        host = forwarded_host or request.headers.get("host") or f"{ctx.proxy_connect_host(request)}:9000"
+        return f"{scheme}://{host}/api/relay/subscribe/{token}"
+
+    def _parse_route_ids_param(routes: str | None) -> list[str] | None:
+        if not routes or not routes.strip():
+            return None
+        parsed = [item.strip() for item in routes.split(",") if item.strip()]
+        return parsed or None
+
     @router.get("/api/relay/routes/{route_id}/export")
-    async def export_relay_route(route_id: str, request: Request):
+    async def export_relay_route(route_id: str, request: Request, rule_mode: str = "cn_direct"):
         ctx.refresh_state_from_disk()
         state = _state()
         route = next((item for item in state.relay_routes if item.id == route_id), None)
@@ -1104,13 +1118,49 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
         if not listener:
             raise HTTPException(status_code=404, detail="Relay listener not found")
         tls_profile = next((item for item in state.tls_profiles if item.id == listener.tls_profile_id), None)
+        token = await _ensure_subscription_token(state)
         connect_host = ctx.proxy_connect_host(request)
+        base = _subscription_base_url(request, token)
+        profile_title = (route.name or route.auth_user or route.id).strip() or route.id
+        normalized_rule = "global_proxy" if (rule_mode or "").strip().lower() in {"global", "global_proxy", "proxy_all"} else "cn_direct"
+        clash_sub_url = f"{base}?format=clash&routes={quote(route.id, safe='')}&rule_mode={normalized_rule}"
+        singbox_sub_url = f"{base}?format=singbox&routes={quote(route.id, safe='')}"
+        clash_install_uri = f"clash://install-config?url={quote(clash_sub_url, safe='')}&name={quote(profile_title, safe='')}"
+        clash_profile, _ = render_relay_subscription(
+            [route],
+            [listener],
+            state.tls_profiles,
+            connect_host=connect_host,
+            fmt="clash",
+            clash_rule_mode=normalized_rule,
+            profile_name=profile_title,
+            include_disabled=True,
+        )
+        singbox_config, _ = render_relay_subscription(
+            [route],
+            [listener],
+            state.tls_profiles,
+            connect_host=connect_host,
+            fmt="singbox",
+            profile_name=profile_title,
+            include_disabled=True,
+        )
+        public_host = resolve_listener_public_host(listener, tls_profile, connect_host)
+        is_loopback = public_host in {"127.0.0.1", "localhost", "::1"} or "127.0.0.1" in base or "localhost" in base
         return {
             "uri": build_relay_share_uri(route, listener, tls_profile=tls_profile, connect_host=connect_host),
             "clash_proxy": build_relay_clash_proxy(route, listener, tls_profile=tls_profile, connect_host=connect_host),
+            "clash_profile": clash_profile,
+            "clash_subscribe_url": clash_sub_url,
+            "clash_install_uri": clash_install_uri,
             "singbox_outbound": build_relay_singbox_outbound(route, listener, tls_profile=tls_profile, connect_host=connect_host),
-            "host": resolve_listener_public_host(listener, tls_profile, connect_host),
+            "singbox_config": singbox_config,
+            "singbox_subscribe_url": singbox_sub_url,
+            "host": public_host,
             "port": resolve_listener_public_port(listener),
+            "route_name": profile_title,
+            "rule_mode": normalized_rule,
+            "is_loopback_host": is_loopback,
         }
 
     # ── Apply & Subscription ────────────────────────────────────────────────
@@ -1144,13 +1194,10 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
         ctx.refresh_state_from_disk()
         state = _state()
         token = await _ensure_subscription_token(state)
-        forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        scheme = forwarded_proto if forwarded_proto in {"http", "https"} else (request.url.scheme or "http")
-        forwarded_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-        host = forwarded_host or request.headers.get("host") or f"{ctx.proxy_connect_host(request)}:9000"
-        base = f"{scheme}://{host}/api/relay/subscribe/{token}"
+        base = _subscription_base_url(request, token)
         return {
             "token": token,
+            "base_url": base,
             "urls": {
                 "base64": f"{base}?format=base64",
                 "clash": f"{base}?format=clash",
@@ -1166,7 +1213,14 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
         return await get_relay_subscription_info(request)
 
     @router.get("/api/relay/subscribe/{token}")
-    async def pull_relay_subscription(token: str, request: Request, format: str | None = None):
+    async def pull_relay_subscription(
+        token: str,
+        request: Request,
+        format: str | None = None,
+        routes: str | None = None,
+        rule_mode: str = "cn_direct",
+        name: str | None = None,
+    ):
         ctx.refresh_state_from_disk()
         state = _state()
         expected = state.relay_subscription_token or ""
@@ -1188,11 +1242,17 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
                 state.tls_profiles,
                 connect_host=ctx.proxy_connect_host(request),
                 fmt=chosen_fmt,
+                route_ids=_parse_route_ids_param(routes),
+                clash_rule_mode=rule_mode,
+                profile_name=name,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        headers = {"Profile-Update-Interval": "24"}
         if chosen_fmt == "base64":
-            return PlainTextResponse(content=body, media_type=media_type)
-        return Response(content=body, media_type=media_type)
+            return PlainTextResponse(content=body, media_type=media_type, headers=headers)
+        ext = "yaml" if chosen_fmt == "clash" else "json"
+        headers["Content-Disposition"] = f'inline; filename="proxy-pool.{ext}"'
+        return Response(content=body, media_type=media_type, headers=headers)
 
     return router

@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/static/style.css?v=__ASSET_VERSION__">
 </head>
 <body class="auth-pending">
-  <section id="authGate" class="auth-gate" aria-live="polite">
+  <section id="authGate" class="auth-gate hidden" aria-live="polite">
     <form id="authForm" class="auth-card">
       <h1>Proxy Pool Manager</h1>
       <p class="auth-copy">请输入管理密钥以进入控制台</p>
@@ -159,7 +159,7 @@
             <div class="substat-row">
               <span><i class="dot-metric health" aria-hidden="true"></i>运行状态</span>
               <strong id="trafficAttention">—</strong>
-              <small>Router 计量</small>
+              <small>采集通道</small>
             </div>
           </div>
         </div>
@@ -184,6 +184,7 @@
             <div class="entity-switch" role="group" aria-label="明细维度">
               <span class="seg-indicator" aria-hidden="true"></span>
               <button class="traffic-entity active" data-entity="port" type="button">端口</button>
+              <button class="traffic-entity" data-entity="relay" type="button">链式中转</button>
               <button class="traffic-entity" data-entity="pool" type="button">节点池</button>
               <button class="traffic-entity" data-entity="node" type="button">节点</button>
             </div>
@@ -226,41 +227,65 @@
             <button id="cancelNodeTestBtn" class="danger-soft hidden" type="button">停止测速</button>
             <details id="import" class="node-setup node-setup-import">
               <summary>导入节点</summary>
-              <div class="node-setup-popover surface-card">
-                <div class="import-strip">
-                  <label>
-                    <span>导入订阅链接</span>
-                    <div class="input-row">
-                      <input id="urlInput" type="url" placeholder="https://example.com/sub">
-                      <button id="importUrlBtn" class="primary" type="button">导入</button>
-                    </div>
-                  </label>
-                  <label>
-                    <span>自动刷新周期（分钟，0 为关闭）</span>
-                    <div class="input-row">
-                      <input id="subscriptionInterval" type="number" min="0" max="10080" value="0" style="max-width:100px">
-                      <button id="saveSubscriptionBtn" type="button">保存</button>
-                      <button id="refreshSubscriptionBtn" type="button">立即刷新</button>
-                    </div>
-                  </label>
-                  <span id="subscriptionSummary" class="local-check-result muted">未配置</span>
-                </div>
-                <details class="import-more">
-                  <summary>粘贴节点链接 / 家宽 HTTP·SOCKS5 / 配置文本</summary>
-                  <div class="import-more-body">
-                    <div class="import-raw-row">
-                      <label class="inline-field">
-                        裸行默认协议（ip:port:user:pass）
-                        <select id="rawProxyProtocol">
-                          <option value="http" selected>HTTP</option>
-                          <option value="socks5">SOCKS5</option>
-                        </select>
-                      </label>
-                    </div>
-                    <textarea id="textInput" rows="4" placeholder="支持 vless:// / hy2:// / http:// / socks5:// 或 ip:port:user:pass"></textarea>
-                    <button id="importTextBtn" class="primary" type="button">解析导入</button>
+              <div class="node-setup-popover import-popover surface-card">
+                <header class="import-popover-head">
+                  <div>
+                    <strong>导入节点与订阅</strong>
+                    <span class="muted">支持订阅链接、各协议分享链接、Clash YAML 与多格式家宽代理</span>
                   </div>
-                </details>
+                  <button type="button" class="import-close-btn" data-close-import aria-label="关闭导入面板" title="关闭 (Esc)">✕</button>
+                </header>
+                <div class="import-mode-tabs" role="tablist" aria-label="导入方式">
+                  <button type="button" class="import-mode-tab active" data-import-mode="text" role="tab" aria-selected="true">批量代理 / 链接文本</button>
+                  <button type="button" class="import-mode-tab" data-import-mode="url" role="tab" aria-selected="false">订阅链接与同步</button>
+                </div>
+                <div id="importPaneText" class="import-pane">
+                  <div class="import-text-toolbar">
+                    <label class="inline-field">
+                      无协议裸行默认
+                      <select id="rawProxyProtocol">
+                        <option value="http" selected>HTTP</option>
+                        <option value="socks5">SOCKS5</option>
+                      </select>
+                    </label>
+                    <span id="importDetectBadge" class="import-detect-badge muted">一行一条，自动识别</span>
+                  </div>
+                  <div class="import-format-strip" aria-label="支持的单行代理格式（点击填入示例）">
+                    <button type="button" class="import-fmt-chip mono" data-insert-sample="198.51.100.10:8080:user:pass#ResHTTP" title="最常见住宅代理导出：ip:port:user:pass">ip:port:user:pass</button>
+                    <button type="button" class="import-fmt-chip mono" data-insert-sample="user:pass:198.51.100.11:8080#ResReverse" title="老式面板 / 部分国内代理：user:pass:ip:port">user:pass:ip:port</button>
+                    <button type="button" class="import-fmt-chip mono" data-insert-sample="user:pass@198.51.100.12:8080#CurlAuth" title="标准 userinfo URL 语法：user:pass@ip:port">user:pass@ip:port</button>
+                    <button type="button" class="import-fmt-chip mono" data-insert-sample="198.51.100.13:8080@user:pass#HostFirstAt" title="主客调换 @ 语法：ip:port@user:pass">ip:port@user:pass</button>
+                    <button type="button" class="import-fmt-chip mono" data-insert-sample="198.51.100.14:8080#Whitelist" title="IP 白名单认证：ip:port">ip:port</button>
+                    <button type="button" class="import-fmt-chip mono" data-insert-sample="http://user:pass@198.51.100.15:8080#HttpURI" title="带协议前缀：http:// / socks5:// / vless://">http:// · socks5://</button>
+                  </div>
+                  <textarea id="textInput" class="import-textarea" rows="6" placeholder="每行一条，支持混排与 #备注，例如：&#10;198.51.100.1:8080:user:pass#美国家宽&#10;user:pass:198.51.100.2:8080&#10;user:pass@198.51.100.3:8080&#10;198.51.100.4:8080@user:pass&#10;198.51.100.5:8080&#10;http://user:pass@198.51.100.6:8080"></textarea>
+                  <footer class="import-popover-foot">
+                    <span class="muted">坏行自动跳过并提示，同指纹节点智能去重</span>
+                    <button id="importTextBtn" class="primary" type="button">解析并导入</button>
+                  </footer>
+                </div>
+                <div id="importPaneUrl" class="import-pane import-strip hidden">
+                  <label>
+                    <span>机场或节点订阅地址</span>
+                    <div class="input-row">
+                      <input id="urlInput" type="url" placeholder="https://example.com/api/v1/client/subscribe?token=...">
+                      <button id="importUrlBtn" class="primary" type="button">立即导入</button>
+                    </div>
+                  </label>
+                  <div class="import-sub-card">
+                    <div class="import-sub-row">
+                      <label class="inline-field">
+                        自动刷新（分钟，0 为手动）
+                        <input id="subscriptionInterval" type="number" min="0" max="10080" value="0" style="max-width:86px">
+                      </label>
+                      <div class="import-sub-actions">
+                        <button id="saveSubscriptionBtn" type="button">保存设置</button>
+                        <button id="refreshSubscriptionBtn" type="button">立即刷新</button>
+                      </div>
+                    </div>
+                    <span id="subscriptionSummary" class="local-check-result muted">未配置</span>
+                  </div>
+                </div>
               </div>
             </details>
             <details class="node-action-menu">
@@ -834,8 +859,11 @@
 
       <section id="poolManager" class="pool-manager surface-card hidden">
         <div class="pool-manager-head">
-          <div><strong>节点池</strong><span class="muted">新连接按权重或轮询策略选择成员，已建立连接保持原出口</span></div>
-          <button id="createPoolBtn" class="primary" type="button">新建节点池</button>
+          <div>
+            <strong>节点池与轮询</strong>
+            <span class="muted">新连接按权重或轮询策略选择成员，已建立连接保持原出口</span>
+          </div>
+          <button id="createPoolBtn" class="primary" type="button">+ 新建节点池</button>
         </div>
         <div id="poolRouterNotice" class="pool-router-notice"></div>
         <div id="poolList" class="pool-list"></div>

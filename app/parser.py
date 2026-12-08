@@ -20,9 +20,12 @@ from .models import ImportDiagnostic, ImportResult, ProxyNode
 
 SUPPORTED_LINK_SCHEMES = {
     "vless", "vmess", "ss", "trojan", "hysteria2", "hy2", "tuic", "anytls",
-    "http", "https", "socks", "socks5",
+    "http", "https", "socks", "socks5", "socks5h", "socks4",
 }
-_PROXY_DETECTION_SCHEMES = {"vless", "vmess", "ss", "trojan", "hysteria2", "hy2", "tuic", "anytls", "socks", "socks5"}
+_PROXY_DETECTION_SCHEMES = {
+    "vless", "vmess", "ss", "trojan", "hysteria2", "hy2", "tuic", "anytls",
+    "socks", "socks5", "socks5h", "socks4",
+}
 _HTTP_PROXY_LINK_RE = re.compile(r"https?://(?:[^\s/@]+@)?(?:\[[^\]]+\]|[^\s/:?#]+):\d+(?:[/?#]|$)", re.IGNORECASE)
 _HOST_LIKE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 BASE64_SUBSCRIPTION_RE = re.compile(r"[A-Za-z0-9+/_-]{80,}={0,2}")
@@ -449,15 +452,69 @@ def parse_ss(link: str) -> ProxyNode:
     return _build_node(_clean_name(fragment, host or "ss"), "ss", outbound)
 
 
+def _extract_scheme_core_parts(link: str) -> tuple[str, str, dict[str, str]] | None:
+    """Split scheme URI into (authority_core, fragment, query_dict) when path is empty or root."""
+    if "://" not in link:
+        return None
+    rest = link.split("://", 1)[1]
+    fragment = ""
+    if "#" in rest:
+        rest, fragment = rest.split("#", 1)
+    query_str = ""
+    if "?" in rest:
+        rest, query_str = rest.split("?", 1)
+    core = rest.rstrip("/")
+    if not core or "/" in core:
+        return None
+    params = {k: v[-1] for k, v in parse_qs(query_str, keep_blank_values=True).items()} if query_str else {}
+    return core, fragment, params
+
+
 def parse_http_proxy(link: str) -> ProxyNode:
-    parsed = urlparse(link)
-    scheme = parsed.scheme.lower()
-    host = parsed.hostname or ""
-    if not host or parsed.port is None:
+    scheme = link.split("://", 1)[0].lower()
+    host = ""
+    port: int | None = None
+    username: str | None = None
+    password: str | None = None
+    fragment = ""
+    params: dict[str, str] = {}
+
+    extracted = _extract_scheme_core_parts(link)
+    use_fallback = False
+    try:
+        parsed = urlparse(link)
+        if parsed.path not in {"", "/"}:
+            raise ValueError("HTTP URL with non-root path is not a proxy URI")
+        parsed_host = parsed.hostname or ""
+        parsed_port = parsed.port
+        parsed_user = parsed.username
+        # Handle reversed host:port@user:pass (e.g. http://1.2.3.4:8080@user:8888)
+        if "@" in (parsed.netloc or "") and _is_ip_literal(unquote(parsed_user or "")) and not _is_ip_literal(parsed_host):
+            use_fallback = True
+        elif parsed_host and parsed_port is not None:
+            host = parsed_host
+            port = int(parsed_port)
+            username = unquote(parsed_user) if parsed_user is not None else None
+            password = unquote(parsed.password) if parsed.password is not None else None
+            fragment = parsed.fragment
+            params = _query(parsed)
+        else:
+            use_fallback = True
+    except ValueError as exc:
+        if "non-root path" in str(exc):
+            raise
+        use_fallback = True
+
+    if use_fallback and extracted is not None:
+        core, fragment, params = extracted
+        raw = _extract_proxy_credentials_and_host(core)
+        if raw is not None:
+            host, port, raw_u, raw_p = raw
+            username = unquote(raw_u) if raw_u else None
+            password = unquote(raw_p) if raw_p else None
+
+    if not host or port is None:
         raise ValueError("HTTP proxy URI requires explicit host and port")
-    if parsed.path not in {"", "/"}:
-        raise ValueError("HTTP URL with non-root path is not a proxy URI")
-    port = int(parsed.port)
     if not 1 <= port <= 65535:
         raise ValueError("HTTP proxy port must be between 1 and 65535")
     outbound: dict[str, Any] = {
@@ -465,11 +522,10 @@ def parse_http_proxy(link: str) -> ProxyNode:
         "server": host,
         "server_port": port,
     }
-    if parsed.username is not None:
-        outbound["username"] = unquote(parsed.username)
-    if parsed.password is not None:
-        outbound["password"] = unquote(parsed.password)
-    params = _query(parsed)
+    if username:
+        outbound["username"] = username
+    if password:
+        outbound["password"] = password
     if scheme == "https":
         tls: dict[str, Any] = {
             "enabled": True,
@@ -478,26 +534,56 @@ def parse_http_proxy(link: str) -> ProxyNode:
         if _truthy(params.get("insecure") or params.get("allowInsecure") or params.get("skip-cert-verify")):
             tls["insecure"] = True
         outbound["tls"] = tls
-    return _build_node(_clean_name(parsed.fragment, f"{host}:{port}"), "http", outbound)
+    return _build_node(_clean_name(fragment, f"{host}:{port}"), "http", outbound)
 
 
-def parse_socks_proxy(link: str) -> ProxyNode:
-    parsed = urlparse(link)
-    fragment = parsed.fragment
-    host = parsed.hostname or ""
-    port = parsed.port
-    username = unquote(parsed.username) if parsed.username is not None else ""
-    password = unquote(parsed.password) if parsed.password is not None else ""
+def parse_socks_proxy(link: str, *, socks_version: str = "5") -> ProxyNode:
+    fragment = ""
+    host = ""
+    port: int | None = None
+    username = ""
+    password = ""
 
-    if host and port is not None:
-        if username and parsed.password is None and ":" not in username:
-            try:
-                decoded_user = _decode_base64(username)
-                if ":" in decoded_user and decoded_user.isprintable():
-                    username, password = decoded_user.split(":", 1)
-            except Exception:
-                pass
-    else:
+    extracted = _extract_scheme_core_parts(link)
+    use_fallback = False
+    try:
+        parsed = urlparse(link)
+        if parsed.path not in {"", "/"}:
+            raise ValueError("SOCKS proxy URL with non-root path is not a proxy URI")
+        parsed_host = parsed.hostname or ""
+        parsed_port = parsed.port
+        parsed_user = parsed.username
+        if "@" in (parsed.netloc or "") and _is_ip_literal(unquote(parsed_user or "")) and not _is_ip_literal(parsed_host):
+            use_fallback = True
+        elif parsed_host and parsed_port is not None:
+            host = parsed_host
+            port = int(parsed_port)
+            fragment = parsed.fragment
+            username = unquote(parsed_user) if parsed_user is not None else ""
+            password = unquote(parsed.password) if parsed.password is not None else ""
+            if username and parsed.password is None and ":" not in username:
+                try:
+                    decoded_user = _decode_base64(username)
+                    if ":" in decoded_user and decoded_user.isprintable():
+                        username, password = decoded_user.split(":", 1)
+                except Exception:
+                    pass
+        else:
+            use_fallback = True
+    except ValueError as exc:
+        if "non-root path" in str(exc):
+            raise
+        use_fallback = True
+
+    if use_fallback and extracted is not None:
+        core, fragment, _ = extracted
+        raw = _extract_proxy_credentials_and_host(core)
+        if raw is not None:
+            host, port, raw_u, raw_p = raw
+            username = unquote(raw_u) if raw_u else ""
+            password = unquote(raw_p) if raw_p else ""
+
+    if not host or port is None:
         body = link.split("://", 1)[1]
         if "#" in body:
             body, fragment = body.split("#", 1)
@@ -518,7 +604,7 @@ def parse_socks_proxy(link: str) -> ProxyNode:
         "type": "socks",
         "server": host,
         "server_port": port_num,
-        "version": "5",
+        "version": socks_version,
     }
     if username:
         outbound["username"] = username
@@ -527,15 +613,25 @@ def parse_socks_proxy(link: str) -> ProxyNode:
     return _build_node(_clean_name(fragment, f"{host}:{port_num}"), "socks", outbound)
 
 
-def _is_valid_raw_host(host: str) -> bool:
+def _is_ip_literal(host: str) -> bool:
     if not host:
         return False
     try:
         ipaddress.ip_address(host)
         return True
     except ValueError:
-        pass
-    return "." in host and bool(_HOST_LIKE_RE.fullmatch(host)) and not host.startswith(".") and not host.endswith(".")
+        return False
+
+
+def _is_valid_raw_host(host: str) -> bool:
+    if not host:
+        return False
+    if _is_ip_literal(host):
+        return True
+    if "." not in host or not _HOST_LIKE_RE.fullmatch(host) or host.startswith(".") or host.endswith("."):
+        return False
+    # Reject invalid numeric dotted quads like 999.1.1.1 so domain usernames aren't mistaken for IPs.
+    return not all(part.isdigit() for part in host.split("."))
 
 
 def _split_raw_host_port_suffix(value: str) -> tuple[str, int] | None:
@@ -555,51 +651,101 @@ def _split_raw_host_port_suffix(value: str) -> tuple[str, int] | None:
     return host, int(port_text)
 
 
+def _split_cred_pair(cred: str) -> tuple[str, str]:
+    if ":" in cred:
+        return cred.split(":", 1)
+    return cred, ""
+
+
+def _extract_proxy_credentials_and_host(body: str) -> tuple[str, int, str, str] | None:
+    """Parse ip:port, ip:port:user:pass, user:pass:ip:port, user:pass@ip:port, ip:port@user:pass (incl. IPv6)."""
+    if not body or any(ch.isspace() for ch in body) or any(ch in body for ch in "<>{};,"):
+        return None
+
+    if "@" in body:
+        cred_r, hp_r_str = body.rsplit("@", 1)
+        hp_r = _split_raw_host_port_suffix(hp_r_str)
+        ok_r = hp_r is not None and _is_valid_raw_host(hp_r[0])
+
+        hp_l_str, cred_l = body.split("@", 1)
+        hp_l = _split_raw_host_port_suffix(hp_l_str)
+        ok_l = hp_l is not None and _is_valid_raw_host(hp_l[0])
+
+        if ok_r and ok_l:
+            assert hp_l is not None and hp_r is not None
+            if _is_ip_literal(hp_l[0]) and not _is_ip_literal(hp_r[0]):
+                u, p = _split_cred_pair(cred_l)
+                return hp_l[0], hp_l[1], u, p
+            u, p = _split_cred_pair(cred_r)
+            return hp_r[0], hp_r[1], u, p
+        if ok_r and hp_r is not None:
+            u, p = _split_cred_pair(cred_r)
+            return hp_r[0], hp_r[1], u, p
+        if ok_l and hp_l is not None:
+            u, p = _split_cred_pair(cred_l)
+            return hp_l[0], hp_l[1], u, p
+        return None
+
+    if body.startswith("[") and "]:" in body:
+        addr_part, rest = body[1:].split("]:", 1)
+        rest_parts = rest.split(":", 2)
+        if len(rest_parts) == 1 and rest_parts[0].isdigit() and _is_valid_raw_host(addr_part):
+            return addr_part, int(rest_parts[0]), "", ""
+        if len(rest_parts) == 3 and rest_parts[0].isdigit() and _is_valid_raw_host(addr_part):
+            return addr_part, int(rest_parts[0]), rest_parts[1], rest_parts[2]
+        return None
+
+    ipv6_tail = re.match(r"^([^:]+):([^:]*):\[([^\]]+)\]:(\d+)$", body)
+    if ipv6_tail:
+        u, p, addr_part, port_s = ipv6_tail.groups()
+        if _is_valid_raw_host(addr_part):
+            return addr_part, int(port_s), u, p
+        return None
+
+    colon_count = body.count(":")
+    if colon_count == 1:
+        p0, p1 = body.split(":", 1)
+        if p1.isdigit() and _is_valid_raw_host(p0):
+            return p0, int(p1), "", ""
+        return None
+
+    if colon_count >= 3:
+        cand_f: tuple[str, int, str, str] | None = None
+        f_parts = body.split(":", 3)
+        if len(f_parts) == 4 and f_parts[1].isdigit() and _is_valid_raw_host(f_parts[0]):
+            cand_f = (f_parts[0], int(f_parts[1]), f_parts[2], f_parts[3])
+
+        cand_b: tuple[str, int, str, str] | None = None
+        cred_prefix, b_host, b_port_s = body.rsplit(":", 2)
+        if ":" in cred_prefix and b_port_s.isdigit() and _is_valid_raw_host(b_host):
+            b_user, b_pass = cred_prefix.split(":", 1)
+            cand_b = (b_host, int(b_port_s), b_user, b_pass)
+
+        f_ok = cand_f is not None and 1 <= cand_f[1] <= 65535
+        b_ok = cand_b is not None and 1 <= cand_b[1] <= 65535
+        if f_ok and b_ok:
+            assert cand_f is not None and cand_b is not None
+            if _is_ip_literal(cand_b[0]) and not _is_ip_literal(cand_f[0]):
+                return cand_b
+            return cand_f
+        if f_ok:
+            return cand_f
+        if b_ok:
+            return cand_b
+        return cand_f or cand_b
+
+    return None
+
+
 def parse_raw_proxy_line(line: str, default_protocol: str = "http") -> ProxyNode | None:
     cleaned = line.strip()
     if not cleaned or cleaned.startswith("#") or cleaned.startswith("//") or "://" in cleaned:
         return None
     body, _, remark = cleaned.partition("#")
-    body = body.strip()
-    if not body or any(ch.isspace() for ch in body) or any(ch in body for ch in "<>{};,"):
+    extracted = _extract_proxy_credentials_and_host(body.strip())
+    if extracted is None:
         return None
-
-    host = ""
-    port: int | None = None
-    username = ""
-    password = ""
-
-    if "@" in body:
-        cred_part, host_part = body.rsplit("@", 1)
-        hp = _split_raw_host_port_suffix(host_part)
-        if hp is None:
-            return None
-        host, port = hp
-        if ":" in cred_part:
-            username, password = cred_part.split(":", 1)
-        else:
-            username = cred_part
-    elif body.startswith("[") and "]:" in body:
-        addr_part, rest = body[1:].split("]:", 1)
-        rest_parts = rest.split(":", 2)
-        if len(rest_parts) == 1 and rest_parts[0].isdigit():
-            host, port = addr_part, int(rest_parts[0])
-        elif len(rest_parts) == 3 and rest_parts[0].isdigit():
-            host, port = addr_part, int(rest_parts[0])
-            username, password = rest_parts[1], rest_parts[2]
-        else:
-            return None
-    else:
-        parts = body.split(":", 3)
-        if len(parts) == 2 and parts[1].isdigit():
-            host, port = parts[0], int(parts[1])
-        elif len(parts) == 4 and parts[1].isdigit():
-            host, port, username, password = parts[0], int(parts[1]), parts[2], parts[3]
-        else:
-            return None
-
-    if port is None or not _is_valid_raw_host(host):
-        return None
+    host, port, username, password = extracted
     if not 1 <= port <= 65535:
         raise ValueError(f"Proxy port out of range: {port}")
 
@@ -637,8 +783,10 @@ def parse_link(link: str) -> ProxyNode:
         return parse_anytls(link)
     if scheme in {"http", "https"}:
         return parse_http_proxy(link)
-    if scheme in {"socks", "socks5"}:
+    if scheme in {"socks", "socks5", "socks5h"}:
         return parse_socks_proxy(link)
+    if scheme == "socks4":
+        return parse_socks_proxy(link, socks_version="4")
     raise ValueError(f"Unsupported link scheme: {scheme}")
 
 

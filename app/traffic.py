@@ -77,6 +77,23 @@ class TrafficStore:
                 (entity_type, entity_id, bucket, up_delta, down_delta, selections, active),
             )
 
+    def record_deltas(self, entries: list[tuple[str, str, int, int, int]], *, now: int | None = None) -> None:
+        """Record pre-computed interval deltas into minute buckets (used by sing-box Clash API telemetry)."""
+        if not entries:
+            return
+        now = now or int(time.time())
+        bucket = now - (now % 60)
+        rows = [
+            (entity_type, entity_id, bucket, max(0, int(up)), max(0, int(down)), max(0, int(active)))
+            for entity_type, entity_id, up, down, active in entries
+        ]
+        with self._connect() as db:
+            db.executemany(
+                "INSERT INTO traffic_bucket(entity_type, entity_id, bucket_start, upload, download, selections, active_peak) VALUES (?, ?, ?, ?, ?, 0, ?) "
+                "ON CONFLICT(entity_type, entity_id, bucket_start) DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download, active_peak=MAX(active_peak, excluded.active_peak)",
+                rows,
+            )
+
     def event(self, event_type: str, message: str, *, entity_type: str | None = None, entity_id: str | None = None, now: int | None = None) -> None:
         with self._connect() as db:
             db.execute("INSERT INTO traffic_event(created_at, entity_type, entity_id, event_type, message) VALUES (?, ?, ?, ?, ?)", (now or int(time.time()), entity_type, entity_id, event_type, message))
@@ -84,8 +101,8 @@ class TrafficStore:
     def overview(self, seconds: int) -> dict[str, Any]:
         since = int(time.time()) - seconds
         with self._connect() as db:
-            total = db.execute("SELECT COALESCE(SUM(upload),0) upload, COALESCE(SUM(download),0) download, COALESCE(MAX(active_peak),0) active FROM traffic_bucket WHERE bucket_start >= ? AND entity_type IN ('port','pool')", (since,)).fetchone()
-            series = db.execute("SELECT bucket_start, SUM(upload) upload, SUM(download) download FROM traffic_bucket WHERE bucket_start >= ? AND entity_type IN ('port','pool') GROUP BY bucket_start ORDER BY bucket_start", (since,)).fetchall()
+            total = db.execute("SELECT COALESCE(SUM(upload),0) upload, COALESCE(SUM(download),0) download, COALESCE(MAX(active_peak),0) active FROM traffic_bucket WHERE bucket_start >= ? AND entity_type IN ('port','pool','relay')", (since,)).fetchone()
+            series = db.execute("SELECT bucket_start, SUM(upload) upload, SUM(download) download FROM traffic_bucket WHERE bucket_start >= ? AND entity_type IN ('port','pool','relay') GROUP BY bucket_start ORDER BY bucket_start", (since,)).fetchall()
         return {"upload": int(total["upload"]), "download": int(total["download"]), "active": int(total["active"]), "series": [dict(row) for row in series]}
 
     def entities(self, entity_type: str, seconds: int) -> list[dict[str, Any]]:

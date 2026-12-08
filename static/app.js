@@ -281,6 +281,7 @@ function showNotice(message, tone = "info") {
 function showAuthGate(message = "") {
   const gate = $("authGate");
   const error = $("authError");
+  document.body.classList.add("auth-locked");
   document.body.classList.remove("auth-pending");
   if (gate) gate.classList.remove("hidden");
   if (error) error.textContent = message;
@@ -289,7 +290,7 @@ function showAuthGate(message = "") {
 function hideAuthGate() {
   const gate = $("authGate");
   const error = $("authError");
-  document.body.classList.remove("auth-pending");
+  document.body.classList.remove("auth-pending", "auth-locked");
   if (gate) gate.classList.add("hidden");
   if (error) error.textContent = "";
 }
@@ -451,15 +452,17 @@ function renderNodeTestOverview() {
     : "Google 204";
   const geoText = $("nodeTestGeo")?.checked ? "查出口/地区" : "只测速";
   const alivePct = stats.total ? Math.round((stats.alive / stats.total) * 100) : 0;
+  const pctCls = alivePct >= 75 ? "ok" : alivePct >= 40 ? "warn" : (stats.alive ? "bad" : "");
+  const avgCls = stats.avgDelay === null ? "" : stats.avgDelay < 600 ? "tone-ok" : stats.avgDelay <= 1500 ? "tone-warn" : "tone-bad";
   box.innerHTML = `
     <div class="node-health-line">
       <div class="node-health-primary"><strong>${stats.total}</strong><span>节点</span></div>
       <div><b class="ok">${stats.alive}</b><span>可用</span></div>
       <div><b class="bad">${stats.failed}</b><span>失败</span></div>
-      <div><b>${stats.untested}</b><span>未测</span></div>
+      <div><b class="${stats.untested ? "warn" : ""}">${stats.untested}</b><span>未测</span></div>
       ${stats.testing ? `<div><b class="warn">${stats.testing}</b><span>测速中</span></div>` : ""}
-      ${nodeTestProgress ? `<div><b>${nodeTestProgress.completed}/${nodeTestProgress.total}</b><span>进度</span></div>` : ""}
-      <div class="node-health-quality"><b>${alivePct}%</b><span>可用率</span>${stats.avgDelay === null ? "" : `<i>平均 ${stats.avgDelay}ms</i>`}</div>
+      ${nodeTestProgress ? `<div><b class="info">${nodeTestProgress.completed}/${nodeTestProgress.total}</b><span>进度</span></div>` : ""}
+      <div class="node-health-quality"><b class="${pctCls}">${alivePct}%</b><span>可用率</span>${stats.avgDelay === null ? "" : `<i class="${avgCls}">平均 ${stats.avgDelay}ms</i>`}</div>
       <small>${escapeHtml(targetText)} · ${geoText}</small>
     </div>
   `;
@@ -556,9 +559,9 @@ function renderSummary() {
       : String(mappedCount);
   $("mappingCount").title = `本地端口 ${mappedCount} · 节点池 ${poolCount} · 中转节点 ${relayRouteCount}`;
   $("listeningCount").textContent = `${listeningPorts.length}/${expectedPorts.length}`;
-  setTone("nodeCount", tone);
-  setTone("mappingCount", tone);
-  setTone("listeningCount", missingPorts.length ? "bad" : tone);
+  setTone("nodeCount", (statusSnapshot.node_count ?? nodes.length) > 0 ? "blue" : "muted");
+  setTone("mappingCount", (mappedCount + poolCount + relayRouteCount) > 0 ? "violet" : "muted");
+  setTone("listeningCount", missingPorts.length ? "bad" : (listeningPorts.length > 0 ? "emerald" : "muted"));
   const failedListeners = statusSnapshot.failed_listeners || [];
   if (failedListeners.length) {
     const detail = failedListeners
@@ -759,10 +762,28 @@ function renderGroupManager() {
   _nodeTableFingerprint = "";
   const target = $("nodeTable");
   target.innerHTML = nodeGroups.length ? `<div class="group-manager-list">${nodeGroups.map((group) => `
-    <details class="group-manager-row" open>
-      <summary><div><strong>${escapeHtml(group.name)}</strong><span>${groupKindLabel(group.kind)} · ${group.node_count} 个节点</span></div><div><b>${group.healthy_count}</b><span>可用</span></div><div><b>${group.failed_count}</b><span>失败</span></div><div><b>${group.average_delay === null ? "—" : `${group.average_delay}ms`}</b><span>平均延迟</span></div></summary>
-      <div class="group-manager-detail"><span>创建于 ${group.created_at ? new Date(group.created_at).toLocaleDateString() : "—"}</span><span>${group.pool_count ? `已被 ${group.pool_count} 个节点池引用` : "尚未加入节点池"}</span><div><button data-node-group-open="${escapeHtml(group.id)}">打开节点</button><button data-node-group-assign="${escapeHtml(group.id)}">分配端口</button>${group.kind !== "subscription" ? `<button data-node-group-delete="${escapeHtml(group.id)}">删除分组</button>` : ""}</div></div>
-    </details>`).join("")}</div>` : `<div class="empty"><strong>还没有分组</strong><span>订阅和每次粘贴导入会自动形成分组；也可以从当前选择建立手动分组。</span></div>`;
+    <article class="group-manager-card">
+      <header class="group-card-head">
+        <div class="group-card-title">
+          <strong>${escapeHtml(group.name)}</strong>
+          <span class="group-kind-pill">${groupKindLabel(group.kind)} · ${group.node_count} 个节点</span>
+        </div>
+        <span class="group-card-date">${group.created_at ? new Date(group.created_at).toLocaleDateString() : "—"}</span>
+      </header>
+      <div class="group-card-stats">
+        <div><b class="ok">${group.healthy_count}</b><span>可用</span></div>
+        <div><b class="bad">${group.failed_count}</b><span>失败</span></div>
+        <div><b>${group.average_delay === null ? "—" : `${group.average_delay}ms`}</b><span>平均延迟</span></div>
+      </div>
+      <footer class="group-card-foot">
+        <span class="muted">${group.pool_count ? `已被 ${group.pool_count} 个节点池引用` : "尚未加入节点池"}</span>
+        <div>
+          <button type="button" data-node-group-open="${escapeHtml(group.id)}">打开节点</button>
+          <button type="button" data-node-group-assign="${escapeHtml(group.id)}">分配端口</button>
+          ${group.kind !== "subscription" ? `<button type="button" data-node-group-delete="${escapeHtml(group.id)}">删除</button>` : ""}
+        </div>
+      </footer>
+    </article>`).join("")}</div>` : `<div class="empty"><strong>还没有分组</strong><span>订阅和每次粘贴导入会自动形成分组；也可以从当前选择建立手动分组。</span></div>`;
 }
 
 function renderSubscriptionSources() {
@@ -771,7 +792,27 @@ function renderSubscriptionSources() {
   target.innerHTML = subscriptionSources.length ? `<div class="source-list">${subscriptionSources.map((source) => {
     const next = source.next_refresh_in_seconds === null || source.next_refresh_in_seconds === undefined ? "手动刷新" : `${Math.ceil(source.next_refresh_in_seconds / 60)} 分钟后`;
     const status = source.last_error ? "失败" : source.last_refresh_at ? "正常" : "未刷新";
-    return `<article class="source-row"><div class="source-main"><strong>${escapeHtml(source.name)}</strong><span class="mono" title="${escapeHtml(source.url)}">${escapeHtml(source.url)}</span></div><div class="source-stat"><b>${source.last_count || 0}</b><span>节点</span></div><div class="source-stat"><b>${source.refresh_interval_minutes ? `${source.refresh_interval_minutes}m` : "—"}</b><span>${escapeHtml(next)}</span></div><div class="source-actions"><span class="badge ${source.last_error ? "bad" : source.last_refresh_at ? "ok" : "idle"}">${status}</span><button type="button" data-source-refresh="${escapeHtml(source.id)}">刷新</button><button type="button" data-source-open="${escapeHtml(source.group_id || "")}">查看节点</button><button type="button" data-source-delete="${escapeHtml(source.id)}">移除</button></div></article>`;
+    const statusCls = source.last_error ? "bad" : source.last_refresh_at ? "ok" : "idle";
+    return `<article class="source-row">
+      <header class="source-card-head">
+        <div class="source-card-title">
+          <span class="ico" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M10 14a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11 5.93M14 10a5 5 0 0 0-7.07 0L4.1 12.83a5 5 0 0 0 7.07 7.07L13 18.07" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+          <strong>${escapeHtml(source.name)}</strong>
+        </div>
+        <span class="badge ${statusCls}">${status}</span>
+      </header>
+      <div class="source-url-box mono" title="${escapeHtml(source.url)}">${escapeHtml(source.url)}</div>
+      <div class="source-card-metrics">
+        <div><b>${source.last_count || 0}</b><span>最新节点</span></div>
+        <div><b>${source.refresh_interval_minutes ? `${source.refresh_interval_minutes}m` : "手动"}</b><span>刷新周期</span></div>
+        <div><b>${escapeHtml(next)}</b><span>下次更新</span></div>
+      </div>
+      <footer class="source-actions">
+        <button type="button" data-source-refresh="${escapeHtml(source.id)}">刷新</button>
+        <button type="button" data-source-open="${escapeHtml(source.group_id || "")}">查看节点</button>
+        <button type="button" data-source-delete="${escapeHtml(source.id)}">移除</button>
+      </footer>
+    </article>`;
   }).join("")}</div>` : `<div class="empty"><strong>还没有订阅来源</strong><span>通过上方导入订阅 URL 后，它会单独保存、刷新并形成一个分组。</span></div>`;
 }
 
@@ -828,6 +869,10 @@ function renderNodeTable() {
   const table = $("nodeTable");
   const filters = document.querySelector(".node-filter-bar");
   const overview = $("nodeTestOverview");
+  const workspace = document.querySelector("#test .node-workspace");
+  const isWideSubview = nodeWorkspaceView !== "nodes";
+  workspace?.classList.toggle("is-subview-wide", isWideSubview);
+  table?.classList.toggle("is-bento-host", isWideSubview);
   syncNodeWorkspaceChrome();
   syncNodeLayoutButtons();
   if (nodeWorkspaceView === "groups") {
@@ -1685,13 +1730,20 @@ function renderTrafficEvents(items = []) {
     : `<div class="traffic-events-ok"><i aria-hidden="true"></i><span>运行平稳 · 暂无节点池变更或异常事件</span></div>`;
 }
 
+function trafficEntityLabel(type) {
+  if (type === "port") return "端口";
+  if (type === "relay") return "链式中转";
+  if (type === "pool") return "节点池";
+  return "节点";
+}
+
 function renderTrafficTable(items = []) {
   const target = $("trafficTable");
   if (!target) return;
   const search = trafficSearchQuery.trim().toLowerCase();
-  const filtered = items.filter((item) => `${item.entity_id || ""} ${item.name || ""}`.toLowerCase().includes(search));
+  const filtered = items.filter((item) => `${item.entity_id || ""} ${item.name || ""} ${item.port || ""} ${item.protocol || ""}`.toLowerCase().includes(search));
   if (!filtered.length) {
-    target.innerHTML = `<div class="empty"><strong>暂无${trafficEntityType === "port" ? "端口" : trafficEntityType === "pool" ? "节点池" : "节点"}流量</strong><span>等待公开端口产生流量，或调整筛选条件。</span></div>`;
+    target.innerHTML = `<div class="empty"><strong>暂无${trafficEntityLabel(trafficEntityType)}流量</strong><span>${trafficEntityType === "relay" ? "启用链式中转并开启引擎产生请求后自动采集流量。" : "等待公开端口产生流量，或调整筛选条件。"}</span></div>`;
     return;
   }
   const activeItems = [];
@@ -1712,25 +1764,30 @@ function renderTrafficTable(items = []) {
     const id = String(item.entity_id || "");
     const name = String(item.name || "");
     const hasDistinctName = Boolean(name && name !== id);
-    const badge = trafficEntityType === "port" ? `:${id}` : id;
+    const badge = trafficEntityType === "port"
+      ? `:${id}`
+      : trafficEntityType === "relay" && item.port
+        ? `${String(item.protocol || "").toUpperCase()} :${item.port}`
+        : id;
     const title = hasDistinctName ? name : (trafficEntityType === "port" ? `端口 ${id}` : id);
-    return { id, badge, title, hasDistinctName };
+    const showBadge = trafficEntityType === "port" || (trafficEntityType === "relay" && Boolean(item.port));
+    return { id, badge, title, hasDistinctName, showBadge };
   };
 
   const activeHtml = visibleActive.length ? `
     <div class="traffic-rank-list">${visibleActive.map((item) => {
-      const { id, badge, title, hasDistinctName } = displayParts(item);
+      const { id, badge, title, hasDistinctName, showBadge } = displayParts(item);
       const down = Number(item.download || 0);
       const up = Number(item.upload || 0);
       const total = down + up;
       const barPct = total > 0 ? Math.max(3, Math.round((total / maxTotal) * 100)) : 0;
       const downShare = total > 0 ? Math.round((down / total) * 100) : 100;
-      const actCount = Number(item.active || 0);
+      const actCount = statusSnapshot.running ? Number(item.active || 0) : 0;
       const selected = _selectedTrafficId === id ? " is-selected" : "";
       return `
         <button type="button" class="traffic-rank-row${selected}" data-traffic-detail="${escapeHtml(id)}">
           <div class="rank-row-main">
-            ${trafficEntityType === "port" ? `<span class="rank-id-pill mono">${escapeHtml(badge)}</span>` : ""}
+            ${showBadge ? `<span class="rank-id-pill mono">${escapeHtml(badge)}</span>` : ""}
             <span class="rank-row-name" title="${escapeHtml(hasDistinctName ? `${title} (${id})` : title)}">${escapeHtml(title)}</span>
             ${actCount > 0 ? `<span class="rank-active-pill">${actCount} 活跃</span>` : ""}
             <small class="rank-row-time mono">${escapeHtml(formatCompactTime(item.last_activity))}</small>
@@ -1753,11 +1810,11 @@ function renderTrafficTable(items = []) {
   const idleHtml = visibleIdle.length ? `
     <div class="traffic-idle-section">
       <header class="traffic-idle-head">
-        <strong>${visibleActive.length ? `空闲${trafficEntityType === "port" ? "端口" : trafficEntityType === "pool" ? "节点池" : "节点"} (${idleItems.length})` : `暂无流量记录 (${idleItems.length})`}</strong>
+        <strong>${visibleActive.length ? `空闲${trafficEntityLabel(trafficEntityType)} (${idleItems.length})` : `暂无流量记录 (${idleItems.length})`}</strong>
         <span class="muted">点击任意卡片查看明细</span>
       </header>
       <div class="traffic-idle-grid">${visibleIdle.map((item) => {
-        const { id, badge, title, hasDistinctName } = displayParts(item);
+        const { id, badge, title, hasDistinctName, showBadge } = displayParts(item);
         const selected = _selectedTrafficId === id ? " is-selected" : "";
         return `
           <button type="button" class="traffic-idle-chip${selected}" data-traffic-detail="${escapeHtml(id)}" title="${escapeHtml(hasDistinctName ? `${title} (${id})` : title)}">
@@ -1765,7 +1822,7 @@ function renderTrafficTable(items = []) {
               <span class="idle-chip-name">${escapeHtml(trafficEntityType === "port" && !hasDistinctName ? badge : title)}</span>
               <span class="idle-chip-bytes mono">0 B</span>
             </div>
-            <div class="idle-chip-sub mono">${trafficEntityType === "port" && hasDistinctName ? `${escapeHtml(badge)} · ` : ""}${escapeHtml(formatCompactTime(item.last_activity))}</div>
+            <div class="idle-chip-sub mono">${showBadge && hasDistinctName ? `${escapeHtml(badge)} · ` : ""}${escapeHtml(formatCompactTime(item.last_activity))}</div>
           </button>`;
       }).join("")}</div>
     </div>` : "";
@@ -1795,9 +1852,11 @@ async function openTrafficDetail(entityId) {
       const uPts = trafficPoints(s, "upload", maxV, 260, 56).map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${(p.y + 8).toFixed(1)}`).join(" ");
       sparkHtml = `<svg viewBox="0 0 260 56" preserveAspectRatio="none" class="traffic-drawer-mini-svg" aria-hidden="true"><path d="${dPts}" fill="none" stroke="var(--chart-down)" stroke-width="2" stroke-linecap="round"/><path d="${uPts}" fill="none" stroke="var(--chart-up)" stroke-width="1.6" stroke-linecap="round" opacity="0.85"/></svg>`;
     }
+    const matchedRow = trafficEntities.find((row) => String(row.entity_id || "") === String(entityId));
+    const drawerTitle = matchedRow?.name && matchedRow.name !== entityId ? matchedRow.name : (trafficEntityType === "port" ? `:${entityId}` : entityId);
     target.innerHTML = `
       <div class="traffic-drawer-head">
-        <div><strong>${escapeHtml(trafficEntityType === "port" ? `:${entityId}` : entityId)}</strong><span>${trafficEntityType === "port" ? "端口" : trafficEntityType === "pool" ? "节点池" : "节点"}明细 (${escapeHtml(trafficRange)})</span></div>
+        <div><strong>${escapeHtml(drawerTitle)}</strong><span>${trafficEntityLabel(trafficEntityType)}明细 (${escapeHtml(trafficRange)})</span></div>
         <button type="button" data-close-traffic-detail>关闭</button>
       </div>
       <div class="traffic-drawer-kpis">
@@ -1829,7 +1888,7 @@ function renderPools() {
     const remaining = pool.members.length - preview.length;
     const policy = pool.policy === "time_window" ? `固定 ${pool.rotation_interval_seconds || 600} 秒` : pool.policy === "weighted_round_robin" ? "加权新连接" : "每条新连接";
     const switchLabel = `${pool.enabled ? "停用" : "启用"}节点池 ${pool.name}`;
-    return `<article class="pool-card"><header><div><strong>${escapeHtml(pool.name)}</strong><span class="mono">:${pool.listen_port}</span></div><button type="button" class="pool-toggle ${pool.enabled ? "on" : ""}" role="switch" aria-checked="${pool.enabled ? "true" : "false"}" aria-label="${escapeHtml(switchLabel)}" title="${escapeHtml(switchLabel)}" data-pool-toggle="${escapeHtml(pool.id)}"><span class="pool-toggle-knob" aria-hidden="true"></span></button></header><p>${policy} · ${active}/${pool.members.length} 活跃成员</p><div class="pool-member-chips">${preview.map((member) => `<span class="${member.draining ? "draining" : member.alive === false ? "unhealthy" : ""}">${escapeHtml(member.node_name || member.node_tag)} ×${member.weight}${member.draining ? " · 排空" : ""}</span>`).join("")}${remaining ? `<span class="member-overflow">+ ${remaining} 个成员</span>` : ""}</div><footer><button data-copy="${escapeHtml(pool.http_proxy)}" data-copy-label="节点池 HTTP 地址">复制 HTTP</button><button data-pool-advance="${escapeHtml(pool.id)}">切换下一节点</button><button data-pool-edit="${escapeHtml(pool.id)}">编辑</button><button data-pool-delete="${escapeHtml(pool.id)}">删除</button></footer></article>`;
+    return `<article class="pool-card" data-enabled="${pool.enabled ? "true" : "false"}"><header><div><strong>${escapeHtml(pool.name)}</strong><span class="mono">:${pool.listen_port}</span></div><button type="button" class="pool-toggle ${pool.enabled ? "on" : ""}" role="switch" aria-checked="${pool.enabled ? "true" : "false"}" aria-label="${escapeHtml(switchLabel)}" title="${escapeHtml(switchLabel)}" data-pool-toggle="${escapeHtml(pool.id)}"><span class="pool-toggle-knob" aria-hidden="true"></span></button></header><div class="pool-card-meta"><span>${policy}</span><b>${active}/${pool.members.length} 活跃成员</b></div><div class="pool-member-chips">${preview.map((member) => `<span class="${member.draining ? "draining" : member.alive === false ? "unhealthy" : ""}">${escapeHtml(member.node_name || member.node_tag)} ×${member.weight}${member.draining ? " · 排空" : ""}</span>`).join("")}${remaining ? `<span class="member-overflow">+ ${remaining} 个成员</span>` : ""}</div><footer><button data-copy="${escapeHtml(pool.http_proxy)}" data-copy-label="节点池 HTTP 地址">复制 HTTP</button><button data-pool-advance="${escapeHtml(pool.id)}">切换下一节点</button><button data-pool-edit="${escapeHtml(pool.id)}">编辑</button><button data-pool-delete="${escapeHtml(pool.id)}">删除</button></footer></article>`;
   }).join("");
 }
 
@@ -1942,8 +2001,9 @@ function renderPoolMembers() {
           : node.latency?.alive === false
             ? "不可用"
             : "未测速";
+        const stateCls = node.latency?.alive ? "ok" : node.latency?.alive === false ? "bad" : "";
         const disabled = member.enabled ? "" : "disabled";
-        return `<div class="pool-member-row"><label class="pool-member-check"><input type="checkbox" data-pool-member="${escapeHtml(node.tag)}" ${member.enabled ? "checked" : ""}><span>${escapeHtml(node.name)}</span></label><small>${escapeHtml(node.type)} · ${state}</small><input type="number" data-pool-weight="${escapeHtml(node.tag)}" value="${member.weight}" min="1" max="100" aria-label="${escapeHtml(node.name)} 权重" ${disabled}><label class="pool-drain-toggle"><input type="checkbox" data-pool-draining="${escapeHtml(node.tag)}" ${member.draining ? "checked" : ""} ${disabled}>排空</label></div>`;
+        return `<div class="pool-member-row" data-enabled="${member.enabled ? "true" : "false"}"><label class="pool-member-check"><input type="checkbox" data-pool-member="${escapeHtml(node.tag)}" ${member.enabled ? "checked" : ""}><span>${escapeHtml(node.name)}</span></label><small class="pool-member-state ${stateCls}">${escapeHtml(node.type)} · ${state}</small><label class="pool-weight-box"><span>权重</span><input type="number" data-pool-weight="${escapeHtml(node.tag)}" value="${member.weight}" min="1" max="100" aria-label="${escapeHtml(node.name)} 权重" ${disabled}></label><label class="pool-drain-toggle"><input type="checkbox" data-pool-draining="${escapeHtml(node.tag)}" ${member.draining ? "checked" : ""} ${disabled}>排空</label></div>`;
       }).join("") || `<div class="empty"><strong>没有匹配的节点</strong><span>更换筛选条件后再试。</span></div>`}
     </div>`;
 }
@@ -1960,16 +2020,27 @@ async function refreshTraffic() {
     animateNumber($("trafficDownload"), Number(overview.download || 0), formatTraffic);
     animateNumber($("trafficUpload"), Number(overview.upload || 0), formatTraffic);
     $("trafficDownloadRate").textContent = statusSnapshot.running ? `当前 ${formatTrafficRate(overview.download_rate)}` : "引擎已停止";
+    $("trafficDownloadRate").classList.toggle("is-live", Boolean(statusSnapshot.running && Number(overview.download_rate || 0) > 0));
     $("trafficUploadRate").textContent = statusSnapshot.running ? `当前 ${formatTrafficRate(overview.upload_rate)}` : "引擎已停止";
+    $("trafficUploadRate").classList.toggle("is-live", Boolean(statusSnapshot.running && Number(overview.upload_rate || 0) > 0));
     const activeCount = statusSnapshot.running ? Number(overview.active || 0) : 0;
     animateNumber($("trafficActive"), activeCount, (val) => String(Math.round(val)));
     const router = overview.router || {};
-    const relayOnlyActive = statusSnapshot.running && relayRoutes.some((r) => r.enabled) && !Object.keys(ports).length && !pools.some((p) => p.enabled);
-    $("trafficRouterState").textContent = relayOnlyActive
-      ? "sing-box 中转直跑中"
-      : router.running ? "Router 计量中" : router.available ? "等待本地端口启用" : "Router 未安装";
-    const attention = Number(Boolean(statusSnapshot.running && !relayOnlyActive && router.available && !router.running)) + Number(!router.available && (Object.keys(ports).length > 0 || pools.length > 0));
-    $("trafficAttention").textContent = attention ? `${attention} 项` : "正常";
+    const hasRelay = relayRoutes.some((r) => r.enabled);
+    const hasLocal = Object.keys(ports).length > 0 || pools.some((p) => p.enabled);
+    const relayOnlyActive = statusSnapshot.running && hasRelay && !hasLocal;
+    $("trafficRouterState").textContent = !statusSnapshot.running
+      ? "等待引擎启动"
+      : relayOnlyActive
+        ? "Clash API 中转实时采样"
+        : (router.running && hasRelay)
+          ? "Router + Clash API 双路采样"
+          : router.running
+            ? "Router 计量中"
+            : "Clash API 计量中";
+    const attention = Number(Boolean(statusSnapshot.running && !relayOnlyActive && hasLocal && router.available && !router.running));
+    $("trafficAttention").textContent = attention ? `${attention} 项需关注` : "正常";
+    setTone("trafficAttention", attention ? "warn" : "ok");
     $("trafficChartSummary").textContent = `${overview.series.length} 个采样桶 · ${trafficRange}`;
     renderTrafficChart(overview.series || []);
     trafficEntities = entityData.items || [];
@@ -2580,6 +2651,7 @@ function wireExclusiveNodeActionMenus() {
   });
   document.addEventListener("pointerdown", (event) => {
     if (event.target instanceof Element && event.target.closest("#test .test-actions")) return;
+    if (event.target instanceof Element && event.target.closest("#nodeEmptyGuide")) return;
     menus.forEach((menu) => { menu.open = false; });
   });
   document.addEventListener("keydown", (event) => {
@@ -2772,6 +2844,7 @@ $("poolList").addEventListener("click", (event) => {
     const enabled = !pool.enabled;
     button.classList.toggle("on", enabled);
     button.setAttribute("aria-checked", String(enabled));
+    button.closest(".pool-card")?.setAttribute("data-enabled", String(enabled));
     try {
       await request(`/api/pools/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(poolUpdatePayload(pool, enabled)) });
       await refreshPoolsScoped();
@@ -2779,6 +2852,7 @@ $("poolList").addEventListener("click", (event) => {
     } catch (error) {
       button.classList.toggle("on", Boolean(pool.enabled));
       button.setAttribute("aria-checked", String(Boolean(pool.enabled)));
+      button.closest(".pool-card")?.setAttribute("data-enabled", String(Boolean(pool.enabled)));
       throw error;
     }
   });
@@ -2803,6 +2877,118 @@ document.querySelectorAll(".node-target-check").forEach((item) => {
 $("nodeTestUrl").addEventListener("input", renderNodeTestOverview);
 
 $("nodeTestGeo").addEventListener("change", renderNodeTestOverview);
+
+function setImportMode(mode = "text") {
+  const root = $("import");
+  if (!root) return;
+  const activeMode = mode === "url" ? "url" : "text";
+  root.querySelectorAll("[data-import-mode]").forEach((btn) => {
+    const match = btn.dataset.importMode === activeMode;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-selected", String(match));
+  });
+  $("importPaneText")?.classList.toggle("hidden", activeMode !== "text");
+  $("importPaneUrl")?.classList.toggle("hidden", activeMode !== "url");
+}
+
+function detectImportLineSummary(text) {
+  const lines = String(text || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  if (!lines.length) {
+    return { text: "一行一条，自动识别", cls: "muted" };
+  }
+  const normalized = lines.join("\n");
+  if (/^\s*proxies\s*:/m.test(normalized)) {
+    return { text: `检测到 Clash YAML（${lines.length} 行配置）`, cls: "ok" };
+  }
+  const tags = new Set();
+  for (const line of lines.slice(0, 80)) {
+    const clean = line.split("#")[0].trim();
+    if (/^(vless|vmess|trojan|hy2|hysteria2|ss|ssr|tuic|anytls):\/\//i.test(clean)) {
+      tags.add("分享链接");
+    } else if (/^(https?|socks5h?|socks5|socks4|socks):\/\//i.test(clean)) {
+      tags.add("URL 代理");
+    } else if (clean.includes("@")) {
+      const [left] = clean.split("@", 1);
+      tags.add(/:\d{1,5}$/.test(left.trim()) ? "ip:port@user:pass" : "user:pass@ip:port");
+    } else {
+      const parts = clean.split(":");
+      if (parts.length === 2 && /^\d{1,5}$/.test(parts[1])) {
+        tags.add("ip:port");
+      } else if (parts.length >= 4 && /^\d{1,5}$/.test(parts[1])) {
+        tags.add("ip:port:user:pass");
+      } else if (parts.length >= 4 && /^\d{1,5}$/.test(parts[parts.length - 1])) {
+        tags.add("user:pass:ip:port");
+      }
+    }
+  }
+  const summary = [...tags].slice(0, 3).join(" · ");
+  return {
+    text: summary ? `共 ${lines.length} 行 · ${summary}` : `共 ${lines.length} 行，点击下方直接解析`,
+    cls: tags.size ? "ok" : "muted"
+  };
+}
+
+function updateImportDetectBadge() {
+  const badge = $("importDetectBadge");
+  if (!badge) return;
+  const { text, cls } = detectImportLineSummary($("textInput")?.value || "");
+  badge.textContent = text;
+  badge.className = `import-detect-badge ${cls}`;
+}
+
+function openImportPopover(mode = "text") {
+  const root = $("import");
+  if (!root) return;
+  setImportMode(mode);
+  root.open = true;
+  updateImportDetectBadge();
+  setTimeout(() => {
+    if (mode === "url") $("urlInput")?.focus();
+    else $("textInput")?.focus();
+  }, 20);
+}
+
+$("import")?.addEventListener("click", (event) => {
+  const modeBtn = event.target.closest("[data-import-mode]");
+  if (modeBtn) {
+    setImportMode(modeBtn.dataset.importMode);
+    setTimeout(() => {
+      if (modeBtn.dataset.importMode === "url") $("urlInput")?.focus();
+      else $("textInput")?.focus();
+    }, 10);
+    return;
+  }
+  if (event.target.closest("[data-close-import]")) {
+    $("import").open = false;
+    $("import").querySelector("summary")?.focus();
+    return;
+  }
+  const sampleBtn = event.target.closest("[data-insert-sample]");
+  if (sampleBtn) {
+    const input = $("textInput");
+    const sample = sampleBtn.dataset.insertSample || "";
+    if (input && sample) {
+      const existing = input.value.trim();
+      const lines = existing ? existing.split(/\r?\n/).map((line) => line.trim()) : [];
+      if (!lines.includes(sample)) {
+        input.value = existing ? `${existing}\n${sample}` : sample;
+      }
+      updateImportDetectBadge();
+      input.focus();
+    }
+  }
+});
+
+$("import")?.addEventListener("toggle", () => {
+  if ($("import").open) {
+    updateImportDetectBadge();
+  }
+});
+
+$("textInput")?.addEventListener("input", updateImportDetectBadge);
 
 $("importUrlBtn").addEventListener("click", () => runTask("导入订阅", async () => {
   const url = $("urlInput").value.trim();
@@ -2845,6 +3031,7 @@ $("importTextBtn").addEventListener("click", () => runTask("解析文本", async
     body: JSON.stringify({ text, raw_proxy_protocol: rawProtocol })
   });
   $("textInput").value = "";
+  updateImportDetectBadge();
   $("import").open = false;
   await refresh();
   const count = res.added ?? res.count ?? (res.nodes || []).length;
@@ -2855,13 +3042,9 @@ $("nodeEmptyGuide").addEventListener("click", (event) => {
   const action = event.target.closest("[data-empty-action]")?.dataset.emptyAction;
   if (!action) return;
   if (action === "open-import-url") {
-    $("import").open = true;
-    setTimeout(() => $("urlInput")?.focus(), 20);
+    openImportPopover("url");
   } else if (action === "open-import-text") {
-    $("import").open = true;
-    const more = $("import").querySelector(".import-more");
-    if (more) more.open = true;
-    setTimeout(() => $("textInput")?.focus(), 20);
+    openImportPopover("text");
   } else if (action === "go-relay") {
     activateTab("assign");
     activateAssignView("relay");
@@ -4360,36 +4543,309 @@ async function openRelayWizard(preset = "vless") {
   await applyWizardSuggestedPort({ protocol: proto, startPort: null, force: true });
 }
 
-function renderSubscriptionModalBody(info) {
-  const urls = info?.urls || {};
+let _subModalState = null;
+let _routeExportState = null;
+
+function downloadTextFile(filename, content, mimeType = "text/plain;charset=utf-8") {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function enabledSubscriptionRoutes() {
+  const activeListeners = new Map(relayListeners.map((item) => [item.id, item]));
+  return relayRoutes.filter((route) => route.enabled && activeListeners.get(route.listener_id)?.enabled);
+}
+
+function buildSubscriptionEndpointUrl() {
+  if (!_subModalState) return "";
+  const { info, selectedIds, allEnabledIds, format, ruleMode } = _subModalState;
+  const fallbackBase = info?.base_url || String(info?.urls?.base64 || "").split("?")[0] || "";
+  if (!fallbackBase) return "";
+  const params = new URLSearchParams({ format });
+  if (selectedIds.size > 0 && selectedIds.size < allEnabledIds.length) {
+    const ordered = allEnabledIds.filter((id) => selectedIds.has(id));
+    if (ordered.length) params.set("routes", ordered.join(","));
+  }
+  if (format === "clash") {
+    params.set("rule_mode", ruleMode || "cn_direct");
+  }
+  return `${fallbackBase}?${params.toString()}`;
+}
+
+function refreshSubscriptionModalOutputs() {
+  if (!_subModalState) return;
+  const body = $("relayModalBody");
+  if (!body) return;
+  const { selectedIds, allEnabledIds, format, ruleMode, qrMode } = _subModalState;
+  const subUrl = buildSubscriptionEndpointUrl();
+  const noneSelected = allEnabledIds.length > 0 && selectedIds.size === 0;
+  const countEl = body.querySelector("[data-sub-count]");
+  if (countEl) {
+    countEl.textContent = allEnabledIds.length
+      ? `已选 ${selectedIds.size} / ${allEnabledIds.length} 个节点${selectedIds.size === allEnabledIds.length ? "（全部）" : ""}`
+      : "暂无已启用节点";
+  }
+  body.querySelectorAll("[data-sub-route]").forEach((input) => {
+    const checked = selectedIds.has(input.dataset.subRoute);
+    input.checked = checked;
+    input.closest(".relay-sub-route-chip")?.setAttribute("data-selected", String(checked));
+  });
+  body.querySelectorAll("[data-sub-format]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.subFormat === format);
+  });
+  body.querySelectorAll("[data-sub-rule]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.subRule === ruleMode);
+  });
+  const ruleWrap = body.querySelector("[data-sub-rule-wrap]");
+  ruleWrap?.classList.toggle("hidden", format !== "clash");
+  const qrModeWrap = body.querySelector("[data-sub-qrmode-wrap]");
+  qrModeWrap?.classList.toggle("hidden", format !== "clash");
+  body.querySelectorAll("[data-sub-qrmode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.subQrmode === qrMode);
+  });
+
+  const urlInput = body.querySelector("[data-sub-url-input]");
+  if (urlInput) urlInput.value = noneSelected ? "" : subUrl;
+  const copyBtn = body.querySelector("[data-sub-copy-btn]");
+  if (copyBtn) {
+    copyBtn.dataset.modalCopy = noneSelected ? "" : subUrl;
+    copyBtn.disabled = noneSelected || !subUrl;
+  }
+  const dlBtn = body.querySelector("[data-sub-download]");
+  if (dlBtn) dlBtn.disabled = noneSelected || !subUrl;
+
+  const qrHost = body.querySelector("[data-sub-qr-box]");
+  const qrLabel = body.querySelector("[data-sub-qr-label]");
+  const loopNote = body.querySelector("[data-sub-loopback-note]");
+  const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(subUrl);
+  if (loopNote) loopNote.classList.toggle("hidden", !isLoopback || noneSelected);
+
+  if (qrHost) {
+    if (noneSelected || !subUrl) {
+      qrHost.innerHTML = `<span class="muted">请至少勾选 1 个节点生成订阅与二维码</span>`;
+      if (qrLabel) qrLabel.textContent = "等待选择节点";
+    } else {
+      const qrPayload = format === "clash" && qrMode === "install"
+        ? `clash://install-config?url=${encodeURIComponent(subUrl)}&name=${encodeURIComponent("VPS-Proxy-Pool")}`
+        : subUrl;
+      if (qrLabel) {
+        qrLabel.textContent = format === "clash"
+          ? (qrMode === "install"
+            ? "手机 Clash / FlClash / Stash 扫码一键导入完整 YAML 配置（含 DNS 与分流规则）"
+            : "直接 HTTPS 订阅地址二维码（适合在客户端订阅框扫码识别）")
+          : format === "singbox"
+            ? "sing-box 客户端配置 JSON 订阅二维码"
+            : "v2rayN / Shadowrocket / NekoBox Base64 订阅二维码";
+      }
+      try {
+        qrHost.innerHTML = `<div class="relay-qr-wrap">${window.renderQrSvg(qrPayload, 168)}</div>`;
+      } catch (err) {
+        qrHost.innerHTML = `<p class="muted">${escapeHtml(err.message)}</p>`;
+      }
+    }
+  }
+}
+
+function renderSubscriptionModalBody(info, { resetSelection = false } = {}) {
+  const enabled = enabledSubscriptionRoutes();
+  const listenerMap = new Map(relayListeners.map((item) => [item.id, item]));
+  const allEnabledIds = enabled.map((item) => item.id);
+  const disabledCount = Math.max(0, relayRoutes.length - enabled.length);
+  if (!_subModalState || resetSelection) {
+    _subModalState = {
+      info,
+      allEnabledIds,
+      selectedIds: new Set(allEnabledIds),
+      format: "clash",
+      ruleMode: "cn_direct",
+      qrMode: "install",
+    };
+  } else {
+    _subModalState.info = info;
+    _subModalState.allEnabledIds = allEnabledIds;
+    _subModalState.selectedIds = new Set([..._subModalState.selectedIds].filter((id) => allEnabledIds.includes(id)));
+  }
+
   $("relayModalBody").innerHTML = `
-    <p class="muted">将以下订阅地址粘贴到客户端即可同步全部启用的直连与链式出口节点：</p>
-    <div class="relay-sub-row">
-      <strong>通用 Base64 订阅（v2rayN / Shadowrocket / NekoBox）</strong>
-      <div>
-        <input type="text" readonly value="${escapeHtml(urls.base64 || "")}">
-        <button type="button" data-modal-copy="${escapeHtml(urls.base64 || "")}" data-modal-label="Base64 订阅链接">复制</button>
+    <div class="relay-sub-picker">
+      <div class="relay-sub-picker-head">
+        <strong data-sub-count>已选 ${allEnabledIds.length} / ${allEnabledIds.length} 个节点</strong>
+        <div class="relay-sub-picker-actions">
+          <button type="button" data-sub-routes-action="all">全选</button>
+          <button type="button" data-sub-routes-action="invert">反选</button>
+          <button type="button" data-sub-routes-action="clear">清空</button>
+        </div>
+      </div>
+      ${enabled.length ? `
+        <div class="relay-sub-route-list">
+          ${enabled.map((route) => {
+            const l = listenerMap.get(route.listener_id);
+            const checked = _subModalState.selectedIds.has(route.id);
+            const meta = l ? `${l.protocol.toUpperCase()} :${l.public_port || l.listen_port}` : "";
+            return `<label class="relay-sub-route-chip" data-selected="${checked ? "true" : "false"}"><input type="checkbox" data-sub-route="${escapeHtml(route.id)}" ${checked ? "checked" : ""}><span>${escapeHtml(route.name || route.auth_user || route.id)}</span><small>${escapeHtml(meta)}</small></label>`;
+          }).join("")}
+        </div>
+      ` : `<div class="relay-clash-note warn">暂无已启用的对外节点，请先在列表中添加并启用至少一条线路。</div>`}
+      ${disabledCount ? `<span class="muted">另有 ${disabledCount} 条已停用节点未列入聚合订阅。</span>` : ""}
+    </div>
+
+    <div class="relay-sub-options">
+      <div class="relay-export-tabs" role="tablist" aria-label="客户端格式">
+        <button type="button" class="relay-export-tab active" data-sub-format="clash">Clash Meta / Mihomo</button>
+        <button type="button" class="relay-export-tab" data-sub-format="base64">v2rayN / Shadowrocket</button>
+        <button type="button" class="relay-export-tab" data-sub-format="singbox">sing-box JSON</button>
+      </div>
+      <div class="relay-export-tabs" data-sub-rule-wrap role="group" aria-label="Clash 分流规则">
+        <button type="button" class="relay-export-tab active" data-sub-rule="cn_direct">CN 直连 + 代理</button>
+        <button type="button" class="relay-export-tab" data-sub-rule="global_proxy">全局代理</button>
       </div>
     </div>
+
     <div class="relay-sub-row">
-      <strong>Clash Meta / Mihomo YAML 订阅</strong>
+      <strong>订阅链接（勾选任意多节点实时生成）</strong>
       <div>
-        <input type="text" readonly value="${escapeHtml(urls.clash || "")}">
-        <button type="button" data-modal-copy="${escapeHtml(urls.clash || "")}" data-modal-label="Clash Meta 订阅链接">复制</button>
+        <input type="text" data-sub-url-input readonly value="">
+        <button type="button" data-sub-copy-btn data-modal-copy="" data-modal-label="聚合订阅链接">复制链接</button>
+        <button type="button" data-sub-download="1">下载配置</button>
       </div>
     </div>
-    <div class="relay-sub-row">
-      <strong>sing-box 客户端配置 JSON</strong>
-      <div>
-        <input type="text" readonly value="${escapeHtml(urls.singbox || "")}">
-        <button type="button" data-modal-copy="${escapeHtml(urls.singbox || "")}" data-modal-label="sing-box 订阅链接">复制</button>
+
+    <div class="relay-qr-stage compact">
+      <div data-sub-qr-box></div>
+      <div class="relay-qr-meta">
+        <p class="muted" data-sub-qr-label style="margin:0;font-size:12px;line-height:1.55"></p>
+        <div class="relay-export-tabs" data-sub-qrmode-wrap>
+          <button type="button" class="relay-export-tab active" data-sub-qrmode="install">clash:// 一键扫码导入</button>
+          <button type="button" class="relay-export-tab" data-sub-qrmode="direct">纯 HTTPS URL 码</button>
+        </div>
+        <div class="relay-clash-note warn hidden" data-sub-loopback-note>
+          当前控制台为本机调试地址，手机无法通过扫码拉取；请点击上方「下载配置」将完整 YAML 文件导入 Clash。
+        </div>
       </div>
     </div>
-    <div><button type="button" data-rotate-sub-token="1">重置订阅 Token（使旧订阅失效）</button></div>
+
+    <div class="relay-code-actions">
+      <button type="button" data-rotate-sub-token="1">重置订阅 Token（使旧订阅失效）</button>
+    </div>
+  `;
+  refreshSubscriptionModalOutputs();
+}
+
+function renderRouteExportModalBody() {
+  if (!_routeExportState) return;
+  const { data, tab, qrMode, ruleMode } = _routeExportState;
+  const body = $("relayModalBody");
+  if (!body) return;
+  const safeName = String(data.route_name || "relay-node").replace(/[\\/:*?"<>|\s]+/g, "-");
+
+  let panelHtml = "";
+  if (tab === "clash") {
+    const qrPayload = qrMode === "install" ? (data.clash_install_uri || data.clash_subscribe_url || "") : (data.clash_subscribe_url || "");
+    let qrSvgHtml = "";
+    try {
+      qrSvgHtml = qrPayload ? `<div class="relay-qr-wrap">${window.renderQrSvg(qrPayload, 176)}</div>` : "";
+    } catch (err) {
+      qrSvgHtml = `<p class="muted">${escapeHtml(err.message)}</p>`;
+    }
+    panelHtml = `
+      <div class="relay-clash-note">
+        Clash / Mihomo 无法直接导入单条 <code>vless://</code> 等裸链接，必须使用完整配置文件（含 DNS、节点组与分流规则）或专属订阅扫码导入：
+      </div>
+      <div class="relay-sub-options">
+        <div class="relay-export-tabs" role="group" aria-label="Clash 分流模式">
+          <button type="button" class="relay-export-tab ${ruleMode === "cn_direct" ? "active" : ""}" data-export-rule="cn_direct">CN 直连 + 代理</button>
+          <button type="button" class="relay-export-tab ${ruleMode === "global_proxy" ? "active" : ""}" data-export-rule="global_proxy">全局代理（仅内网直连）</button>
+        </div>
+        <div class="relay-export-tabs" role="group" aria-label="扫码协议">
+          <button type="button" class="relay-export-tab ${qrMode === "install" ? "active" : ""}" data-export-qrmode="install">clash:// 一键导入</button>
+          <button type="button" class="relay-export-tab ${qrMode === "direct" ? "active" : ""}" data-export-qrmode="direct">HTTPS 订阅 URL</button>
+        </div>
+      </div>
+      <div class="relay-qr-stage compact">
+        ${qrSvgHtml}
+        <div class="relay-qr-meta">
+          <strong style="font-size:12.5px">单节点 Clash Meta 扫码配置</strong>
+          <p class="muted" style="margin:0;font-size:12px;line-height:1.5">适用于 Clash Verge / FlClash / Stash / CMFA 扫码拉取单节点完整配置。</p>
+          <div class="relay-code-actions">
+            <button type="button" data-modal-copy="${escapeHtml(data.clash_subscribe_url || "")}" data-modal-label="Clash 单节点订阅链接">复制订阅 URL</button>
+          </div>
+          ${data.is_loopback_host ? `<div class="relay-clash-note warn">本机 127.0.0.1 无法被手机扫码拉取，请直接复制或下载下方 YAML 文件导入。</div>` : ""}
+        </div>
+      </div>
+      <label style="display:grid;gap:6px">
+        <span style="font-size:12.5px;font-weight:600">完整 Clash Meta YAML 配置文件（可直接导入使用）</span>
+        <textarea class="relay-code-box" style="min-height:168px" readonly>${escapeHtml(data.clash_profile || "")}</textarea>
+      </label>
+      <div class="relay-code-actions">
+        <button type="button" class="primary" data-modal-copy="${escapeHtml(data.clash_profile || "")}" data-modal-label="完整 Clash 配置 YAML">复制完整 Clash 配置</button>
+        <button type="button" data-export-download="clash" data-export-filename="${escapeHtml(safeName)}.yaml">下载 ${escapeHtml(safeName)}.yaml</button>
+      </div>
+    `;
+  } else if (tab === "singbox") {
+    panelHtml = `
+      <label style="display:grid;gap:6px">
+        <span style="font-size:12.5px;font-weight:600">完整 sing-box 客户端配置 JSON</span>
+        <textarea class="relay-code-box" style="min-height:180px" readonly>${escapeHtml(data.singbox_config || "")}</textarea>
+      </label>
+      <div class="relay-code-actions">
+        <button type="button" class="primary" data-modal-copy="${escapeHtml(data.singbox_config || "")}" data-modal-label="完整 sing-box 配置">复制完整 JSON</button>
+        <button type="button" data-export-download="singbox" data-export-filename="${escapeHtml(safeName)}-singbox.json">下载 .json</button>
+        <button type="button" data-modal-copy="${escapeHtml(data.singbox_subscribe_url || "")}" data-modal-label="sing-box 单节点订阅 URL">复制订阅 URL</button>
+      </div>
+      <details>
+        <summary>仅查看 Outbound 节点片段 JSON</summary>
+        <textarea class="relay-code-box" readonly>${escapeHtml(JSON.stringify(data.singbox_outbound || {}, null, 2))}</textarea>
+      </details>
+    `;
+  } else {
+    let qrSvgHtml = "";
+    try {
+      qrSvgHtml = `<div class="relay-qr-wrap">${window.renderQrSvg(data.uri || "", 200)}</div>`;
+    } catch (err) {
+      qrSvgHtml = `<p class="muted">${escapeHtml(err.message)}</p>`;
+    }
+    panelHtml = `
+      <div class="relay-qr-stage">
+        ${qrSvgHtml}
+        <span class="muted" style="font-size:12px">适用于 v2rayN / Shadowrocket / NekoBox；Clash 客户端请切换上方「Clash Meta」标签</span>
+      </div>
+      <label style="display:grid;gap:6px">
+        <span style="font-size:12.5px;font-weight:600">分享链接 URI</span>
+        <textarea class="relay-code-box" readonly>${escapeHtml(data.uri || "")}</textarea>
+      </label>
+      <div class="relay-code-actions">
+        <button type="button" class="primary" data-modal-copy="${escapeHtml(data.uri || "")}" data-modal-label="分享链接">复制链接</button>
+      </div>
+    `;
+  }
+
+  body.innerHTML = `
+    <div class="relay-export-tabs" role="tablist" aria-label="导出格式">
+      <button type="button" class="relay-export-tab ${tab === "uri" ? "active" : ""}" data-export-tab="uri">通用链接 QR（v2rayN）</button>
+      <button type="button" class="relay-export-tab ${tab === "clash" ? "active" : ""}" data-export-tab="clash">Clash Meta（扫码 / YAML）</button>
+      <button type="button" class="relay-export-tab ${tab === "singbox" ? "active" : ""}" data-export-tab="singbox">sing-box 完整配置</button>
+    </div>
+    ${panelHtml}
   `;
 }
 
 $("relayModalCloseBtn").addEventListener("click", closeRelayModal);
+$("relayModal").addEventListener("change", (event) => {
+  const routeCheck = event.target.closest("[data-sub-route]");
+  if (routeCheck && _subModalState) {
+    const routeId = routeCheck.dataset.subRoute;
+    if (routeCheck.checked) _subModalState.selectedIds.add(routeId);
+    else _subModalState.selectedIds.delete(routeId);
+    refreshSubscriptionModalOutputs();
+  }
+});
 $("relayModal").addEventListener("click", (event) => {
   if (event.target === $("relayModal")) {
     closeRelayModal();
@@ -4404,6 +4860,82 @@ $("relayModal").addEventListener("click", (event) => {
     if (resolve) resolve(accepted);
     return;
   }
+  const subAction = event.target.closest("[data-sub-routes-action]")?.dataset.subRoutesAction;
+  if (subAction && _subModalState) {
+    const all = _subModalState.allEnabledIds;
+    if (subAction === "all") _subModalState.selectedIds = new Set(all);
+    else if (subAction === "clear") _subModalState.selectedIds = new Set();
+    else if (subAction === "invert") {
+      const next = new Set(all.filter((id) => !_subModalState.selectedIds.has(id)));
+      _subModalState.selectedIds = next;
+    }
+    refreshSubscriptionModalOutputs();
+    return;
+  }
+  const subFmt = event.target.closest("[data-sub-format]")?.dataset.subFormat;
+  if (subFmt && _subModalState) {
+    _subModalState.format = subFmt;
+    refreshSubscriptionModalOutputs();
+    return;
+  }
+  const subRule = event.target.closest("[data-sub-rule]")?.dataset.subRule;
+  if (subRule && _subModalState) {
+    _subModalState.ruleMode = subRule;
+    refreshSubscriptionModalOutputs();
+    return;
+  }
+  const subQrMode = event.target.closest("[data-sub-qrmode]")?.dataset.subQrmode;
+  if (subQrMode && _subModalState) {
+    _subModalState.qrMode = subQrMode;
+    refreshSubscriptionModalOutputs();
+    return;
+  }
+  if (event.target.closest("[data-sub-download]") && _subModalState) {
+    const subUrl = buildSubscriptionEndpointUrl();
+    const fmt = _subModalState.format;
+    runTask("下载聚合配置文件", async () => {
+      const resp = await fetch(subUrl);
+      if (!resp.ok) throw new Error(`拉取配置失败 (${resp.status})`);
+      const content = await resp.text();
+      const ext = fmt === "clash" ? "yaml" : fmt === "singbox" ? "json" : "txt";
+      downloadTextFile(`proxy-pool-relay.${ext}`, content);
+      return `已下载 proxy-pool-relay.${ext}`;
+    });
+    return;
+  }
+  const expTab = event.target.closest("[data-export-tab]")?.dataset.exportTab;
+  if (expTab && _routeExportState) {
+    _routeExportState.tab = expTab;
+    renderRouteExportModalBody();
+    return;
+  }
+  const expQrMode = event.target.closest("[data-export-qrmode]")?.dataset.exportQrmode;
+  if (expQrMode && _routeExportState) {
+    _routeExportState.qrMode = expQrMode;
+    renderRouteExportModalBody();
+    return;
+  }
+  const expRule = event.target.closest("[data-export-rule]")?.dataset.exportRule;
+  if (expRule && _routeExportState) {
+    const targetId = _routeExportState.routeId;
+    runTask("切换分流规则并刷新配置", async () => {
+      const refreshed = await request(`/api/relay/routes/${encodeURIComponent(targetId)}/export?rule_mode=${encodeURIComponent(expRule)}`);
+      _routeExportState.ruleMode = expRule;
+      _routeExportState.data = refreshed;
+      renderRouteExportModalBody();
+      return expRule === "global_proxy" ? "已切换为全局代理（仅内网直连）" : "已切换为国内直连分流";
+    });
+    return;
+  }
+  const expDlBtn = event.target.closest("[data-export-download]");
+  if (expDlBtn && _routeExportState) {
+    const kind = expDlBtn.dataset.exportDownload;
+    const filename = expDlBtn.dataset.exportFilename || (kind === "clash" ? "relay-node.yaml" : "relay-node.json");
+    const content = kind === "clash" ? (_routeExportState.data.clash_profile || "") : (_routeExportState.data.singbox_config || "");
+    downloadTextFile(filename, content, kind === "clash" ? "application/yaml;charset=utf-8" : "application/json;charset=utf-8");
+    showNotice(`已下载 ${filename}`, "ok");
+    return;
+  }
   const copyBtn = event.target.closest("[data-modal-copy]");
   if (copyBtn) {
     copyText(copyBtn.dataset.modalCopy, copyBtn.dataset.modalLabel || "内容", copyBtn);
@@ -4413,7 +4945,7 @@ $("relayModal").addEventListener("click", (event) => {
   if (rotateBtn) {
     runTask("重置订阅 Token", async () => {
       const info = await request("/api/relay/subscription-token/rotate", { method: "POST", body: "{}" });
-      renderSubscriptionModalBody(info);
+      renderSubscriptionModalBody(info, { resetSelection: false });
       return "订阅链接已重置，旧地址已失效";
     });
   }
@@ -4425,7 +4957,7 @@ $("relayGuideCloseBtn").addEventListener("click", () => $("relayGuideDrawer").cl
 $("relayOpenSubBtn").addEventListener("click", () => runTask("获取聚合订阅", async () => {
   const info = await request("/api/relay/subscription-info");
   openRelayModal("客户端聚合订阅导出", "");
-  renderSubscriptionModalBody(info);
+  renderSubscriptionModalBody(info, { resetSelection: true });
   return "订阅地址已就绪";
 }));
 
@@ -4780,23 +5312,15 @@ $("relayRouteTable").addEventListener("click", (event) => {
     const id = btn.dataset.routeExport;
     runTask("生成节点二维码与配置", async () => {
       const data = await request(`/api/relay/routes/${encodeURIComponent(id)}/export`);
-      let qrHtml = "";
-      try {
-        qrHtml = `<div class="relay-qr-wrap">${window.renderQrSvg(data.uri, 210)}</div>`;
-      } catch (err) {
-        qrHtml = `<p class="muted">${escapeHtml(err.message)}</p>`;
-      }
-      const clashYaml = JSON.stringify(data.clash_proxy, null, 2);
-      const sbJson = JSON.stringify(data.singbox_outbound, null, 2);
-      openRelayModal("客户端节点导出", `
-        ${qrHtml}
-        <label>分享链接 URI<textarea class="relay-code-box" readonly>${escapeHtml(data.uri || "")}</textarea></label>
-        <div><button type="button" data-modal-copy="${escapeHtml(data.uri || "")}" data-modal-label="分享链接">复制链接</button></div>
-        <details><summary>Clash Meta Proxy / sing-box Outbound JSON</summary>
-          <textarea class="relay-code-box" readonly>${escapeHtml(clashYaml)}</textarea>
-          <textarea class="relay-code-box" readonly>${escapeHtml(sbJson)}</textarea>
-        </details>
-      `);
+      _routeExportState = {
+        routeId: id,
+        data,
+        tab: "uri",
+        ruleMode: data.rule_mode || "cn_direct",
+        qrMode: "install",
+      };
+      openRelayModal(`客户端导出 · ${data.route_name || id}`, "");
+      renderRouteExportModalBody();
       return "节点导出详情已打开";
     });
   } else if (btn.dataset.routeCheck) {
@@ -4830,7 +5354,7 @@ async function bootstrap() {
       requestAnimationFrame(syncSlidingIndicators);
     }
   } catch (error) {
-    document.body.classList.remove("auth-pending");
+    document.body.classList.remove("auth-pending", "auth-locked");
     throw error;
   }
 }

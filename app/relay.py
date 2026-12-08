@@ -383,6 +383,7 @@ def build_relay_clash_proxy(
             "port": port,
             "uuid": route.uuid,
             "tls": True,
+            "udp": True,
             "servername": sni,
             "client-fingerprint": "chrome",
         }
@@ -393,8 +394,10 @@ def build_relay_clash_proxy(
             proxy["reality-opts"] = reality_opts
         elif insecure:
             proxy["skip-cert-verify"] = True
-        if listener.transport_type == "tcp" and listener.flow:
-            proxy["flow"] = listener.flow
+        if listener.transport_type == "tcp":
+            proxy["network"] = "tcp"
+            if listener.flow:
+                proxy["flow"] = listener.flow
         _add_transport(proxy)
         return proxy
 
@@ -407,6 +410,7 @@ def build_relay_clash_proxy(
             "password": route.password,
             "sni": sni,
             "skip-cert-verify": insecure,
+            "udp": True,
         }
         if listener.up_mbps:
             proxy["up"] = f"{listener.up_mbps} Mbps"
@@ -426,10 +430,12 @@ def build_relay_clash_proxy(
             "uuid": route.uuid,
             "password": route.password,
             "congestion-controller": listener.congestion_control or "bbr",
+            "udp-relay-mode": "native",
             "alpn": ["h3"],
             "sni": sni,
             "skip-cert-verify": insecure,
             "reduce-rtt": bool(listener.zero_rtt_handshake),
+            "udp": True,
         }
 
     if proto == "anytls":
@@ -442,6 +448,7 @@ def build_relay_clash_proxy(
             "sni": sni,
             "skip-cert-verify": insecure,
             "client-fingerprint": "chrome",
+            "udp": True,
         }
 
     if proto == "shadowsocks":
@@ -452,6 +459,7 @@ def build_relay_clash_proxy(
             "port": port,
             "cipher": listener.ss_method,
             "password": _ss_client_password(route, listener),
+            "udp": True,
         }
 
     if proto == "vmess":
@@ -464,6 +472,7 @@ def build_relay_clash_proxy(
             "alterId": 0,
             "cipher": "auto",
             "tls": listener.tls_mode == "tls",
+            "udp": True,
         }
         if listener.tls_mode == "tls":
             proxy["servername"] = sni
@@ -481,6 +490,7 @@ def build_relay_clash_proxy(
             "password": route.password,
             "sni": sni,
             "skip-cert-verify": insecure,
+            "udp": True,
         }
         _add_transport(proxy)
         return proxy
@@ -649,16 +659,26 @@ def render_relay_subscription(
     *,
     connect_host: str,
     fmt: str = "base64",
+    route_ids: list[str] | None = None,
+    clash_rule_mode: str = "cn_direct",
+    profile_name: str | None = None,
+    include_disabled: bool = False,
 ) -> tuple[str, str]:
     listener_by_id = {item.id: item for item in listeners}
     tls_by_id = {item.id: item for item in tls_profiles}
     active_routes = [
         route
         for route in routes
-        if route.enabled
-        and (listener := listener_by_id.get(route.listener_id)) is not None
-        and listener.enabled
+        if (listener := listener_by_id.get(route.listener_id)) is not None
+        and (include_disabled or (route.enabled and listener.enabled))
     ]
+    if route_ids is not None:
+        wanted = [rid.strip() for rid in route_ids if rid and rid.strip()]
+        if wanted:
+            wanted_set = set(wanted)
+            active_routes = [route for route in active_routes if route.id in wanted_set]
+            if not active_routes:
+                raise ValueError("No matching enabled relay routes found for requested selection")
     export_names = _unique_export_names(active_routes)
 
     normalized = (fmt or "base64").strip().lower()
@@ -694,25 +714,97 @@ def render_relay_subscription(
             )
             proxies.append(proxy_entry)
             proxy_names.append(proxy_entry["name"])
+
+        rule_norm = (clash_rule_mode or "cn_direct").strip().lower()
+        global_proxy = rule_norm in {"global", "global_proxy", "proxy_all"}
+        select_name = "🚀 节点选择"
+        direct_name = "🎯 全球直连"
+        fallback_name = "🐟 漏网之鱼"
+        clean_profile_comment = (profile_name or "").strip().replace("\r", " ").replace("\n", " ")[:48]
+
+        proxy_groups: list[dict[str, Any]] = []
+        if len(proxy_names) > 1:
+            select_members = ["⚡ 自动测速", "🔄 故障转移", *proxy_names, direct_name]
+            proxy_groups.append({"name": select_name, "type": "select", "proxies": select_members})
+            proxy_groups.append(
+                {
+                    "name": "⚡ 自动测速",
+                    "type": "url-test",
+                    "proxies": proxy_names,
+                    "url": "https://www.gstatic.com/generate_204",
+                    "interval": 300,
+                    "tolerance": 50,
+                }
+            )
+            proxy_groups.append(
+                {
+                    "name": "🔄 故障转移",
+                    "type": "fallback",
+                    "proxies": proxy_names,
+                    "url": "https://www.gstatic.com/generate_204",
+                    "interval": 300,
+                }
+            )
+        elif proxy_names:
+            proxy_groups.append({"name": select_name, "type": "select", "proxies": [*proxy_names, direct_name]})
+        else:
+            proxy_groups.append({"name": select_name, "type": "select", "proxies": [direct_name]})
+
+        proxy_groups.append({"name": direct_name, "type": "select", "proxies": ["DIRECT"]})
+        if not global_proxy:
+            proxy_groups.append({"name": fallback_name, "type": "select", "proxies": [select_name, direct_name]})
+
+        lan_rules = [
+            f"DOMAIN-SUFFIX,local,{direct_name}",
+            f"DOMAIN-SUFFIX,lan,{direct_name}",
+            f"DOMAIN-SUFFIX,localhost,{direct_name}",
+            f"IP-CIDR,127.0.0.0/8,{direct_name},no-resolve",
+            f"IP-CIDR,10.0.0.0/8,{direct_name},no-resolve",
+            f"IP-CIDR,172.16.0.0/12,{direct_name},no-resolve",
+            f"IP-CIDR,192.168.0.0/16,{direct_name},no-resolve",
+            f"IP-CIDR,100.64.0.0/10,{direct_name},no-resolve",
+            f"IP-CIDR6,::1/128,{direct_name},no-resolve",
+            f"IP-CIDR6,fc00::/7,{direct_name},no-resolve",
+            f"IP-CIDR6,fe80::/10,{direct_name},no-resolve",
+        ]
+        rules = (
+            [*lan_rules, f"MATCH,{select_name}"]
+            if global_proxy
+            else [*lan_rules, f"GEOIP,CN,{direct_name}", f"MATCH,{fallback_name}"]
+        )
+
         doc = {
             "mixed-port": 7890,
             "allow-lan": False,
             "mode": "rule",
             "log-level": "info",
+            "ipv6": True,
+            "unified-delay": True,
+            "tcp-concurrent": True,
+            "dns": {
+                "enable": True,
+                "ipv6": True,
+                "enhanced-mode": "fake-ip",
+                "fake-ip-range": "198.18.0.1/16",
+                "fake-ip-filter": [
+                    "*.lan",
+                    "*.local",
+                    "localhost.ptlogin2.qq.com",
+                    "+.msftconnecttest.com",
+                    "+.msftncsi.com",
+                ],
+                "default-nameserver": ["223.5.5.5", "119.29.29.29", "8.8.8.8"],
+                "nameserver": ["223.5.5.5", "119.29.29.29", "https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"],
+                "fallback": ["https://1.1.1.1/dns-query", "https://dns.google/dns-query"],
+            },
             "proxies": proxies,
-            "proxy-groups": [
-                {
-                    "name": "VPS中转选择",
-                    "type": "select",
-                    "proxies": proxy_names or ["DIRECT"],
-                }
-            ],
-            "rules": [
-                "GEOIP,CN,DIRECT",
-                "MATCH,VPS中转选择",
-            ],
+            "proxy-groups": proxy_groups,
+            "rules": rules,
         }
-        return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False), "application/yaml; charset=utf-8"
+        yaml_text = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
+        if clean_profile_comment:
+            yaml_text = f"# Clash Meta / Mihomo Profile: {clean_profile_comment}\n{yaml_text}"
+        return yaml_text, "application/yaml; charset=utf-8"
 
     if normalized == "singbox":
         outbounds: list[dict[str, Any]] = []

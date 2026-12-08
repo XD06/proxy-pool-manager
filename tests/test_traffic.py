@@ -43,3 +43,36 @@ def test_traffic_prune_removes_only_rows_older_than_retention(tmp_path):
     assert store.detail("port", "8001", 86_400)["upload"] == 10
     assert store.detail("port", "8002", 10_000_000)["series"] == []
     assert [item["message"] for item in store.events(limit=10)] == ["new event"]
+
+
+def test_traffic_store_record_deltas_includes_relay_in_overview_and_entities(tmp_path):
+    store = TrafficStore(tmp_path / "traffic.db")
+    now = int(time.time())
+    store.record_deltas(
+        [
+            ("relay", "route-jp", 400, 1200, 2),
+            ("node", "node-jp", 400, 1200, 2),
+        ],
+        now=now,
+    )
+    store.record_deltas(
+        [
+            ("relay", "route-jp", 100, 300, 1),
+        ],
+        now=now + 10,
+    )
+
+    overview = store.overview(3600)
+    assert overview["upload"] == 500
+    assert overview["download"] == 1500
+    assert overview["active"] == 2
+
+    relays = store.entities("relay", 3600)
+    assert len(relays) == 1
+    assert relays[0]["entity_id"] == "route-jp"
+    assert relays[0]["upload"] == 500
+    assert relays[0]["download"] == 1500
+
+    detail = store.detail("relay", "route-jp", 3600)
+    assert detail["upload"] == 500
+    assert detail["download"] == 1500

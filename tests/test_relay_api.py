@@ -585,3 +585,210 @@ def test_delete_nodes_reloads_and_stops_running_engine_immediately(tmp_path):
     assert deleted.status_code == 200
     assert deleted.json()["removed"] == 1
     assert engine.running is False
+
+
+def test_relay_clash_full_profile_export_and_selective_subscription(tmp_path):
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    prof = client.post(
+        "/api/relay/tls-profiles",
+        json={"name": "Edge-TLS", "mode": "self_signed", "domain": "clash.example.com"},
+    ).json()["profile"]
+
+    l_vless = client.post(
+        "/api/relay/listeners",
+        json={
+            "name": "VLESS-In",
+            "protocol": "vless",
+            "listen_port": 41201,
+            "tls_mode": "reality",
+            "reality_target": "www.microsoft.com:443",
+        },
+    ).json()["listener"]
+    l_hy2 = client.post(
+        "/api/relay/listeners",
+        json={
+            "name": "Hy2-In",
+            "protocol": "hysteria2",
+            "listen_port": 41202,
+            "tls_mode": "tls",
+            "tls_profile_id": prof["id"],
+        },
+    ).json()["listener"]
+
+    r1 = client.post(
+        "/api/relay/routes",
+        json={"name": "JP-Reality", "listener_id": l_vless["id"], "target_type": "direct"},
+    ).json()["route"]
+    r2 = client.post(
+        "/api/relay/routes",
+        json={"name": "US-Hy2", "listener_id": l_hy2["id"], "target_type": "direct"},
+    ).json()["route"]
+
+    # 1. Single-route export must include standalone full Clash Meta YAML profile + QR deep link
+    exp_cn = client.get(f"/api/relay/routes/{r1['id']}/export").json()
+    assert exp_cn["clash_install_uri"].startswith("clash://install-config?url=")
+    assert f"routes%3D{r1['id']}" in exp_cn["clash_install_uri"] or f"routes={r1['id']}" in exp_cn["clash_subscribe_url"]
+    assert exp_cn["clash_profile"]
+    single_doc = yaml.safe_load(exp_cn["clash_profile"])
+    assert single_doc["mixed-port"] == 7890
+    assert single_doc["dns"]["enable"] is True
+    assert single_doc["dns"]["enhanced-mode"] == "fake-ip"
+    assert "sniffer" not in single_doc
+    assert "fallback-filter" not in single_doc["dns"]
+    assert len(single_doc["proxies"]) == 1
+    assert single_doc["proxies"][0]["name"] == "JP-Reality"
+    assert single_doc["proxies"][0]["udp"] is True
+    assert any(g["name"] == "🚀 节点选择" for g in single_doc["proxy-groups"])
+    assert "IP-CIDR,192.168.0.0/16,🎯 全球直连,no-resolve" in single_doc["rules"]
+    assert "GEOIP,CN,🎯 全球直连" in single_doc["rules"]
+
+    # Single-route global_proxy mode removes GeoIP dependency cleanly
+    exp_global = client.get(f"/api/relay/routes/{r1['id']}/export", params={"rule_mode": "global_proxy"}).json()
+    global_doc = yaml.safe_load(exp_global["clash_profile"])
+    assert all("GEOIP," not in rule for rule in global_doc["rules"])
+    assert global_doc["rules"][-1] == "MATCH,🚀 节点选择"
+
+    # 2. Multi-node subscription filtering across Clash, Base64, sing-box
+    sub_info = client.get("/api/relay/subscription-info").json()
+    token = sub_info["token"]
+    anon = TestClient(app)
+
+    clash_all = anon.get(f"/api/relay/subscribe/{token}", params={"format": "clash"})
+    assert clash_all.status_code == 200
+    assert "Profile-Update-Interval" in clash_all.headers
+    clash_all_doc = yaml.safe_load(clash_all.text)
+    assert [p["name"] for p in clash_all_doc["proxies"]] == ["JP-Reality", "US-Hy2"]
+    group_names = [g["name"] for g in clash_all_doc["proxy-groups"]]
+    assert "⚡ 自动测速" in group_names
+    assert "🔄 故障转移" in group_names
+
+    clash_only_r2 = anon.get(
+        f"/api/relay/subscribe/{token}",
+        params={"format": "clash", "routes": r2["id"], "rule_mode": "global_proxy"},
+    )
+    assert clash_only_r2.status_code == 200
+    r2_doc = yaml.safe_load(clash_only_r2.text)
+    assert [p["name"] for p in r2_doc["proxies"]] == ["US-Hy2"]
+    assert "⚡ 自动测速" not in [g["name"] for g in r2_doc["proxy-groups"]]
+
+    b64_only_r1 = anon.get(f"/api/relay/subscribe/{token}", params={"format": "base64", "routes": r1["id"]})
+    assert b64_only_r1.status_code == 200
+    links = base64.b64decode(b64_only_r1.text).decode("utf-8").splitlines()
+    assert len(links) == 1 and links[0].startswith("vless://")
+
+    sb_only_r2 = anon.get(f"/api/relay/subscribe/{token}", params={"format": "singbox", "routes": r2["id"]})
+    assert sb_only_r2.status_code == 200
+    sb_tags = [ob["tag"] for ob in sb_only_r2.json()["outbounds"]]
+    assert "US-Hy2" in sb_tags and "JP-Reality" not in sb_tags
+
+    missing_filter = anon.get(f"/api/relay/subscribe/{token}", params={"format": "clash", "routes": "nonexistent-route"})
+    assert missing_filter.status_code == 400
+
+
+def test_relay_clash_api_traffic_sampling_and_live_metrics(tmp_path, monkeypatch):
+    import asyncio
+
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    imported = client.post(
+        "/api/import",
+        json={"text": "vless://00000000-0000-0000-0000-000000000099@exit.example.com:443?security=tls#HK-Exit"},
+    ).json()
+    exit_tag = imported["nodes"][0]["tag"]
+    listener = client.post(
+        "/api/relay/listeners",
+        json={"name": "Relay-Metrics", "protocol": "vless", "listen_port": 41250, "tls_mode": "reality"},
+    ).json()["listener"]
+    route = client.post(
+        "/api/relay/routes",
+        json={
+            "name": "HK-Chain",
+            "listener_id": listener["id"],
+            "target_type": "node",
+            "target_node_tag": exit_tag,
+        },
+    ).json()["route"]
+
+    assert client.post("/api/relay/apply").status_code == 200
+    assert engine.running is True
+
+    # Two snapshots: first open stream, then short-lived closed burst in uploadTotal/downloadTotal
+    snapshots = [
+        {
+            "uploadTotal": 1200,
+            "downloadTotal": 6400,
+            "connections": [
+                {
+                    "id": "c-relay-1",
+                    "upload": 1200,
+                    "download": 6400,
+                    "chains": [exit_tag],
+                    "metadata": {
+                        "inbound": f"relay-{listener['id']}",
+                        "inboundUser": route["auth_user"],
+                    },
+                }
+            ],
+        },
+        {
+            "uploadTotal": 2000,
+            "downloadTotal": 10000,
+            "connections": [],
+        },
+    ]
+
+    class FakeResp:
+        def __init__(self, body):
+            self.status_code = 200
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        is_closed = False
+
+        async def get(self, url, timeout=1.5):
+            return FakeResp(snapshots.pop(0))
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(api_module.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+
+    asyncio.run(app.state.proxy_traffic_sample())
+    ov1 = client.get("/api/traffic/overview").json()
+    assert ov1["upload"] == 1200
+    assert ov1["download"] == 6400
+    assert ov1["active"] == 1
+    assert ov1["download_rate"] > 0
+
+    relay_rows = client.get("/api/traffic/entities", params={"type": "relay"}).json()["items"]
+    assert len(relay_rows) == 1
+    assert relay_rows[0]["entity_id"] == route["id"]
+    assert relay_rows[0]["name"] == "HK-Chain"
+    assert relay_rows[0]["port"] == 41250
+    assert relay_rows[0]["protocol"] == "vless"
+    assert relay_rows[0]["upload"] == 1200
+    assert relay_rows[0]["download"] == 6400
+
+    # Second sample: connection closed + 800 up / 3600 down short burst reconciled cleanly
+    asyncio.run(app.state.proxy_traffic_sample())
+    ov2 = client.get("/api/traffic/overview").json()
+    assert ov2["upload"] == 2000
+    assert ov2["download"] == 10000
+    assert ov2["active"] == 0
+
+    detail = client.get(f"/api/traffic/entities/relay/{route['id']}").json()
+    assert detail["upload"] == 2000
+    assert detail["download"] == 10000
+
+    node_rows = client.get("/api/traffic/entities", params={"type": "node"}).json()["items"]
+    assert any(row["entity_id"] == exit_tag and row["download"] == 10000 for row in node_rows)

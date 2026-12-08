@@ -16,6 +16,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -33,8 +34,9 @@ from .engine import (
     inspect_tcp_ports,
     listening_udp_ports,
 )
+from .httpclient import shared_ssl_context
 from .jobs import JobManager
-from .relay import listener_uses_tcp, listener_uses_udp
+from .relay import effective_single_user, listener_uses_tcp, listener_uses_udp
 from .routes.auth import AUTH_SESSION_TTL_SECONDS, AuthContext, create_auth_router
 from .routes.relay import RelayContext, build_relay_snapshot, create_relay_router
 from .generator import ConfigError, generate_config, generate_pool_router_config
@@ -170,7 +172,32 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         "telemetry_error": None,
         "telemetry_checked_at": None,
         "telemetry_sampled_at": None,
+        "live_active": 0,
+        "live_upload_rate": 0.0,
+        "live_download_rate": 0.0,
     }
+    router_prev_totals: dict[str, tuple[int, int]] = {}
+    clash_conn_tracker: dict[str, Any] = {
+        "pid": None,
+        "conns": {},
+        "total_up": 0,
+        "total_down": 0,
+        "last_relay_id": None,
+        "last_port_id": None,
+        "rate_samples": [],
+    }
+    clash_api_client: httpx.AsyncClient | None = None
+
+    def get_clash_api_client() -> httpx.AsyncClient:
+        nonlocal clash_api_client
+        if clash_api_client is None or clash_api_client.is_closed:
+            clash_api_client = httpx.AsyncClient(
+                timeout=1.5,
+                verify=shared_ssl_context(),
+                proxy=None,
+                trust_env=False,
+            )
+        return clash_api_client
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -217,6 +244,8 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 await pool_router.stop()
             except Exception:
                 logger.exception("Failed to stop pool router on shutdown")
+            if clash_api_client is not None and not clash_api_client.is_closed:
+                await clash_api_client.aclose()
             await flush_save()
 
     # No default docs routes: the auth middleware only guards /api/*, so /docs
@@ -1300,54 +1329,267 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         return {**pool_router.payload(), **router_telemetry}
 
     async def sample_router_traffic() -> None:
-        if not pool_router.payload()["running"]:
+        now_ts = time.time()
+        now = int(now_ts)
+        router_running = bool(pool_router.payload()["running"])
+        engine_status = engine_manager.status()
+        engine_running = bool(engine_status.running)
+
+        step_router_up = 0
+        step_router_down = 0
+        router_live_active = 0
+        step_other_up = 0
+        step_other_down = 0
+        clash_live_active = 0
+        sampled_any = False
+
+        # 1. Sample Go pool-router (covers router-mode local port mappings & pools)
+        if not router_running:
+            router_prev_totals.clear()
             router_telemetry.update({
                 "telemetry_stale": False,
                 "telemetry_error": None,
-                "telemetry_checked_at": int(time.time()),
+                "telemetry_checked_at": now,
             })
-            return
-        try:
-            status = await refresh_router_listener_ports()
-        except PoolRouterError as exc:
-            router_telemetry.update({
-                "telemetry_stale": True,
-                "telemetry_error": str(exc),
-                "telemetry_checked_at": int(time.time()),
-            })
-            return
-        now = int(time.time())
-        for listener in status.get("listeners") or []:
-            listener_id = str(listener.get("id") or "")
-            if listener_id.startswith("port-"):
-                entity_type, entity_id = "port", listener_id.removeprefix("port-")
-            elif listener_id.startswith("pool-"):
-                entity_type, entity_id = "pool", listener_id.removeprefix("pool-")
-            else:
-                continue
-            await asyncio.to_thread(
-                traffic_store.sample,
-                source_key=f"listener:{listener_id}", entity_type=entity_type, entity_id=entity_id,
-                upload=int(listener.get("upload") or 0), download=int(listener.get("download") or 0),
-                active=int(listener.get("active") or 0), selections=int(listener.get("selections") or 0), now=now,
-            )
-            for backend in listener.get("backends") or []:
-                node_tag = str(backend.get("id") or "")
-                if not node_tag:
-                    continue
-                await asyncio.to_thread(
-                    traffic_store.sample,
-                    source_key=f"backend:{listener_id}:{node_tag}", entity_type="node", entity_id=node_tag,
-                    upload=int(backend.get("upload") or 0), download=int(backend.get("download") or 0),
-                active=int(backend.get("active") or 0), selections=int(backend.get("selections") or 0), now=now,
-            )
+        else:
+            try:
+                status = await refresh_router_listener_ports()
+                sampled_any = True
+                for listener in status.get("listeners") or []:
+                    listener_id = str(listener.get("id") or "")
+                    if listener_id.startswith("port-"):
+                        entity_type, entity_id = "port", listener_id.removeprefix("port-")
+                    elif listener_id.startswith("pool-"):
+                        entity_type, entity_id = "pool", listener_id.removeprefix("pool-")
+                    else:
+                        continue
+                    up = int(listener.get("upload") or 0)
+                    down = int(listener.get("download") or 0)
+                    act = int(listener.get("active") or 0)
+                    router_live_active += act
+                    src_key = f"listener:{listener_id}"
+                    prev_pair = router_prev_totals.get(src_key)
+                    if prev_pair is not None:
+                        step_router_up += max(0, up - prev_pair[0]) if up >= prev_pair[0] else 0
+                        step_router_down += max(0, down - prev_pair[1]) if down >= prev_pair[1] else 0
+                    router_prev_totals[src_key] = (up, down)
+                    await asyncio.to_thread(
+                        traffic_store.sample,
+                        source_key=src_key, entity_type=entity_type, entity_id=entity_id,
+                        upload=up, download=down, active=act,
+                        selections=int(listener.get("selections") or 0), now=now,
+                    )
+                    for backend in listener.get("backends") or []:
+                        node_tag = str(backend.get("id") or "")
+                        if not node_tag:
+                            continue
+                        await asyncio.to_thread(
+                            traffic_store.sample,
+                            source_key=f"backend:{listener_id}:{node_tag}", entity_type="node", entity_id=node_tag,
+                            upload=int(backend.get("upload") or 0), download=int(backend.get("download") or 0),
+                            active=int(backend.get("active") or 0), selections=int(backend.get("selections") or 0), now=now,
+                        )
+                router_telemetry.update({
+                    "telemetry_stale": False,
+                    "telemetry_error": None,
+                    "telemetry_checked_at": now,
+                    "telemetry_sampled_at": now,
+                })
+            except PoolRouterError as exc:
+                router_telemetry.update({
+                    "telemetry_stale": True,
+                    "telemetry_error": str(exc),
+                    "telemetry_checked_at": now,
+                })
 
-        router_telemetry.update({
-            "telemetry_stale": False,
-            "telemetry_error": None,
-            "telemetry_checked_at": now,
-            "telemetry_sampled_at": now,
-        })
+        # 2. Sample sing-box Clash API (captures VPS relay-* routes AND local port-* fallback when pool-router is not running)
+        if not engine_running:
+            clash_conn_tracker["pid"] = None
+            clash_conn_tracker["conns"] = {}
+            clash_conn_tracker["total_up"] = 0
+            clash_conn_tracker["total_down"] = 0
+            clash_conn_tracker["rate_samples"] = []
+            router_telemetry["live_active"] = 0
+            router_telemetry["live_upload_rate"] = 0.0
+            router_telemetry["live_download_rate"] = 0.0
+            return
+
+        current_pid = engine_status.pid
+        if clash_conn_tracker["pid"] != current_pid:
+            clash_conn_tracker["pid"] = current_pid
+            clash_conn_tracker["conns"] = {}
+            clash_conn_tracker["total_up"] = 0
+            clash_conn_tracker["total_down"] = 0
+            clash_conn_tracker["last_relay_id"] = None
+            clash_conn_tracker["last_port_id"] = None
+
+        listeners_by_id = {item.id: item for item in app_state.relay_listeners if item.enabled}
+        routes_by_listener: dict[str, list] = {}
+        enabled_relays: list = []
+        for route in app_state.relay_routes:
+            if route.enabled and route.listener_id in listeners_by_id:
+                routes_by_listener.setdefault(route.listener_id, []).append(route)
+                enabled_relays.append(route)
+        routes_by_id = {route.id: route for route in enabled_relays}
+        node_tags = {node.tag for node in app_state.nodes}
+
+        if enabled_relays or (not router_running and app_state.port_mappings):
+            try:
+                client = get_clash_api_client()
+                resp = await client.get(f"http://{current_clash_api_addr()}/connections", timeout=1.5)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    sampled_any = True
+                    seen = clash_conn_tracker["conns"]
+                    new_seen: dict[str, tuple[int, int]] = {}
+                    sum_conn_du = 0
+                    sum_conn_dd = 0
+                    relay_up: dict[str, int] = {r.id: 0 for r in enabled_relays}
+                    relay_down: dict[str, int] = {r.id: 0 for r in enabled_relays}
+                    relay_active: dict[str, int] = {r.id: 0 for r in enabled_relays}
+                    port_up: dict[str, int] = {str(p): 0 for p in app_state.port_mappings} if not router_running else {}
+                    port_down: dict[str, int] = {str(p): 0 for p in app_state.port_mappings} if not router_running else {}
+                    port_active: dict[str, int] = {str(p): 0 for p in app_state.port_mappings} if not router_running else {}
+                    node_up: dict[str, int] = {}
+                    node_down: dict[str, int] = {}
+                    node_active: dict[str, int] = {}
+
+                    for conn in payload.get("connections") or []:
+                        cid = str(conn.get("id") or "")
+                        cu = int(conn.get("upload") or 0)
+                        cd = int(conn.get("download") or 0)
+                        pu, pd = seen.get(cid, (0, 0))
+                        du = (cu - pu) if cu >= pu else cu
+                        dd = (cd - pd) if cd >= pd else cd
+                        if cid:
+                            new_seen[cid] = (cu, cd)
+                        sum_conn_du += du
+                        sum_conn_dd += dd
+
+                        meta = conn.get("metadata") or {}
+                        inbound = str(meta.get("inbound") or meta.get("inboundName") or "")
+                        inbound_user = str(meta.get("inboundUser") or "")
+                        chains = [str(ch) for ch in (conn.get("chains") or [])]
+
+                        if inbound.startswith("relay-"):
+                            lid = inbound.removeprefix("relay-")
+                            listener = listeners_by_id.get(lid)
+                            candidates = routes_by_listener.get(lid) or []
+                            matched = None
+                            if candidates:
+                                if len(candidates) == 1 or (listener and effective_single_user(listener)):
+                                    matched = candidates[0]
+                                else:
+                                    matched = next((r for r in candidates if r.auth_user == inbound_user), candidates[0])
+                            if matched:
+                                rid = matched.id
+                                relay_up[rid] = relay_up.get(rid, 0) + du
+                                relay_down[rid] = relay_down.get(rid, 0) + dd
+                                relay_active[rid] = relay_active.get(rid, 0) + 1
+                                clash_live_active += 1
+                                step_other_up += du
+                                step_other_down += dd
+                                clash_conn_tracker["last_relay_id"] = rid
+                                if matched.target_type == "node":
+                                    out_tag = matched.target_node_tag
+                                elif matched.target_type == "selector":
+                                    out_tag = next((ch for ch in chains if ch in node_tags), None)
+                                else:
+                                    out_tag = None
+                                if out_tag:
+                                    node_up[out_tag] = node_up.get(out_tag, 0) + du
+                                    node_down[out_tag] = node_down.get(out_tag, 0) + dd
+                                    node_active[out_tag] = node_active.get(out_tag, 0) + 1
+                        elif inbound.startswith("port-") and not router_running:
+                            pid_port = inbound.removeprefix("port-")
+                            port_up[pid_port] = port_up.get(pid_port, 0) + du
+                            port_down[pid_port] = port_down.get(pid_port, 0) + dd
+                            port_active[pid_port] = port_active.get(pid_port, 0) + 1
+                            clash_live_active += 1
+                            step_other_up += du
+                            step_other_down += dd
+                            clash_conn_tracker["last_port_id"] = pid_port
+                            mapping = app_state.port_mappings.get(pid_port)
+                            out_tag = next((ch for ch in chains if ch in node_tags), None) or (mapping.node_tag if mapping else None)
+                            if out_tag:
+                                node_up[out_tag] = node_up.get(out_tag, 0) + du
+                                node_down[out_tag] = node_down.get(out_tag, 0) + dd
+                                node_active[out_tag] = node_active.get(out_tag, 0) + 1
+
+                    clash_conn_tracker["conns"] = new_seen
+
+                    # Reconcile ultra-short connections that opened and closed between 3s polls
+                    sb_up = int(payload.get("uploadTotal") or 0)
+                    sb_down = int(payload.get("downloadTotal") or 0)
+                    prev_su = int(clash_conn_tracker["total_up"] or 0)
+                    prev_sd = int(clash_conn_tracker["total_down"] or 0)
+                    global_du = (sb_up - prev_su) if sb_up >= prev_su else sb_up
+                    global_dd = (sb_down - prev_sd) if sb_down >= prev_sd else sb_down
+                    clash_conn_tracker["total_up"] = sb_up
+                    clash_conn_tracker["total_down"] = sb_down
+
+                    residual_du = max(0, global_du - sum_conn_du - step_router_up)
+                    residual_dd = max(0, global_dd - sum_conn_dd - step_router_down)
+                    if (residual_du > 0 or residual_dd > 0) and enabled_relays and (router_running or not app_state.port_mappings):
+                        target_rid = None
+                        if len(enabled_relays) == 1:
+                            target_rid = enabled_relays[0].id
+                        else:
+                            active_rids = [rid for rid in relay_up if (relay_up[rid] + relay_down[rid]) > 0]
+                            if active_rids:
+                                target_rid = max(active_rids, key=lambda rid: relay_up[rid] + relay_down[rid])
+                            elif clash_conn_tracker["last_relay_id"] in routes_by_id:
+                                target_rid = clash_conn_tracker["last_relay_id"]
+                            else:
+                                target_rid = enabled_relays[0].id
+                        relay_up[target_rid] = relay_up.get(target_rid, 0) + residual_du
+                        relay_down[target_rid] = relay_down.get(target_rid, 0) + residual_dd
+                        step_other_up += residual_du
+                        step_other_down += residual_dd
+                        target_route = routes_by_id.get(target_rid)
+                        if target_route and target_route.target_type == "node" and target_route.target_node_tag:
+                            ot = target_route.target_node_tag
+                            node_up[ot] = node_up.get(ot, 0) + residual_du
+                            node_down[ot] = node_down.get(ot, 0) + residual_dd
+                    elif (residual_du > 0 or residual_dd > 0) and not router_running and not enabled_relays and len(app_state.port_mappings) == 1:
+                        only_port = next(iter(app_state.port_mappings))
+                        port_up[only_port] = port_up.get(only_port, 0) + residual_du
+                        port_down[only_port] = port_down.get(only_port, 0) + residual_dd
+                        step_other_up += residual_du
+                        step_other_down += residual_dd
+                        only_node = app_state.port_mappings[only_port].node_tag
+                        if only_node:
+                            node_up[only_node] = node_up.get(only_node, 0) + residual_du
+                            node_down[only_node] = node_down.get(only_node, 0) + residual_dd
+
+                    delta_entries: list[tuple[str, str, int, int, int]] = []
+                    for r in enabled_relays:
+                        delta_entries.append(("relay", r.id, relay_up.get(r.id, 0), relay_down.get(r.id, 0), relay_active.get(r.id, 0)))
+                    if not router_running:
+                        for pid_port in port_up:
+                            delta_entries.append(("port", pid_port, port_up[pid_port], port_down.get(pid_port, 0), port_active.get(pid_port, 0)))
+                    for ntag in set(node_up) | set(node_down) | set(node_active):
+                        delta_entries.append(("node", ntag, node_up.get(ntag, 0), node_down.get(ntag, 0), node_active.get(ntag, 0)))
+                    if delta_entries:
+                        await asyncio.to_thread(traffic_store.record_deltas, delta_entries, now=now)
+                    router_telemetry["telemetry_sampled_at"] = now
+            except Exception:
+                logger.debug("sing-box clash API traffic probe unavailable", exc_info=True)
+
+        # 3. Compute live active & 15s sliding transfer rates
+        samples = [
+            (ts, up_b, down_b)
+            for ts, up_b, down_b in clash_conn_tracker["rate_samples"]
+            if now_ts - ts <= 15.0
+        ]
+        samples.append((now_ts, step_router_up + step_other_up, step_router_down + step_other_down))
+        clash_conn_tracker["rate_samples"] = samples
+        span = max(3.0, now_ts - samples[0][0]) if len(samples) >= 2 else 3.0
+        router_telemetry["live_active"] = router_live_active + clash_live_active
+        router_telemetry["live_upload_rate"] = sum(item[1] for item in samples) / span
+        router_telemetry["live_download_rate"] = sum(item[2] for item in samples) / span
+        if sampled_any:
+            router_telemetry["telemetry_checked_at"] = now
 
     router_monitor_failures = 0
 
@@ -1434,7 +1676,8 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                         logger.info("Pruned %d expired traffic buckets", removed)
                 except Exception:
                     logger.warning("Traffic prune failed", exc_info=True)
-            await asyncio.sleep(15)
+            interval = 3 if (engine_manager.status().running or pool_router.payload()["running"]) else 10
+            await asyncio.sleep(interval)
 
     def assigned_tags_for_ports(ports: list[int] | None = None) -> list[tuple[str, int]]:
         port_by_tag = {mapping.node_tag: int(port) for port, mapping in app_state.port_mappings.items()}
@@ -2723,38 +2966,51 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     async def traffic_overview(range: str = "24h"):
         seconds = traffic_seconds(range)
         overview = await asyncio.to_thread(traffic_store.overview, seconds)
-        recent = await asyncio.to_thread(traffic_store.overview, 120)
         running = engine_manager.status().running
-        if not running:
-            overview["active"] = 0
+        overview["active_peak"] = int(overview.get("active") or 0)
+        overview["active"] = int(router_telemetry.get("live_active") or 0) if running else 0
         overview.update({
             "range": range,
-            "upload_rate": (recent["upload"] / 120) if running else 0.0,
-            "download_rate": (recent["download"] / 120) if running else 0.0,
+            "upload_rate": float(router_telemetry.get("live_upload_rate") or 0.0) if running else 0.0,
+            "download_rate": float(router_telemetry.get("live_download_rate") or 0.0) if running else 0.0,
             "router": traffic_router_payload(),
         })
         return overview
 
     @app.get("/api/traffic/entities")
     async def traffic_entities(type: str = "port", range: str = "24h"):
-        if type not in {"port", "pool", "node"}:
+        if type not in {"port", "pool", "relay", "node"}:
             raise HTTPException(status_code=400, detail="Invalid traffic entity type")
         values = await asyncio.to_thread(traffic_store.entities, type, traffic_seconds(range))
         names = {node.tag: node.name for node in app_state.nodes}
         pools_by_id = {pool.id: pool for pool in app_state.pools}
+        routes_by_id = {route.id: route for route in app_state.relay_routes}
+        listeners_by_id = {item.id: item for item in app_state.relay_listeners}
         for item in values:
             if type == "port":
                 mapping = app_state.port_mappings.get(item["entity_id"])
                 item["name"] = names.get(mapping.node_tag) if mapping else item["entity_id"]
             elif type == "pool":
                 item["name"] = pools_by_id.get(item["entity_id"]).name if item["entity_id"] in pools_by_id else item["entity_id"]
+            elif type == "relay":
+                route = routes_by_id.get(item["entity_id"])
+                if route:
+                    listener = listeners_by_id.get(route.listener_id)
+                    port_label = listener.public_port or listener.listen_port if listener else None
+                    item["name"] = route.name or route.auth_user or route.id
+                    if port_label:
+                        item["port"] = port_label
+                    if listener:
+                        item["protocol"] = listener.protocol
+                else:
+                    item["name"] = item["entity_id"]
             else:
                 item["name"] = names.get(item["entity_id"], item["entity_id"])
         return {"type": type, "range": range, "items": values}
 
     @app.get("/api/traffic/entities/{entity_type}/{entity_id}")
     async def traffic_entity(entity_type: str, entity_id: str, range: str = "24h"):
-        if entity_type not in {"port", "pool", "node"}:
+        if entity_type not in {"port", "pool", "relay", "node"}:
             raise HTTPException(status_code=400, detail="Invalid traffic entity type")
         return await asyncio.to_thread(traffic_store.detail, entity_type, entity_id, traffic_seconds(range))
 
@@ -3134,6 +3390,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     app.state.proxy_pool_store = state_store
     app.state.proxy_pool_engine = engine_manager
     app.state.proxy_pool_router_tick = router_runtime_tick
+    app.state.proxy_traffic_sample = sample_router_traffic
     return app
 
 

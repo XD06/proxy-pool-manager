@@ -36,8 +36,8 @@ function latencyTitle(latency) {
 function latencyClass(latency) {
   const delay = latency?.delay;
   if (!latency || !latency.alive || typeof delay !== "number") return "latency-unknown";
-  if (delay < 3000) return "latency-fast";
-  if (delay <= 8000) return "latency-mid";
+  if (delay < 600) return "latency-fast";
+  if (delay <= 1500) return "latency-mid";
   return "latency-slow";
 }
 
