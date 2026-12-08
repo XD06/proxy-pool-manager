@@ -410,6 +410,7 @@ def build_relay_clash_proxy(
             "password": route.password,
             "sni": sni,
             "skip-cert-verify": insecure,
+            "alpn": ["h3"],
             "udp": True,
         }
         if listener.up_mbps:
@@ -717,90 +718,102 @@ def render_relay_subscription(
 
         rule_norm = (clash_rule_mode or "cn_direct").strip().lower()
         global_proxy = rule_norm in {"global", "global_proxy", "proxy_all"}
-        select_name = "🚀 节点选择"
-        direct_name = "🎯 全球直连"
-        fallback_name = "🐟 漏网之鱼"
+        select_name = "PROXY"
+        auto_name = "AUTO"
         clean_profile_comment = (profile_name or "").strip().replace("\r", " ").replace("\n", " ")[:48]
 
         proxy_groups: list[dict[str, Any]] = []
         if len(proxy_names) > 1:
-            select_members = ["⚡ 自动测速", "🔄 故障转移", *proxy_names, direct_name]
-            proxy_groups.append({"name": select_name, "type": "select", "proxies": select_members})
+            proxy_groups.append({"name": select_name, "type": "select", "proxies": [auto_name, *proxy_names]})
             proxy_groups.append(
                 {
-                    "name": "⚡ 自动测速",
+                    "name": auto_name,
                     "type": "url-test",
-                    "proxies": proxy_names,
-                    "url": "https://www.gstatic.com/generate_204",
+                    "url": "http://www.gstatic.com/generate_204",
                     "interval": 300,
                     "tolerance": 50,
-                }
-            )
-            proxy_groups.append(
-                {
-                    "name": "🔄 故障转移",
-                    "type": "fallback",
                     "proxies": proxy_names,
-                    "url": "https://www.gstatic.com/generate_204",
-                    "interval": 300,
                 }
             )
         elif proxy_names:
-            proxy_groups.append({"name": select_name, "type": "select", "proxies": [*proxy_names, direct_name]})
+            proxy_groups.append({"name": select_name, "type": "select", "proxies": [*proxy_names]})
         else:
-            proxy_groups.append({"name": select_name, "type": "select", "proxies": [direct_name]})
+            proxy_groups.append({"name": select_name, "type": "select", "proxies": ["DIRECT"]})
 
-        proxy_groups.append({"name": direct_name, "type": "select", "proxies": ["DIRECT"]})
+        if global_proxy:
+            rules = [
+                "DOMAIN-SUFFIX,local,DIRECT",
+                "DOMAIN-SUFFIX,lan,DIRECT",
+                "DOMAIN-SUFFIX,localhost,DIRECT",
+                "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+                "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+                "IP-CIDR6,::1/128,DIRECT,no-resolve",
+                "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+                "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+                f"MATCH,{select_name}",
+            ]
+        else:
+            rules = [
+                "GEOSITE,private,DIRECT",
+                "GEOIP,private,DIRECT,no-resolve",
+                "GEOSITE,apple-cn,DIRECT",
+                "GEOSITE,microsoft@cn,DIRECT",
+                "GEOSITE,steam@cn,DIRECT",
+                "GEOSITE,category-games@cn,DIRECT",
+                f"GEOSITE,geolocation-!cn,{select_name}",
+                "GEOSITE,cn,DIRECT",
+                "GEOIP,CN,DIRECT",
+                f"MATCH,{select_name}",
+            ]
+
+        dns_cfg: dict[str, Any] = {
+            "enable": True,
+            "ipv6": False,
+            "respect-rules": True,
+            "enhanced-mode": "fake-ip",
+            "fake-ip-range": "198.18.0.1/16",
+            "fake-ip-filter": (
+                ["+.lan", "+.local"]
+                if global_proxy
+                else ["+.lan", "+.local", "geosite:private", "geosite:cn"]
+            ),
+            "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+            "proxy-server-nameserver": ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
+            "nameserver": ["https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"],
+        }
         if not global_proxy:
-            proxy_groups.append({"name": fallback_name, "type": "select", "proxies": [select_name, direct_name]})
+            dns_cfg["nameserver-policy"] = {
+                "geosite:cn,private,apple-cn,microsoft@cn,steam@cn": [
+                    "https://dns.alidns.com/dns-query",
+                    "https://doh.pub/dns-query",
+                ]
+            }
 
-        lan_rules = [
-            f"DOMAIN-SUFFIX,local,{direct_name}",
-            f"DOMAIN-SUFFIX,lan,{direct_name}",
-            f"DOMAIN-SUFFIX,localhost,{direct_name}",
-            f"IP-CIDR,127.0.0.0/8,{direct_name},no-resolve",
-            f"IP-CIDR,10.0.0.0/8,{direct_name},no-resolve",
-            f"IP-CIDR,172.16.0.0/12,{direct_name},no-resolve",
-            f"IP-CIDR,192.168.0.0/16,{direct_name},no-resolve",
-            f"IP-CIDR,100.64.0.0/10,{direct_name},no-resolve",
-            f"IP-CIDR6,::1/128,{direct_name},no-resolve",
-            f"IP-CIDR6,fc00::/7,{direct_name},no-resolve",
-            f"IP-CIDR6,fe80::/10,{direct_name},no-resolve",
-        ]
-        rules = (
-            [*lan_rules, f"MATCH,{select_name}"]
-            if global_proxy
-            else [*lan_rules, f"GEOIP,CN,{direct_name}", f"MATCH,{fallback_name}"]
-        )
-
-        doc = {
+        doc: dict[str, Any] = {
             "mixed-port": 7890,
             "allow-lan": False,
             "mode": "rule",
             "log-level": "info",
-            "ipv6": True,
+            "ipv6": False,
             "unified-delay": True,
             "tcp-concurrent": True,
-            "dns": {
-                "enable": True,
-                "ipv6": True,
-                "enhanced-mode": "fake-ip",
-                "fake-ip-range": "198.18.0.1/16",
-                "fake-ip-filter": [
-                    "*.lan",
-                    "*.local",
-                    "localhost.ptlogin2.qq.com",
-                    "+.msftconnecttest.com",
-                    "+.msftncsi.com",
-                ],
-                "default-nameserver": ["223.5.5.5", "119.29.29.29", "8.8.8.8"],
-                "nameserver": ["223.5.5.5", "119.29.29.29", "https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"],
-                "fallback": ["https://1.1.1.1/dns-query", "https://dns.google/dns-query"],
-            },
-            "proxies": proxies,
-            "proxy-groups": proxy_groups,
-            "rules": rules,
         }
+        if not global_proxy:
+            doc["geodata-mode"] = True
+            doc["geo-auto-update"] = True
+            doc["geo-update-interval"] = 24
+            doc["geox-url"] = {
+                "geoip": "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.dat",
+                "geosite": "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat",
+                "mmdb": "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/country.mmdb",
+            }
+        doc["dns"] = dns_cfg
+        doc["proxies"] = proxies
+        doc["proxy-groups"] = proxy_groups
+        doc["rules"] = rules
         yaml_text = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
         if clean_profile_comment:
             yaml_text = f"# Clash Meta / Mihomo Profile: {clean_profile_comment}\n{yaml_text}"

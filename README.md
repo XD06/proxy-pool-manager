@@ -272,8 +272,8 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `GET/POST` | `/api/relay/routes` | 编排对外直连/链式节点（`direct` / 单节点 / `selector` 热切换 / `pool`） |
 | `POST` | `/api/relay/routes/{id}/switch-exit` | 通过 Clash API 零重启热切换 `selector` 出口 |
 | `POST` | `/api/relay/apply` | 预检配置并应用重载 VPS 中转引擎 |
-| `GET` | `/api/relay/routes/{id}/export` | 生成单节点分享 URI、`clash://` 扫码链接、完整 Clash Meta YAML 与 sing-box JSON |
-| `GET` | `/api/relay/subscribe/{token}` | 免后台 Cookie 的 Token 鉴权客户端订阅（支持 `?routes=` 多节点过滤与 `?rule_mode=cn_direct\|global_proxy`） |
+| `GET` | `/api/relay/routes/{id}/export` | 生成单节点分享 URI、`clash://` 扫码链接、完整 Clash Meta YAML（MetaCubeX 自动更新规则库、防泄漏分流 DNS、`PROXY`/`AUTO` 节点组）与 sing-box JSON |
+| `GET` | `/api/relay/subscribe/{token}` | 免后台 Cookie 的 Token 鉴权客户端订阅（支持 `?routes=` 多节点过滤与 `?rule_mode=cn_direct\|global_proxy`；Clash 默认输出 MetaCubeX 智能分流与 `PROXY`/`AUTO` 策略组） |
 | `GET` | `/api/ip-recon/status` | IP 深度体检服务状态（运行模式 / 已配源脱敏列表 / 代理可达性与缓存条目） |
 | `GET` | `/api/ip-recon/lookup` | 对指定公网 IPv4/IPv6 执行多源风控、纯净度、C 段、DNSBL 与流媒体/AI 解锁体检 |
 | `POST` | `/api/ip-recon/node` | 查询指定节点出口 IP（优先最近缓存，缺失/强制时临时引擎拨测或回退服务器 IP）深度体检 |

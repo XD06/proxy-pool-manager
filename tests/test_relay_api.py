@@ -635,22 +635,46 @@ def test_relay_clash_full_profile_export_and_selective_subscription(tmp_path):
     assert exp_cn["clash_profile"]
     single_doc = yaml.safe_load(exp_cn["clash_profile"])
     assert single_doc["mixed-port"] == 7890
+    assert single_doc["ipv6"] is False
+    assert single_doc["geodata-mode"] is True
+    assert single_doc["geo-auto-update"] is True
+    assert single_doc["geo-update-interval"] == 24
+    assert {"geoip", "geosite", "mmdb"} <= set(single_doc["geox-url"].keys())
     assert single_doc["dns"]["enable"] is True
+    assert single_doc["dns"]["ipv6"] is False
+    assert single_doc["dns"]["respect-rules"] is True
     assert single_doc["dns"]["enhanced-mode"] == "fake-ip"
+    assert single_doc["dns"]["proxy-server-nameserver"] == ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
+    assert single_doc["dns"]["nameserver"] == ["https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"]
+    assert "geosite:cn,private,apple-cn,microsoft@cn,steam@cn" in single_doc["dns"]["nameserver-policy"]
+    assert "geosite:cn" in single_doc["dns"]["fake-ip-filter"]
     assert "sniffer" not in single_doc
     assert "fallback-filter" not in single_doc["dns"]
     assert len(single_doc["proxies"]) == 1
     assert single_doc["proxies"][0]["name"] == "JP-Reality"
     assert single_doc["proxies"][0]["udp"] is True
-    assert any(g["name"] == "🚀 节点选择" for g in single_doc["proxy-groups"])
-    assert "IP-CIDR,192.168.0.0/16,🎯 全球直连,no-resolve" in single_doc["rules"]
-    assert "GEOIP,CN,🎯 全球直连" in single_doc["rules"]
+    assert [g["name"] for g in single_doc["proxy-groups"]] == ["PROXY"]
+    assert single_doc["rules"] == [
+        "GEOSITE,private,DIRECT",
+        "GEOIP,private,DIRECT,no-resolve",
+        "GEOSITE,apple-cn,DIRECT",
+        "GEOSITE,microsoft@cn,DIRECT",
+        "GEOSITE,steam@cn,DIRECT",
+        "GEOSITE,category-games@cn,DIRECT",
+        "GEOSITE,geolocation-!cn,PROXY",
+        "GEOSITE,cn,DIRECT",
+        "GEOIP,CN,DIRECT",
+        "MATCH,PROXY",
+    ]
 
-    # Single-route global_proxy mode removes GeoIP dependency cleanly
+    # Single-route global_proxy mode removes GeoIP/GeoSite dependency cleanly
     exp_global = client.get(f"/api/relay/routes/{r1['id']}/export", params={"rule_mode": "global_proxy"}).json()
     global_doc = yaml.safe_load(exp_global["clash_profile"])
-    assert all("GEOIP," not in rule for rule in global_doc["rules"])
-    assert global_doc["rules"][-1] == "MATCH,🚀 节点选择"
+    assert "geodata-mode" not in global_doc
+    assert global_doc["dns"]["respect-rules"] is True
+    assert all("GEOIP," not in rule and "GEOSITE," not in rule for rule in global_doc["rules"])
+    assert "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve" in global_doc["rules"]
+    assert global_doc["rules"][-1] == "MATCH,PROXY"
 
     # 2. Multi-node subscription filtering across Clash, Base64, sing-box
     sub_info = client.get("/api/relay/subscription-info").json()
@@ -662,9 +686,11 @@ def test_relay_clash_full_profile_export_and_selective_subscription(tmp_path):
     assert "Profile-Update-Interval" in clash_all.headers
     clash_all_doc = yaml.safe_load(clash_all.text)
     assert [p["name"] for p in clash_all_doc["proxies"]] == ["JP-Reality", "US-Hy2"]
-    group_names = [g["name"] for g in clash_all_doc["proxy-groups"]]
-    assert "⚡ 自动测速" in group_names
-    assert "🔄 故障转移" in group_names
+    assert clash_all_doc["proxies"][1]["alpn"] == ["h3"]
+    assert [g["name"] for g in clash_all_doc["proxy-groups"]] == ["PROXY", "AUTO"]
+    assert clash_all_doc["proxy-groups"][0]["proxies"][0] == "AUTO"
+    assert clash_all_doc["proxy-groups"][1]["type"] == "url-test"
+    assert clash_all_doc["proxy-groups"][1]["url"] == "http://www.gstatic.com/generate_204"
 
     clash_only_r2 = anon.get(
         f"/api/relay/subscribe/{token}",
@@ -673,7 +699,7 @@ def test_relay_clash_full_profile_export_and_selective_subscription(tmp_path):
     assert clash_only_r2.status_code == 200
     r2_doc = yaml.safe_load(clash_only_r2.text)
     assert [p["name"] for p in r2_doc["proxies"]] == ["US-Hy2"]
-    assert "⚡ 自动测速" not in [g["name"] for g in r2_doc["proxy-groups"]]
+    assert "AUTO" not in [g["name"] for g in r2_doc["proxy-groups"]]
 
     b64_only_r1 = anon.get(f"/api/relay/subscribe/{token}", params={"format": "base64", "routes": r1["id"]})
     assert b64_only_r1.status_code == 200

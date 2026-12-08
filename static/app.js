@@ -5607,7 +5607,7 @@ function renderSubscriptionModalBody(info, { resetSelection = false } = {}) {
         <button type="button" class="relay-export-tab" data-sub-format="singbox">sing-box JSON</button>
       </div>
       <div class="relay-export-tabs" data-sub-rule-wrap role="group" aria-label="Clash 分流规则">
-        <button type="button" class="relay-export-tab active" data-sub-rule="cn_direct">CN 直连 + 代理</button>
+        <button type="button" class="relay-export-tab active" data-sub-rule="cn_direct">CN 智能分流（推荐）</button>
         <button type="button" class="relay-export-tab" data-sub-rule="global_proxy">全局代理</button>
       </div>
     </div>
@@ -5664,7 +5664,7 @@ function renderRouteExportModalBody() {
       </div>
       <div class="relay-sub-options">
         <div class="relay-export-tabs" role="group" aria-label="Clash 分流模式">
-          <button type="button" class="relay-export-tab ${ruleMode === "cn_direct" ? "active" : ""}" data-export-rule="cn_direct">CN 直连 + 代理</button>
+          <button type="button" class="relay-export-tab ${ruleMode === "cn_direct" ? "active" : ""}" data-export-rule="cn_direct">CN 智能分流（推荐）</button>
           <button type="button" class="relay-export-tab ${ruleMode === "global_proxy" ? "active" : ""}" data-export-rule="global_proxy">全局代理（仅内网直连）</button>
         </div>
         <div class="relay-export-tabs" role="group" aria-label="扫码协议">
