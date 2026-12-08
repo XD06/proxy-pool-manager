@@ -525,8 +525,20 @@
           </div>
           <p id="relayWizardTlsHint" class="relay-form-note muted"></p>
           <div id="relayWizardFirewallHint" class="relay-ufw-hint hidden"></div>
-          <div id="relayWizardNodeWrap" class="relay-form-grid hidden">
-            <label class="wide">选择出口节点<select id="relayWizardNodeTag"></select></label>
+          <div id="relayWizardNodeWrap" class="relay-exit-picker hidden">
+            <input id="relayWizardNodeTag" type="hidden">
+            <div class="relay-exit-picker-head">
+              <strong>选择出口节点</strong>
+              <span id="relayWizardNodeSelected" class="relay-exit-picker-current">未选择出口</span>
+            </div>
+            <div class="relay-exit-picker-bar">
+              <input id="relayWizardNodeSearch" type="search" placeholder="搜索节点名 / 出口 IP / 国家 / 原生 / 广播 / 家宽 / 协议…">
+              <select id="relayWizardNodeSort" aria-label="出口节点排序方式">
+                <option value="ip_quality">IP 质量优先（推荐）</option>
+                <option value="latency">延迟优先</option>
+              </select>
+            </div>
+            <div id="relayWizardNodeList" class="relay-exit-picker-list" role="listbox" aria-label="出口节点列表"></div>
           </div>
           <div id="relayWizardPoolWrap" class="relay-form-grid hidden">
             <label class="wide">选择节点池<select id="relayWizardPoolId"></select></label>
@@ -536,6 +548,7 @@
               <strong>热切换候选出口（勾选 1 项以上）</strong>
               <label class="check-field"><input id="relayWizardSelectorIncludeDirect" type="checkbox" checked> 包含 VPS 直连 IP</label>
             </div>
+            <input id="relayWizardSelectorSearch" class="relay-selector-search" type="search" placeholder="搜索候选出口（名称 / IP / 原生 / 家宽 / 国家）…">
             <div id="relayWizardSelectorCandidates" class="relay-selector-candidates"></div>
             <label>默认出口<select id="relayWizardSelectorDefault"></select></label>
           </div>
@@ -594,8 +607,20 @@
                   </label>
                   <label class="check-field"><input id="relayRouteEnabled" type="checkbox" checked> 启用该节点</label>
                 </div>
-                <div id="relayRouteNodeWrap" class="relay-form-grid hidden">
-                  <label class="wide">选择出口节点<select id="relayRouteNodeTag"></select></label>
+                <div id="relayRouteNodeWrap" class="relay-exit-picker hidden">
+                  <input id="relayRouteNodeTag" type="hidden">
+                  <div class="relay-exit-picker-head">
+                    <strong>选择出口节点</strong>
+                    <span id="relayRouteNodeSelected" class="relay-exit-picker-current">未选择出口</span>
+                  </div>
+                  <div class="relay-exit-picker-bar">
+                    <input id="relayRouteNodeSearch" type="search" placeholder="搜索节点名 / 出口 IP / 国家 / 原生 / 广播 / 家宽 / 协议…">
+                    <select id="relayRouteNodeSort" aria-label="出口节点排序方式">
+                      <option value="ip_quality">IP 质量优先（推荐）</option>
+                      <option value="latency">延迟优先</option>
+                    </select>
+                  </div>
+                  <div id="relayRouteNodeList" class="relay-exit-picker-list" role="listbox" aria-label="出口节点列表"></div>
                 </div>
                 <div id="relayRoutePoolWrap" class="relay-form-grid hidden">
                   <label class="wide">选择节点池<select id="relayRoutePoolId"></select></label>
@@ -605,6 +630,7 @@
                     <strong>热切换候选出口（可多选）</strong>
                     <label class="check-field"><input id="relayRouteSelectorIncludeDirect" type="checkbox"> 包含 VPS 直连 IP</label>
                   </div>
+                  <input id="relayRouteSelectorSearch" class="relay-selector-search" type="search" placeholder="搜索候选出口（名称 / IP / 原生 / 家宽 / 国家）…">
                   <div id="relayRouteSelectorCandidates" class="relay-selector-candidates"></div>
                   <label>默认出口<select id="relayRouteSelectorDefault"></select></label>
                 </div>

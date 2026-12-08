@@ -359,6 +359,101 @@ function nodeIpIntelChipsHtml(node) {
   return chips.join("");
 }
 
+const RELAY_IP_TYPE_LABELS = {
+  residential: "家宽",
+  mobile: "移动",
+  business: "商宽",
+  hosting: "机房",
+  education: "教育",
+  government: "政府",
+};
+
+function relayIpCompositeRank(node) {
+  const intel = node?.ip_intel;
+  const lat = node?.latency;
+  const dead = Boolean(lat && !lat.alive);
+  const delay = lat?.alive && lat.delay !== null && lat.delay !== undefined ? Number(lat.delay) : 1e9;
+  if (intel) {
+    const score = Number.isFinite(Number(intel.score)) ? Number(intel.score) : 0;
+    const highRisk = score >= 60 ? 1 : 0;
+    const t = String(intel.ip_type || "").toLowerCase();
+    const typeBonus = (t === "residential" || t === "mobile") ? -28 : (t === "business" || t === "education" || t === "government") ? -12 : 0;
+    const nativeBonus = intel.is_broadcast === false ? -14 : intel.is_broadcast === true ? 6 : 0;
+    return [dead ? 3 : 0, highRisk, score + typeBonus + nativeBonus, score, delay, String(node?.name || "").toLowerCase()];
+  }
+  if (lat?.alive) return [1, 0, 500, 500, delay, String(node?.name || "").toLowerCase()];
+  return [dead ? 4 : 2, 1, 999, 999, delay, String(node?.name || "").toLowerCase()];
+}
+
+function sortRelayExitNodes(list, mode = "ip_quality") {
+  const copy = [...(list || [])];
+  if (mode === "latency") {
+    return copy.sort((a, b) => {
+      const aAlive = a?.latency?.alive ? 0 : (a?.latency && !a.latency.alive ? 2 : 1);
+      const bAlive = b?.latency?.alive ? 0 : (b?.latency && !b.latency.alive ? 2 : 1);
+      if (aAlive !== bAlive) return aAlive - bAlive;
+      const ad = a?.latency?.alive && a.latency.delay !== null ? Number(a.latency.delay) : 1e9;
+      const bd = b?.latency?.alive && b.latency.delay !== null ? Number(b.latency.delay) : 1e9;
+      if (ad !== bd) return ad - bd;
+      return String(a?.name || "").localeCompare(String(b?.name || ""), "zh-Hans-CN");
+    });
+  }
+  return copy.sort((a, b) => {
+    const ka = relayIpCompositeRank(a);
+    const kb = relayIpCompositeRank(b);
+    for (let i = 0; i < ka.length; i += 1) {
+      if (ka[i] < kb[i]) return -1;
+      if (ka[i] > kb[i]) return 1;
+    }
+    return 0;
+  });
+}
+
+function nodeIpIntelPlainTag(node) {
+  const intel = node?.ip_intel;
+  if (!intel) return "";
+  const parts = [];
+  if (Number.isFinite(Number(intel.score))) parts.push(`${Number(intel.score)}分`);
+  const tLabel = RELAY_IP_TYPE_LABELS[String(intel.ip_type || "").toLowerCase()];
+  if (tLabel) parts.push(tLabel);
+  if (intel.is_broadcast === false) parts.push("原生");
+  else if (intel.is_broadcast === true) parts.push("广播");
+  if (intel.located_country) parts.push(intel.located_country);
+  return parts.length ? ` · ${parts.join(" ")}` : "";
+}
+
+function nodeRelaySearchText(node) {
+  const intel = node?.ip_intel;
+  const geo = geoContextForNode(node)?.geoip;
+  const parts = [
+    node?.name, node?.tag, node?.type, node?.server,
+    node?.latency?.exit_ip, node?.latency?.alive ? "可用 alive" : (node?.latency ? "失败 不可用 dead" : "未测"),
+    geo?.country, geo?.country_code,
+  ];
+  if (intel) {
+    const score = Number.isFinite(Number(intel.score)) ? Number(intel.score) : 0;
+    const t = String(intel.ip_type || "").toLowerCase();
+    parts.push(
+      intel.ip, intel.isp, intel.located_country, intel.registered_country,
+      `${score}`, `${score}分`,
+      score < 35 ? "低风险 纯净 clean low" : (score >= 60 ? "高风险 high critical" : "中风险 medium"),
+      t, RELAY_IP_TYPE_LABELS[t],
+      t === "residential" ? "住宅" : "",
+      intel.is_broadcast === false ? "原生 native" : (intel.is_broadcast === true ? "广播 broadcast" : "来源未知"),
+    );
+  } else {
+    parts.push("未检 未测ip");
+  }
+  return parts.filter(Boolean).join(" ").toLowerCase();
+}
+
+function nodeRelaySelectedSummaryText(node) {
+  if (!node) return "未选择出口";
+  const delay = node.latency?.alive && node.latency.delay !== null ? ` · ${node.latency.delay}ms` : (node.latency && !node.latency.alive ? " · 失败" : "");
+  const ip = node.latency?.exit_ip ? ` · ${node.latency.exit_ip}` : "";
+  return `[${String(node.type || "").toUpperCase()}] ${node.name}${ip}${delay}${nodeIpIntelPlainTag(node)}`;
+}
+
 function nodeEgressCellHtml(node) {
   return `<div class="port-egress-stack"><span class="mono">${escapeHtml(node.latency?.exit_ip || "-")}</span>${geoChipHtml(geoContextForNode(node))}<div class="node-card-intel" data-node-slot="intel">${nodeIpIntelChipsHtml(node)}</div><button type="button" class="node-list-ip-btn" data-ip-recon-node="${escapeHtml(node.tag)}" title="查询该节点出口 IP 深度体检 (ip-recon)">IP 体检</button></div>`;
 }
@@ -4300,13 +4395,34 @@ function renderRelayRouteTable() {
   box.innerHTML = `
     <div class="relay-route-grid">${relayRoutes.map((route) => {
       const live = relayCheckResults[route.id];
+      const targetNode = route.target_type === "node" ? nodes.find((n) => n.tag === route.target_node_tag) : null;
       const exitIp = live?.exit_ip || route.exit_ip || "";
       const geo = live?.geoip || route.geoip || null;
       let exitControlHtml = `<span class="relay-exit-pill" title="${escapeHtml(route.target_summary)}">${escapeHtml(route.target_summary)}</span>`;
       if (route.target_type === "selector" && (route.selector_candidates || []).length) {
+        const orderedCandidates = [...route.selector_candidates].sort((a, b) => {
+          if (a.tag === "direct") return -1;
+          if (b.tag === "direct") return 1;
+          const na = nodes.find((n) => n.tag === a.tag);
+          const nb = nodes.find((n) => n.tag === b.tag);
+          if (!na && !nb) return 0;
+          if (!na) return 1;
+          if (!nb) return -1;
+          const ka = relayIpCompositeRank(na);
+          const kb = relayIpCompositeRank(nb);
+          for (let i = 0; i < ka.length; i += 1) {
+            if (ka[i] < kb[i]) return -1;
+            if (ka[i] > kb[i]) return 1;
+          }
+          return 0;
+        });
         exitControlHtml = `
           <select class="relay-inline-select" data-relay-switch-route="${escapeHtml(route.id)}" aria-label="热切换 ${escapeHtml(route.name)} 出口">
-            ${route.selector_candidates.map((c) => `<option value="${escapeHtml(c.tag)}" ${c.tag === route.active_exit_tag ? "selected" : ""}>${escapeHtml(c.label)}</option>`).join("")}
+            ${orderedCandidates.map((c) => {
+              const candNode = c.tag === "direct" ? null : nodes.find((n) => n.tag === c.tag);
+              const suffix = candNode ? nodeIpIntelPlainTag(candNode) : "";
+              return `<option value="${escapeHtml(c.tag)}" ${c.tag === route.active_exit_tag ? "selected" : ""}>${escapeHtml(c.label)}${escapeHtml(suffix)}</option>`;
+            }).join("")}
           </select>`;
       }
       const liveHtml = live
@@ -4346,6 +4462,7 @@ function renderRelayRouteTable() {
             ${liveHtml}
             ${exitIp ? `<span class="mono">${escapeHtml(exitIp)}</span>` : ""}
             ${geo ? geoChipHtml({ geoip: geo }) : ""}
+            ${targetNode?.ip_intel ? `<span class="node-card-intel">${nodeIpIntelChipsHtml(targetNode)}</span>` : ""}
           </div>
           <div class="port-btn-group">
             <button type="button" data-route-check="${escapeHtml(route.id)}">验真</button>
@@ -4455,21 +4572,141 @@ function openListenerForm(listener = null, preset = null) {
   }
 }
 
-function syncRouteSelectorDefaultOptions(preferredDefault = "") {
-  const select = $("relayRouteSelectorDefault");
+const RELAY_WIZARD_PICKER_CFG = {
+  hiddenId: "relayWizardNodeTag",
+  selectedId: "relayWizardNodeSelected",
+  searchId: "relayWizardNodeSearch",
+  sortId: "relayWizardNodeSort",
+  listId: "relayWizardNodeList",
+};
+
+const RELAY_ROUTE_PICKER_CFG = {
+  hiddenId: "relayRouteNodeTag",
+  selectedId: "relayRouteNodeSelected",
+  searchId: "relayRouteNodeSearch",
+  sortId: "relayRouteNodeSort",
+  listId: "relayRouteNodeList",
+};
+
+function renderRelayExitPicker(cfg, { autoPickFirst = false } = {}) {
+  const hiddenEl = $(cfg.hiddenId);
+  const listEl = $(cfg.listId);
+  const selectedEl = $(cfg.selectedId);
+  if (!hiddenEl || !listEl || !selectedEl) return;
+
+  const sortMode = $(cfg.sortId)?.value || "ip_quality";
+  const keyword = ($(cfg.searchId)?.value || "").trim().toLowerCase();
+  const sorted = sortRelayExitNodes(nodes, sortMode);
+
+  let currentTag = hiddenEl.value || "";
+  if (autoPickFirst && (!currentTag || !sorted.some((n) => n.tag === currentTag))) {
+    currentTag = sorted[0]?.tag || "";
+    hiddenEl.value = currentTag;
+  }
+
+  const currentNode = sorted.find((n) => n.tag === currentTag) || nodes.find((n) => n.tag === currentTag) || null;
+  selectedEl.textContent = nodeRelaySelectedSummaryText(currentNode);
+
+  if (!sorted.length) {
+    listEl.innerHTML = `<div class="muted" style="padding:10px 6px;font-size:12px">节点库为空，请先去「节点」页导入节点（也可先用 VPS 直连模式）。</div>`;
+    return;
+  }
+
+  const filtered = keyword ? sorted.filter((n) => nodeRelaySearchText(n).includes(keyword)) : sorted;
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="muted" style="padding:10px 6px;font-size:12px">未找到匹配「${escapeHtml(keyword)}」的出口节点。</div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered.map((node) => {
+    const selected = node.tag === currentTag;
+    const delayHtml = node.latency?.alive && node.latency.delay !== null
+      ? `<span class="badge ok">${Number(node.latency.delay)}ms</span>`
+      : (node.latency && !node.latency.alive ? `<span class="badge bad">失败</span>` : `<span class="badge idle">未测</span>`);
+    const exitIp = node.latency?.exit_ip ? `<span class="relay-exit-option-meta mono">${escapeHtml(node.latency.exit_ip)}</span>` : "";
+    const intelHtml = node.ip_intel
+      ? nodeIpIntelChipsHtml(node)
+      : `<span class="node-intel-chip">未检 IP</span>`;
+    return `
+      <button type="button" class="relay-exit-option" role="option" data-relay-pick-tag="${escapeHtml(node.tag)}" aria-selected="${selected ? "true" : "false"}">
+        <span class="relay-exit-option-main">
+          ${protocolChip(node.type || "-")}
+          <span class="relay-exit-option-name" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span>
+          ${exitIp}
+          ${delayHtml}
+        </span>
+        <span class="relay-exit-option-intel">${intelHtml}</span>
+      </button>`;
+  }).join("");
+}
+
+function wireRelayExitPicker(cfg) {
+  $(cfg.searchId)?.addEventListener("input", () => renderRelayExitPicker(cfg, { autoPickFirst: false }));
+  $(cfg.sortId)?.addEventListener("change", () => renderRelayExitPicker(cfg, { autoPickFirst: false }));
+  $(cfg.listId)?.addEventListener("click", (event) => {
+    const optionBtn = event.target.closest("[data-relay-pick-tag]");
+    if (!optionBtn) return;
+    $(cfg.hiddenId).value = optionBtn.dataset.relayPickTag;
+    renderRelayExitPicker(cfg, { autoPickFirst: false });
+  });
+}
+
+function renderRelaySelectorCandidatesList({ containerId, searchId, selectedTagsSet, emptyHtml }) {
+  const box = $(containerId);
+  if (!box) return;
+  const sorted = sortRelayExitNodes(nodes, "ip_quality");
+  if (!sorted.length) {
+    box.innerHTML = emptyHtml;
+    return;
+  }
+  box.innerHTML = sorted.map((n) => {
+    const ip = n.latency?.exit_ip ? ` (${n.latency.exit_ip})` : "";
+    const delay = n.latency?.alive && n.latency.delay !== null ? ` · ${n.latency.delay}ms` : "";
+    const checked = selectedTagsSet.has(n.tag) ? "checked" : "";
+    const intel = n.ip_intel ? `<span class="relay-exit-option-intel">${nodeIpIntelChipsHtml(n)}</span>` : "";
+    return `<label data-search-text="${escapeHtml(nodeRelaySearchText(n))}"><input type="checkbox" value="${escapeHtml(n.tag)}" ${checked}><span>[${escapeHtml(n.type.toUpperCase())}] ${escapeHtml(n.name)}${escapeHtml(ip)}${escapeHtml(delay)}</span>${intel}</label>`;
+  }).join("");
+  filterRelaySelectorCandidates(containerId, searchId);
+}
+
+function filterRelaySelectorCandidates(containerId, searchId) {
+  const kw = ($(searchId)?.value || "").trim().toLowerCase();
+  const box = $(containerId);
+  if (!box) return;
+  box.querySelectorAll("label").forEach((lbl) => {
+    const hay = lbl.dataset.searchText || lbl.textContent.toLowerCase();
+    lbl.classList.toggle("hidden", Boolean(kw && !hay.includes(kw)));
+  });
+}
+
+function syncRelaySelectorDefaultSelect({ selectId, includeDirectId, candidatesId, preferredDefault = "" }) {
+  const select = $(selectId);
+  if (!select) return;
   const prev = preferredDefault || select.value;
   const options = [];
-  if ($("relayRouteSelectorIncludeDirect").checked) {
+  if ($(includeDirectId)?.checked) {
     options.push({ tag: "direct", label: "VPS 直连本机 IP (direct)" });
   }
-  document.querySelectorAll("#relayRouteSelectorCandidates input[type='checkbox']:checked").forEach((box) => {
+  document.querySelectorAll(`#${candidatesId} input[type='checkbox']:checked`).forEach((box) => {
     const node = nodes.find((n) => n.tag === box.value);
-    options.push({ tag: box.value, label: node ? `[${node.type.toUpperCase()}] ${node.name}` : box.value });
+    const label = node
+      ? `[${node.type.toUpperCase()}] ${node.name}${nodeIpIntelPlainTag(node)}`
+      : box.value;
+    options.push({ tag: box.value, label });
   });
   select.innerHTML = options.length
     ? options.map((opt) => `<option value="${escapeHtml(opt.tag)}">${escapeHtml(opt.label)}</option>`).join("")
     : `<option value="">请至少勾选 1 个候选出口</option>`;
   if (prev && options.some((o) => o.tag === prev)) select.value = prev;
+}
+
+function syncRouteSelectorDefaultOptions(preferredDefault = "") {
+  syncRelaySelectorDefaultSelect({
+    selectId: "relayRouteSelectorDefault",
+    includeDirectId: "relayRouteSelectorIncludeDirect",
+    candidatesId: "relayRouteSelectorCandidates",
+    preferredDefault,
+  });
 }
 
 function syncRouteFormVisibility() {
@@ -4506,15 +4743,10 @@ function openRouteForm(route = null) {
   $("relayRouteEnabled").checked = route ? Boolean(route.enabled) : true;
   $("relayRouteRemark").value = route?.remark || "";
 
-  const sortedNodes = [...nodes].sort((a, b) => Number(Boolean(b.latency?.alive)) - Number(Boolean(a.latency?.alive)));
-  $("relayRouteNodeTag").innerHTML = sortedNodes.length
-    ? sortedNodes.map((n) => {
-      const ip = n.latency?.exit_ip ? ` · ${n.latency.exit_ip}` : "";
-      const delay = n.latency?.alive && n.latency.delay !== null ? ` · ${n.latency.delay}ms` : (n.latency && !n.latency.alive ? " · 失败" : "");
-      return `<option value="${escapeHtml(n.tag)}">[${escapeHtml(n.type.toUpperCase())}] ${escapeHtml(n.name)}${escapeHtml(ip)}${escapeHtml(delay)}</option>`;
-    }).join("")
-    : `<option value="">节点库为空，请先去「节点」页导入</option>`;
-  if (route?.target_node_tag) $("relayRouteNodeTag").value = route.target_node_tag;
+  $("relayRouteNodeSearch").value = "";
+  $("relayRouteNodeSort").value = "ip_quality";
+  $("relayRouteNodeTag").value = route?.target_node_tag || "";
+  renderRelayExitPicker(RELAY_ROUTE_PICKER_CFG, { autoPickFirst: true });
 
   $("relayRoutePoolId").innerHTML = pools.length
     ? pools.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (:${p.listen_port}${p.enabled ? "" : " · 未启用"})</option>`).join("")
@@ -4523,10 +4755,13 @@ function openRouteForm(route = null) {
 
   const selectedSet = new Set(route?.selector_node_tags || []);
   $("relayRouteSelectorIncludeDirect").checked = Boolean(route?.selector_include_direct);
-  $("relayRouteSelectorCandidates").innerHTML = sortedNodes.map((n) => {
-    const ip = n.latency?.exit_ip ? ` (${n.latency.exit_ip})` : "";
-    return `<label><input type="checkbox" value="${escapeHtml(n.tag)}" ${selectedSet.has(n.tag) ? "checked" : ""}><span>[${escapeHtml(n.type.toUpperCase())}] ${escapeHtml(n.name)}${escapeHtml(ip)}</span></label>`;
-  }).join("") || `<span class="muted">请先去「节点」页导入节点</span>`;
+  $("relayRouteSelectorSearch").value = "";
+  renderRelaySelectorCandidatesList({
+    containerId: "relayRouteSelectorCandidates",
+    searchId: "relayRouteSelectorSearch",
+    selectedTagsSet: selectedSet,
+    emptyHtml: `<span class="muted">请先去「节点」页导入节点</span>`,
+  });
   syncRouteSelectorDefaultOptions(route?.selector_default_tag || "");
   syncRouteFormVisibility();
 }
@@ -4641,20 +4876,12 @@ async function fetchSuggestedRelayPort(protocol = "vless", startPort = null) {
 }
 
 function syncWizardSelectorDefaultOptions(preferredDefault = "") {
-  const select = $("relayWizardSelectorDefault");
-  const prev = preferredDefault || select.value;
-  const options = [];
-  if ($("relayWizardSelectorIncludeDirect").checked) {
-    options.push({ tag: "direct", label: "VPS 直连本机 IP (direct)" });
-  }
-  document.querySelectorAll("#relayWizardSelectorCandidates input[type='checkbox']:checked").forEach((box) => {
-    const node = nodes.find((n) => n.tag === box.value);
-    options.push({ tag: box.value, label: node ? `[${node.type.toUpperCase()}] ${node.name}` : box.value });
+  syncRelaySelectorDefaultSelect({
+    selectId: "relayWizardSelectorDefault",
+    includeDirectId: "relayWizardSelectorIncludeDirect",
+    candidatesId: "relayWizardSelectorCandidates",
+    preferredDefault,
   });
-  select.innerHTML = options.length
-    ? options.map((opt) => `<option value="${escapeHtml(opt.tag)}">${escapeHtml(opt.label)}</option>`).join("")
-    : `<option value="">请至少勾选 1 个候选出口</option>`;
-  if (prev && options.some((o) => o.tag === prev)) select.value = prev;
 }
 
 function syncWizardVisibility() {
@@ -4701,25 +4928,25 @@ async function openRelayWizard(preset = "vless") {
   ].join("");
   tlsSelect.value = relayTlsProfiles[0]?.id || "__auto__";
 
-  const sortedNodes = [...nodes].sort((a, b) => Number(Boolean(b.latency?.alive)) - Number(Boolean(a.latency?.alive)));
-  $("relayWizardNodeTag").innerHTML = sortedNodes.length
-    ? sortedNodes.map((n) => {
-      const ip = n.latency?.exit_ip ? ` · ${n.latency.exit_ip}` : "";
-      const delay = n.latency?.alive && n.latency.delay !== null ? ` · ${n.latency.delay}ms` : "";
-      return `<option value="${escapeHtml(n.tag)}">[${escapeHtml(n.type.toUpperCase())}] ${escapeHtml(n.name)}${escapeHtml(ip)}${escapeHtml(delay)}</option>`;
-    }).join("")
-    : `<option value="">暂无导入节点（可先用 VPS 直连模式）</option>`;
+  const sortedNodes = sortRelayExitNodes(nodes, "ip_quality");
+  $("relayWizardNodeSearch").value = "";
+  $("relayWizardNodeSort").value = "ip_quality";
+  $("relayWizardNodeTag").value = "";
+  renderRelayExitPicker(RELAY_WIZARD_PICKER_CFG, { autoPickFirst: true });
 
   $("relayWizardPoolId").innerHTML = pools.length
     ? pools.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (:${p.listen_port}${p.enabled ? "" : " · 未启用"})</option>`).join("")
     : `<option value="">暂无节点池</option>`;
 
-  const aliveTopTags = new Set(sortedNodes.filter((n) => n.latency?.alive).slice(0, 3).map((n) => n.tag));
+  const aliveTopTags = new Set(sortedNodes.filter((n) => !(n.latency && !n.latency.alive)).slice(0, 3).map((n) => n.tag));
   $("relayWizardSelectorIncludeDirect").checked = true;
-  $("relayWizardSelectorCandidates").innerHTML = sortedNodes.map((n) => {
-    const ip = n.latency?.exit_ip ? ` (${n.latency.exit_ip})` : "";
-    return `<label><input type="checkbox" value="${escapeHtml(n.tag)}" ${aliveTopTags.has(n.tag) ? "checked" : ""}><span>[${escapeHtml(n.type.toUpperCase())}] ${escapeHtml(n.name)}${escapeHtml(ip)}</span></label>`;
-  }).join("") || `<span class="muted">当前节点库为空；可直接勾选「包含 VPS 直连」</span>`;
+  $("relayWizardSelectorSearch").value = "";
+  renderRelaySelectorCandidatesList({
+    containerId: "relayWizardSelectorCandidates",
+    searchId: "relayWizardSelectorSearch",
+    selectedTagsSet: aliveTopTags,
+    emptyHtml: `<span class="muted">当前节点库为空；可直接勾选「包含 VPS 直连」</span>`,
+  });
 
   $("relayWizardTargetType").value = preset === "custom" && sortedNodes.length ? "node" : "direct";
   $("relayWizardApplyNow").checked = true;
@@ -5988,6 +6215,8 @@ $("relayWizardFirewallHint")?.addEventListener("click", (event) => {
   if (ufwBtn) copyText(ufwBtn.dataset.copyUfw, "UFW 防火墙放行命令", ufwBtn);
 });
 $("relayWizardTargetType").addEventListener("change", syncWizardVisibility);
+wireRelayExitPicker(RELAY_WIZARD_PICKER_CFG);
+$("relayWizardSelectorSearch")?.addEventListener("input", () => filterRelaySelectorCandidates("relayWizardSelectorCandidates", "relayWizardSelectorSearch"));
 $("relayWizardSelectorIncludeDirect").addEventListener("change", () => syncWizardSelectorDefaultOptions());
 $("relayWizardSelectorCandidates").addEventListener("change", () => syncWizardSelectorDefaultOptions());
 
@@ -6180,6 +6409,8 @@ $("relayCreateRouteBtn").addEventListener("click", () => {
 });
 $("relayRouteCancelBtn").addEventListener("click", () => $("relayRouteForm").classList.add("hidden"));
 $("relayRouteTargetType").addEventListener("change", syncRouteFormVisibility);
+wireRelayExitPicker(RELAY_ROUTE_PICKER_CFG);
+$("relayRouteSelectorSearch")?.addEventListener("input", () => filterRelaySelectorCandidates("relayRouteSelectorCandidates", "relayRouteSelectorSearch"));
 $("relayRouteSelectorIncludeDirect").addEventListener("change", () => syncRouteSelectorDefaultOptions());
 $("relayRouteSelectorCandidates").addEventListener("change", () => syncRouteSelectorDefaultOptions());
 $("relayRouteForm").addEventListener("submit", (event) => {
@@ -6241,6 +6472,11 @@ $("relayRouteTable").addEventListener("change", (event) => {
 });
 
 $("relayRouteTable").addEventListener("click", (event) => {
+  const ipReconBtn = event.target.closest("[data-ip-recon-node]");
+  if (ipReconBtn) {
+    openNodeIpRecon(ipReconBtn.dataset.ipReconNode);
+    return;
+  }
   const presetBtn = event.target.closest("[data-wizard-preset]");
   if (presetBtn) {
     openRelayWizard(presetBtn.dataset.wizardPreset);

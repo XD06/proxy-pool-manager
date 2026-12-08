@@ -275,9 +275,9 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `GET` | `/api/relay/routes/{id}/export` | 生成单节点分享 URI、`clash://` 扫码链接、完整 Clash Meta YAML（MetaCubeX 自动更新规则库、防泄漏分流 DNS、`PROXY`/`AUTO` 节点组）与 sing-box JSON |
 | `GET` | `/api/relay/subscribe/{token}` | 免后台 Cookie 的 Token 鉴权客户端订阅（支持 `?routes=` 多节点过滤与 `?rule_mode=cn_direct\|global_proxy`；Clash 默认输出 MetaCubeX 智能分流与 `PROXY`/`AUTO` 策略组） |
 | `GET` | `/api/ip-recon/status` | IP 深度体检服务状态（运行模式 / 已配源脱敏列表 / 代理可达性与缓存条目） |
-| `GET` | `/api/ip-recon/lookup` | 对指定公网 IPv4/IPv6 执行多源风控、纯净度、C 段、DNSBL 与流媒体/AI 解锁体检 |
+| `GET` | `/api/ip-recon/lookup` | 对指定公网 IPv4/IPv6 执行多源风控、纯净度（5 大 RIR 跨区 + NIR + ASN + 持有人交叉判别原生/广播）、C 段、DNSBL 与解锁体检 |
 | `POST` | `/api/ip-recon/node` | 查询指定节点出口 IP（优先最近缓存，缺失/强制时临时引擎拨测或回退服务器 IP）深度体检 |
-| `POST` | `/api/ip-recon/batch/start` | 批量后台体检节点出口 IP（自动按出口 IP 去重并持久化摘要，支持按 IP 质量排序 `GET /api/nodes?sort=ip_quality`） |
+| `POST` | `/api/ip-recon/batch/start` | 批量后台体检节点出口 IP（自动按出口 IP 去重并持久化摘要，支持 `GET /api/nodes?sort=ip_quality` 及链式中转出口检索排序） |
 | `GET` | `/api/ip-recon/batch/jobs/{job_id}` | 轮询批量 IP 体检任务进度与结果（另提供 `POST /api/ip-recon/batch/jobs/{job_id}/cancel` 取消任务） |
 
 ## 测试

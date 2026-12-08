@@ -391,10 +391,15 @@ def src_ipinfo(ip, *, proxy=None, timeout=TIMEOUT, keys=None):
 
 def _detect_rdap_rir(d):
     port43 = str(d.get("port43") or "").lower()
-    hay = port43 + " " + " ".join(str(lk.get("href") or "").lower() for lk in (d.get("links") or []) if isinstance(lk, dict))
-    for rir in ("arin", "ripe", "apnic", "lacnic", "afrinic"):
-        if rir in hay:
-            return rir.upper()
+    links = [lk for lk in (d.get("links") or []) if isinstance(lk, dict)]
+    self_hrefs = " ".join(str(lk.get("href") or "").lower() for lk in links if str(lk.get("rel") or "").lower() == "self")
+    all_hrefs = " ".join(str(lk.get("href") or "").lower() for lk in links)
+    for hay in (port43, self_hrefs, all_hrefs):
+        if not hay:
+            continue
+        for rir in ("arin", "ripe", "apnic", "lacnic", "afrinic"):
+            if rir in hay:
+                return rir.upper()
     return None
 
 

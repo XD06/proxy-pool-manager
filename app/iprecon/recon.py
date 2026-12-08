@@ -653,7 +653,7 @@ class IpRecon:
         mode_tag = "self" if is_self else "explicit"
         eff_budget = float(budget) if budget is not None else self.budget
         budget_tag = ("b%.2f" % eff_budget) if eff_budget else "nobudget"
-        cache_key = "ip:%s:%s:%s:%s:%s:%s:%d" % (
+        cache_key = "ip:v3:%s:%s:%s:%s:%s:%s:%d" % (
             ip,
             mode_tag,
             sorted(only) if only else "all",

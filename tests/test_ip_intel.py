@@ -436,6 +436,110 @@ def test_resolve_native_broadcast_handles_arin_and_rdap():
     assert (is_bc, reg_cc, loc_cc) == (None, None, "DE")
 
 
+def test_resolve_native_broadcast_cross_rir_and_asn_mismatch():
+    # 1) RIPE block spoofing MO (178.253.32.119) -> Broadcast
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {
+            "countryCode": {"value": "MO"},
+            "registeredCountry": {"value": "MO"},
+            "rir": {"value": "RIPE"},
+            "asnCountry": {"value": "GB"},
+            "registrantCountryRaw": {"value": "London"},
+        },
+        results={
+            "rdap": {"ok": True, "fields": {"registeredCountry": "MO", "rir": "RIPE", "registrantCountryRaw": "London"}},
+            "ipapi.is": {"ok": True, "extra": {"rir": "RIPE", "asnCountry": "GB"}},
+        },
+    )
+    assert (is_bc, reg_cc, loc_cc) == (True, "GB", "MO")
+
+    # 2) RIPE block spoofing TW with London registrant address (2.27.174.19 / 141.11.76.42 pattern) -> Broadcast
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {
+            "countryCode": {"value": "TW"},
+            "registeredCountry": {"value": "TW"},
+            "rir": {"value": "RIPE"},
+            "asnCountry": {"value": "US"},
+            "registrantCountryRaw": {"value": "6th Floor 9 Appold Street London, EC2A 2AP"},
+        },
+        results={
+            "rdap": {"ok": True, "fields": {"registeredCountry": "TW", "rir": "RIPE", "registrantCountryRaw": "6th Floor 9 Appold Street London, EC2A 2AP"}},
+            "ipapi.is": {"ok": True, "extra": {"rir": "RIPE", "asnCountry": "US"}},
+            "ipok": {"ok": True, "extra": {"nativeType": "native"}},
+        },
+    )
+    assert (is_bc, reg_cc, loc_cc) == (True, "GB", "TW")
+
+    # 3) AFRINIC block spoofing HK with South Africa registrant & US ASN (45.192.195.63) -> Broadcast
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {
+            "countryCode": {"value": "HK"},
+            "registeredCountry": {"value": "HK"},
+            "rir": {"value": "AFRINIC"},
+            "asnCountry": {"value": "US"},
+            "registrantCountryRaw": {"value": "South Africa"},
+        },
+        results={
+            "rdap": {"ok": True, "fields": {"registeredCountry": "HK", "rir": "AFRINIC", "registrantCountryRaw": "South Africa"}},
+            "ipapi.is": {"ok": True, "extra": {"rir": "AFRINIC", "asnCountry": "US"}},
+        },
+    )
+    assert (is_bc, reg_cc, loc_cc) == (True, "ZA", "HK")
+
+    # 4) ARIN block announced by Singapore ASN in Japan (172.238.7.44) -> Broadcast
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {
+            "countryCode": {"value": "JP"},
+            "rir": {"value": "ARIN"},
+            "asnCountry": {"value": "SG"},
+            "registrantCountryRaw": {"value": "United States"},
+        },
+        results={
+            "rdap": {"ok": True, "fields": {"registeredCountry": None, "rir": "ARIN", "registrantCountryRaw": "United States"}},
+            "ipapi.is": {"ok": True, "extra": {"rir": "ARIN", "asnCountry": "SG"}},
+        },
+    )
+    assert (is_bc, reg_cc, loc_cc) == (True, "US", "JP")
+
+    # 5) ARIN AWS Tokyo with local registrant "Japan" but US ASN (54.95.128.78) -> Broadcast
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {
+            "countryCode": {"value": "JP"},
+            "rir": {"value": "ARIN"},
+            "asnCountry": {"value": "US"},
+            "registrantCountryRaw": {"value": "Japan"},
+        },
+        results={
+            "rdap": {"ok": True, "fields": {"registeredCountry": None, "rir": "ARIN", "registrantCountryRaw": "Japan"}},
+            "ipapi.is": {"ok": True, "extra": {"rir": "ARIN", "asnCountry": "US"}},
+        },
+    )
+    assert (is_bc, reg_cc, loc_cc) == (True, "US", "JP")
+
+    # 6) Intra-RIR APNIC with mismatched ASN country (HK -> JP) -> Broadcast
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {"countryCode": {"value": "JP"}, "rir": {"value": "APNIC"}, "asnCountry": {"value": "HK"}},
+        results={"ipapi.is": {"ok": True, "extra": {"rir": "APNIC", "asnCountry": "HK"}}},
+    )
+    assert (is_bc, reg_cc, loc_cc) == (True, "HK", "JP")
+
+    # 7) True native IPs: HKBN, JPNIC MULTIFEED, Comcast US -> Native (False)
+    assert resolve_native_broadcast(
+        {"countryCode": {"value": "HK"}, "registeredCountry": {"value": "HK"}, "rir": {"value": "APNIC"}, "asnCountry": {"value": "HK"}, "registrantCountryRaw": {"value": "Trans Asia Centre"}},
+        results={"rdap": {"ok": True, "fields": {"registeredCountry": "HK", "rir": "APNIC"}}, "ipapi.is": {"ok": True, "extra": {"rir": "APNIC", "asnCountry": "HK"}}},
+    ) == (False, "HK", "HK")
+
+    assert resolve_native_broadcast(
+        {"countryCode": {"value": "JP"}, "registeredCountry": {"value": "JP"}, "rir": {"value": "APNIC"}, "asnCountry": {"value": "JP"}, "registrantCountryRaw": {"value": "Chiyoda-ku, Tokyo 101-0047, Japan"}},
+        results={"rdap": {"ok": True, "fields": {"registeredCountry": "JP", "rir": "APNIC"}}, "ipapi.is": {"ok": True, "extra": {"rir": "JPNIC", "asnCountry": "JP"}}},
+    ) == (False, "JP", "JP")
+
+    assert resolve_native_broadcast(
+        {"countryCode": {"value": "US"}, "rir": {"value": "ARIN"}, "asnCountry": {"value": "US"}, "registrantCountryRaw": {"value": "United States"}},
+        results={"rdap": {"ok": True, "fields": {"registeredCountry": None, "rir": "ARIN"}}, "ipapi.is": {"ok": True, "extra": {"rir": "ARIN", "asnCountry": "US"}}},
+    ) == (False, "US", "US")
+
+
 def test_node_sort_by_ip_quality_prefers_low_risk_native_residential(tmp_path, monkeypatch):
     monkeypatch.setattr("app.ip_intel.ensure_ip_recon_env_loaded", lambda: None)
 

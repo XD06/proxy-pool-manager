@@ -60,6 +60,7 @@ COUNTRY_ALIASES = {
     "united kingdom": "GB", "great britain": "GB", "uk": "GB", "gb": "GB",
     "china": "CN", "cn": "CN",
     "hong kong": "HK", "hong kong sar": "HK", "hk": "HK",
+    "macau": "MO", "macao": "MO", "mo": "MO",
     "taiwan": "TW", "taiwan, province of china": "TW", "tw": "TW",
     "japan": "JP", "jp": "JP",
     "korea": "KR", "south korea": "KR", "republic of korea": "KR", "kr": "KR",
@@ -551,10 +552,108 @@ def merge_ip_type(results):
             "note": "各源原始枚举见 rawValues（已归一化为 6 类）"}
 
 
+_NON_COUNTRY_CODES = frozenset({"EU", "AP", "ZZ", "XX", "A1", "A2", "O1"})
+
 ARIN_COUNTRIES = frozenset({
     "US", "CA", "PR", "VI", "GU", "AS", "MP", "UM", "BM", "BS", "BB", "JM",
     "KY", "VG", "TC", "AG", "AI", "DM", "GD", "KN", "LC", "MF", "PM", "VC",
+    "BQ", "CW", "SX", "GP", "MQ", "BL",
 })
+
+RIR_COUNTRIES = {
+    "ARIN": ARIN_COUNTRIES,
+    "RIPE": frozenset({
+        "AL", "AD", "AM", "AT", "AZ", "BA", "BE", "BG", "BH", "BY", "CH", "CY",
+        "CZ", "DE", "DK", "EE", "ES", "FI", "FO", "FR", "GB", "GE", "GG", "GI",
+        "GL", "GR", "HR", "HU", "IE", "IL", "IM", "IQ", "IR", "IS", "IT", "JE",
+        "JO", "KG", "KW", "KZ", "LB", "LI", "LT", "LU", "LV", "MC", "MD", "ME",
+        "MK", "MT", "NL", "NO", "OM", "PL", "PS", "PT", "QA", "RO", "RS", "RU",
+        "SA", "SE", "SI", "SJ", "SK", "SM", "SY", "TJ", "TM", "TR", "UA", "UZ",
+        "VA", "XK", "YE", "AE",
+    }),
+    "APNIC": frozenset({
+        "AF", "AS", "AU", "BD", "BN", "BT", "CC", "CK", "CN", "CX", "FJ", "FM",
+        "GU", "HK", "ID", "IN", "IO", "JP", "KH", "KI", "KP", "KR", "LA", "LK",
+        "MH", "MM", "MN", "MO", "MP", "MV", "MY", "NC", "NF", "NP", "NR", "NU",
+        "NZ", "PF", "PG", "PH", "PK", "PW", "SB", "SG", "TH", "TK", "TL", "TO",
+        "TV", "TW", "VN", "VU", "WF", "WS",
+    }),
+    "LACNIC": frozenset({
+        "AR", "AW", "BO", "BQ", "BR", "BZ", "CL", "CO", "CR", "CU", "CW", "DO",
+        "EC", "FK", "GF", "GT", "GY", "HN", "HT", "MX", "NI", "PA", "PE", "PY",
+        "SR", "SV", "SX", "TT", "UY", "VE",
+    }),
+    "AFRINIC": frozenset({
+        "AO", "BF", "BI", "BJ", "BW", "CD", "CF", "CG", "CI", "CM", "CV", "DJ",
+        "DZ", "EG", "EH", "ER", "ET", "GA", "GH", "GM", "GN", "GQ", "GW", "KE",
+        "KM", "LR", "LS", "LY", "MA", "MG", "ML", "MR", "MU", "MW", "MZ", "NA",
+        "NE", "NG", "RE", "RW", "SC", "SD", "SH", "SL", "SN", "SO", "SS", "ST",
+        "SZ", "TD", "TG", "TN", "TZ", "UG", "YT", "ZA", "ZM", "ZW",
+    }),
+}
+
+NIR_TO_RIR_COUNTRY = {
+    "JPNIC": ("APNIC", "JP"),
+    "KRNIC": ("APNIC", "KR"),
+    "TWNIC": ("APNIC", "TW"),
+    "CNNIC": ("APNIC", "CN"),
+    "IDNIC": ("APNIC", "ID"),
+    "VNNIC": ("APNIC", "VN"),
+    "IRINN": ("APNIC", "IN"),
+    "NIC.BR": ("LACNIC", "BR"),
+    "NIC.MX": ("LACNIC", "MX"),
+}
+
+_REGISTRANT_LOCATION_HINTS = (
+    ("united states", "US"),
+    ("united kingdom", "GB"),
+    ("hong kong", "HK"),
+    ("south africa", "ZA"),
+    ("singapore", "SG"),
+    ("netherlands", "NL"),
+    ("australia", "AU"),
+    ("germany", "DE"),
+    ("france", "FR"),
+    ("canada", "CA"),
+    ("london", "GB"),
+    ("japan", "JP"),
+    ("korea", "KR"),
+    ("taiwan", "TW"),
+)
+
+
+def _clean_iso2(val):
+    if not val:
+        return None
+    s = str(val).strip().upper()
+    if len(s) == 2 and s.isascii() and s.isalpha() and s not in _NON_COUNTRY_CODES:
+        return s
+    return None
+
+
+def _parse_registrant_country(raw):
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    direct = _clean_iso2(country_to_code(text))
+    if direct:
+        return direct
+    for part in reversed([seg.strip() for seg in re.split(r"[,;\n]+", text) if seg.strip()]):
+        cand = _clean_iso2(country_to_code(part))
+        if cand:
+            return cand
+        stripped = re.sub(r"\b\d[\d\-]*\b", "", part).strip()
+        if stripped:
+            cand2 = _clean_iso2(country_to_code(stripped))
+            if cand2:
+                return cand2
+    lowered = text.lower()
+    for kw, cc in _REGISTRANT_LOCATION_HINTS:
+        if re.search(r"(?<![a-z])" + re.escape(kw) + r"(?![a-z])", lowered):
+            return cc
+    return None
 
 
 def resolve_native_broadcast(fields, results=None, ippure=None):
@@ -568,52 +667,71 @@ def resolve_native_broadcast(fields, results=None, ippure=None):
             return entry.get("value")
         return entry
 
-    raw_loc = _fv("countryCode")
-    if not raw_loc:
-        c = _fv("country")
-        raw_loc = country_to_code(c) if c else None
-    loc_cc = str(raw_loc).strip().upper() if raw_loc else None
+    loc_cc = _clean_iso2(_fv("countryCode")) or _clean_iso2(country_to_code(_fv("country")))
+    reg_cc = _clean_iso2(_fv("registeredCountry"))
 
-    raw_reg = _fv("registeredCountry")
-    reg_cc = str(raw_reg).strip().upper() if raw_reg else None
-    if reg_cc and loc_cc:
-        return (reg_cc != loc_cc), reg_cc, loc_cc
+    rdap_fields = (results.get("rdap") or {}).get("fields") or {}
+    ipapi_extra = (results.get("ipapi.is") or {}).get("extra") or {}
+    rdap_rir_raw = str(rdap_fields.get("rir") or "").strip().upper() or None
+    ipapi_rir_raw = str(ipapi_extra.get("rir") or "").strip().upper() or None
+    field_rir_raw = str(_fv("rir") or "").strip().upper() or None
+
+    nir_cc = None
+    mapped_rir = None
+    for cand_rir in (ipapi_rir_raw, field_rir_raw, rdap_rir_raw):
+        if cand_rir in NIR_TO_RIR_COUNTRY:
+            parent_rir, n_cc = NIR_TO_RIR_COUNTRY[cand_rir]
+            mapped_rir = mapped_rir or parent_rir
+            nir_cc = nir_cc or n_cc
+
+    rir = rdap_rir_raw if rdap_rir_raw in RIR_COUNTRIES else None
+    if not rir:
+        for cand_rir in (field_rir_raw, ipapi_rir_raw, mapped_rir):
+            if cand_rir in RIR_COUNTRIES:
+                rir = cand_rir
+                break
+    if not rir and mapped_rir in RIR_COUNTRIES:
+        rir = mapped_rir
+
+    asn_cc = _clean_iso2(_fv("asnCountry") or ipapi_extra.get("asnCountry"))
+    reg_adr_cc = _parse_registrant_country(_fv("registrantCountryRaw") or rdap_fields.get("registrantCountryRaw"))
 
     ipok_ex = ((results.get("ipok") or {}).get("extra") or {}) if (results.get("ipok") or {}).get("ok") else {}
-    native_type = str(ipok_ex.get("nativeType") or "").strip().lower()
-    if native_type == "native":
-        return False, reg_cc or loc_cc, loc_cc
-    if native_type == "broadcast":
+    ipok_native = str(ipok_ex.get("nativeType") or "").strip().lower()
+    ippure_bc = (
+        ippure.get("isBroadcast")
+        if ippure and ippure.get("ok") and isinstance(ippure.get("isBroadcast"), bool)
+        else None
+    )
+
+    mismatch_origin = None
+    for cand in (reg_cc, nir_cc, reg_adr_cc, asn_cc):
+        if cand and (not loc_cc or cand != loc_cc):
+            mismatch_origin = cand
+            break
+    if not mismatch_origin:
+        mismatch_origin = "US" if rir == "ARIN" else rir
+
+    if rir in RIR_COUNTRIES and loc_cc and loc_cc not in RIR_COUNTRIES[rir]:
+        return True, (mismatch_origin or rir), loc_cc
+    if nir_cc and loc_cc and nir_cc != loc_cc:
+        return True, nir_cc, loc_cc
+    if reg_cc and loc_cc and reg_cc != loc_cc:
         return True, reg_cc, loc_cc
+    if asn_cc and loc_cc and asn_cc != loc_cc:
+        return True, asn_cc, loc_cc
+    if reg_adr_cc and loc_cc and reg_adr_cc != loc_cc:
+        return True, reg_adr_cc, loc_cc
+    if ippure_bc is True or ipok_native == "broadcast":
+        return True, (mismatch_origin or reg_cc or reg_adr_cc or asn_cc), loc_cc
 
-    if ippure and ippure.get("ok") and isinstance(ippure.get("isBroadcast"), bool):
-        return ippure["isBroadcast"], reg_cc, loc_cc
+    eff_reg = reg_cc or nir_cc or asn_cc or reg_adr_cc
+    if ippure_bc is False or ipok_native == "native":
+        return False, (eff_reg or loc_cc), loc_cc
+    if loc_cc and any(cand == loc_cc for cand in (reg_cc, nir_cc, asn_cc, reg_adr_cc)):
+        return False, (eff_reg or loc_cc), loc_cc
 
-    rir_val = _fv("rir")
-    if not rir_val:
-        rir_val = ((results.get("ipapi.is") or {}).get("extra") or {}).get("rir") or ((results.get("rdap") or {}).get("fields") or {}).get("rir")
-    rir = str(rir_val).strip().upper() if rir_val else None
-
-    asn_cc_val = _fv("asnCountry")
-    if not asn_cc_val:
-        asn_cc_val = ((results.get("ipapi.is") or {}).get("extra") or {}).get("asnCountry")
-    asn_cc = str(asn_cc_val).strip().upper() if asn_cc_val else None
-
-    reg_adr_raw = _fv("registrantCountryRaw") or ((results.get("rdap") or {}).get("fields") or {}).get("registrantCountryRaw")
-    reg_adr_cc = country_to_code(reg_adr_raw) if reg_adr_raw else None
-    if reg_adr_cc:
-        reg_adr_cc = str(reg_adr_cc).strip().upper()
-
-    if rir == "ARIN" and loc_cc and loc_cc not in ARIN_COUNTRIES:
-        return True, (asn_cc or "US"), loc_cc
-
-    if asn_cc and loc_cc:
-        return (asn_cc != loc_cc), asn_cc, loc_cc
-
-    if reg_adr_cc and loc_cc:
-        return (reg_adr_cc != loc_cc), reg_adr_cc, loc_cc
-
-    return None, (reg_cc or asn_cc or reg_adr_cc), loc_cc
+    return None, eff_reg, loc_cc
 
 
 def detect_signals(fields, risks, results=None):
