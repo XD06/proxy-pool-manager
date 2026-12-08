@@ -353,6 +353,12 @@ function nodeCardRegionText(node) {
   return node.latency?.exit_ip || (node.latency?.alive ? "204 OK" : node.latency ? "不可用" : "未测");
 }
 
+function nodeIdentityTitle(node) {
+  return node.custom_name && node.original_name
+    ? `${node.name}（原名: ${node.original_name} · ${node.tag}）`
+    : `${node.name} (${node.tag})`;
+}
+
 function nodeCardHtml(node) {
   const testing = testingTags.has(node.tag);
   const aliveAttr = node.latency ? String(Boolean(node.latency.alive)) : "unknown";
@@ -362,7 +368,8 @@ function nodeCardHtml(node) {
     <article class="node-card" data-node-tag="${escapeHtml(node.tag)}" data-alive="${aliveAttr}" data-testing="${testing ? "true" : "false"}">
       <div class="node-card-top">
         <input type="checkbox" name="node_select" class="node-check" data-tag="${escapeHtml(node.tag)}" aria-label="选择节点 ${escapeHtml(node.name)}" ${selectedNodePageTags.has(node.tag) ? "checked" : ""}>
-        <span class="node-identity" title="${escapeHtml(node.name)} (${escapeHtml(node.tag)})">${escapeHtml(node.name)}</span>
+        <span class="node-identity" title="${escapeHtml(nodeIdentityTitle(node))}">${escapeHtml(node.name)}</span>
+        <button type="button" class="node-rename-btn" data-rename-node="${escapeHtml(node.tag)}" title="自定义节点名称">✎</button>
         ${protocolChip(node.type)}
       </div>
       <div class="node-card-bottom">
@@ -383,6 +390,11 @@ function patchNodeElement(tag) {
   const el = container.querySelector(`[data-node-tag="${escaped}"]`);
   if (!el) return;
   if (el.tagName === "TR") {
+    const idStrong = el.querySelector("td.node-identity strong");
+    if (idStrong) {
+      idStrong.textContent = node.name;
+      idStrong.title = nodeIdentityTitle(node);
+    }
     const h = el.querySelector('[data-node-cell="health"]');
     const e = el.querySelector('[data-node-cell="egress"]');
     const t = el.querySelector('[data-node-cell="target"]');
@@ -393,6 +405,11 @@ function patchNodeElement(tag) {
       t.title = targetResponseText(node.latency);
     }
     return;
+  }
+  const idSpan = el.querySelector(".node-identity");
+  if (idSpan) {
+    idSpan.textContent = node.name;
+    idSpan.title = nodeIdentityTitle(node);
   }
   el.dataset.alive = node.latency ? String(Boolean(node.latency.alive)) : "unknown";
   el.dataset.testing = testingTags.has(tag) ? "true" : "false";
@@ -923,7 +940,7 @@ function renderNodeTable() {
       <tbody>${visible.map((node) => `
         <tr data-node-tag="${escapeHtml(node.tag)}">
           <td data-label="选择"><input type="checkbox" name="node_select" class="node-check" data-tag="${escapeHtml(node.tag)}" aria-label="选择节点 ${escapeHtml(node.name)}" ${selectedNodePageTags.has(node.tag) ? "checked" : ""}></td>
-          <td data-label="节点" class="node-identity"><strong title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</strong><small class="mono" title="${escapeHtml(node.tag)}">${escapeHtml(node.tag)}</small></td>
+          <td data-label="节点" class="node-identity"><div class="node-table-name-row"><strong title="${escapeHtml(nodeIdentityTitle(node))}">${escapeHtml(node.name)}</strong><button type="button" class="node-rename-btn" data-rename-node="${escapeHtml(node.tag)}" title="自定义节点名称">✎</button></div><small class="mono" title="${escapeHtml(node.tag)}">${escapeHtml(node.tag)}</small></td>
           <td data-label="协议">${protocolChip(node.type)}</td>
           <td data-label="服务器"><span class="mono server-address" title="${escapeHtml(node.server)}:${Number(node.server_port)}">${escapeHtml(node.server)}:${Number(node.server_port)}</span></td>
           <td data-label="健康" class="node-health-cell" data-node-cell="health">${nodeHealthCellHtml(node)}</td>
@@ -3335,7 +3352,20 @@ $("nodeGroupList").addEventListener("click", (event) => {
   });
 });
 
+$("nodeTable").addEventListener("dblclick", (event) => {
+  if (!event.target.closest(".node-identity")) return;
+  const holder = event.target.closest("[data-node-tag]");
+  if (holder?.dataset.nodeTag) {
+    openNodeRenameModal(holder.dataset.nodeTag);
+  }
+});
+
 $("nodeTable").addEventListener("click", (event) => {
+  const renameBtn = event.target.closest("[data-rename-node]");
+  if (renameBtn) {
+    openNodeRenameModal(renameBtn.dataset.renameNode);
+    return;
+  }
   const ipReconBtn = event.target.closest("[data-ip-recon-node]");
   if (ipReconBtn) {
     openNodeIpRecon(ipReconBtn.dataset.ipReconNode);
@@ -4652,6 +4682,42 @@ let _subModalState = null;
 let _routeExportState = null;
 let _ipReconState = null;
 let _ipReconShowAllScenes = false;
+const IP_RECON_CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
+const _ipReconClientCache = new Map();
+
+function formatShortDuration(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m ? `${h}h${m}m` : `${h}h`;
+  }
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem ? `${m}m${rem}s` : `${m}m`;
+  }
+  return `${s}s`;
+}
+
+function getClientIpReconCache(key) {
+  const entry = _ipReconClientCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > IP_RECON_CLIENT_CACHE_TTL_MS) {
+    _ipReconClientCache.delete(key);
+    return null;
+  }
+  return entry.payload;
+}
+
+function setClientIpReconCache(key, payload) {
+  if (!key || !payload?.recon) return;
+  if (_ipReconClientCache.size > 120) {
+    const oldestKey = _ipReconClientCache.keys().next().value;
+    if (oldestKey) _ipReconClientCache.delete(oldestKey);
+  }
+  _ipReconClientCache.set(key, { ts: Date.now(), payload });
+}
 
 function browserTimezoneName() {
   try {
@@ -4893,7 +4959,7 @@ function renderIpReconModalBody(payload, { resetScenes = true } = {}) {
         </form>
         <div class="iprecon-toolbar-actions">
           ${payload?.node?.tag ? `<button type="button" data-iprecon-reprobe title="重新用临时引擎拨测该节点真实出口 IP 并查详情">重新探测出口</button>` : ""}
-          <button type="button" data-iprecon-refresh="full" title="跳过 10 分钟缓存强制深查全源">深度重查</button>
+          <button type="button" data-iprecon-refresh="full" title="跳过 6 小时缓存强制深查全源">深度重查</button>
           <button type="button" data-iprecon-refresh="fast" title="跳过慢尾源约 1 秒返回">极速重查</button>
         </div>
       </div>
@@ -4909,7 +4975,7 @@ function renderIpReconModalBody(payload, { resetScenes = true } = {}) {
           </div>
           <div class="iprecon-identity-meta">
             <span>${escapeHtml(srcMeta.text)}${payload?.node?.name ? ` · ${escapeHtml(payload.node.name)}` : ""}</span>
-            <span class="badge ${cacheHit ? "idle" : "ok"}">${cacheHit ? `缓存 ${r.cache?.ttlSeconds || 0}s` : `实时 ${okCount}/${selCount} 源`}</span>
+            <span class="badge ${cacheHit ? "idle" : "ok"}">${cacheHit ? `缓存 ${formatShortDuration(r.cache?.ttlSeconds || 0)}` : `实时 ${okCount}/${selCount} 源`}</span>
           </div>
         </div>
 
@@ -5110,9 +5176,70 @@ function renderIpReconModalBody(payload, { resetScenes = true } = {}) {
   `;
 }
 
+function applyRenamedNodeState(updatedNode) {
+  if (!updatedNode?.tag) return;
+  const syncList = (list) => {
+    const idx = list.findIndex((item) => item.tag === updatedNode.tag);
+    if (idx !== -1) list[idx] = { ...list[idx], ...updatedNode };
+  };
+  syncList(nodes);
+  syncList(nodePageItems);
+  patchNodeElement(updatedNode.tag);
+  dirtyTabs.add("assign");
+  dirtyTabs.add("dashboard");
+  dirtyTabs.add("monitor");
+}
+
+function openNodeRenameModal(tag) {
+  const node = nodePageItems.find((item) => item.tag === tag) || nodes.find((item) => item.tag === tag);
+  if (!node) return;
+  const canReset = Boolean(node.custom_name && node.original_name);
+  openRelayModal(`重命名节点 · ${node.name}`, `
+    <form class="node-rename-form" data-node-rename-form="${escapeHtml(node.tag)}">
+      <label style="display:grid;gap:6px">
+        <span style="font-size:12.5px;font-weight:600">自定义名称（订阅刷新后自动保留）</span>
+        <input type="text" name="node_name" autocomplete="off" maxlength="120" data-node-rename-input value="${escapeHtml(node.name)}" placeholder="输入自定义节点备注名">
+      </label>
+      ${canReset ? `<span class="muted" style="font-size:12px">订阅原始名称：${escapeHtml(node.original_name)}</span>` : ""}
+      <div class="node-rename-actions">
+        <div>
+          ${canReset ? `<button type="button" data-node-rename-reset="${escapeHtml(node.tag)}">恢复原名</button>` : ""}
+        </div>
+        <div style="display:flex;gap:8px">
+          <button type="submit" class="primary">保存名称</button>
+        </div>
+      </div>
+    </form>
+  `, { initialFocusSelector: "[data-node-rename-input]" });
+  const input = $("relayModalBody")?.querySelector("[data-node-rename-input]");
+  input?.select();
+}
+
+async function submitNodeRename(tag, name) {
+  const res = await request("/api/nodes/rename", {
+    method: "POST",
+    body: JSON.stringify({ tag, name }),
+  });
+  if (res?.node) {
+    applyRenamedNodeState(res.node);
+    closeRelayModal();
+    showNotice(res.node.custom_name ? `已重命名为「${res.node.name}」` : `已恢复原名「${res.node.name}」`, "ok");
+  }
+}
+
 async function openNodeIpRecon(nodeTag, { forceProbe = false, fast = false, nocache = false } = {}) {
   const node = nodes.find((item) => item.tag === nodeTag) || nodePageItems.find((item) => item.tag === nodeTag);
   const title = `IP 节点深度体检 · ${node?.name || nodeTag}`;
+  const cacheKey = `node:${nodeTag}`;
+  if (!forceProbe && !fast && !nocache) {
+    const cached = getClientIpReconCache(cacheKey);
+    if (cached) {
+      const displayPayload = cached.node ? { ...cached, node: { ...cached.node, name: node?.name || cached.node.name } } : cached;
+      openRelayModal(title, "", { wide: true });
+      renderIpReconModalBody(displayPayload);
+      return;
+    }
+  }
   renderIpReconLoading(title, node?.latency?.exit_ip ? `正在体检出口 IP ${node.latency.exit_ip}` : `正在拨测节点「${node?.name || nodeTag}」出口 IP 并体检…`);
   try {
     const res = await request("/api/ip-recon/node", {
@@ -5129,6 +5256,10 @@ async function openNodeIpRecon(nodeTag, { forceProbe = false, fast = false, noca
     if (res.probed_latency) {
       updateNodeLatency(nodeTag, res.probed_latency);
       patchNodeElement(nodeTag);
+    }
+    if (!fast) {
+      setClientIpReconCache(cacheKey, res);
+      if (res.target_ip) setClientIpReconCache(`ip:${res.target_ip}`, res);
     }
     if ($("relayModal")?.classList.contains("hidden")) return;
     renderIpReconModalBody(res);
@@ -5148,7 +5279,17 @@ async function openNodeIpRecon(nodeTag, { forceProbe = false, fast = false, noca
 async function openManualIpRecon(ip, { fast = false, nocache = false } = {}) {
   const clean = String(ip || "").trim();
   if (!clean) return;
-  renderIpReconLoading(`IP 深度体检 · ${clean}`, `正在体检 ${clean}`);
+  const title = `IP 深度体检 · ${clean}`;
+  const cacheKey = `ip:${clean}`;
+  if (!fast && !nocache) {
+    const cached = getClientIpReconCache(cacheKey);
+    if (cached) {
+      openRelayModal(title, "", { wide: true });
+      renderIpReconModalBody(cached);
+      return;
+    }
+  }
+  renderIpReconLoading(title, `正在体检 ${clean}`);
   try {
     const params = new URLSearchParams({ ip: clean });
     if (fast) params.set("fast", "1");
@@ -5156,6 +5297,9 @@ async function openManualIpRecon(ip, { fast = false, nocache = false } = {}) {
     const tz = browserTimezoneName();
     if (tz) params.set("tz", tz);
     const res = await request(`/api/ip-recon/lookup?${params.toString()}`);
+    if (!fast) {
+      setClientIpReconCache(cacheKey, res);
+    }
     if ($("relayModal")?.classList.contains("hidden")) return;
     renderIpReconModalBody(res);
   } catch (error) {
@@ -5463,6 +5607,18 @@ function renderRouteExportModalBody() {
 
 $("relayModalCloseBtn").addEventListener("click", closeRelayModal);
 $("relayModal").addEventListener("submit", (event) => {
+  const renameForm = event.target.closest("[data-node-rename-form]");
+  if (renameForm) {
+    event.preventDefault();
+    const tag = renameForm.dataset.nodeRenameForm;
+    const rawName = renameForm.querySelector("[data-node-rename-input]")?.value || "";
+    if (!rawName.trim()) {
+      showNotice("节点名称不能为空（如需还原请点击「恢复原名」）", "warn");
+      return;
+    }
+    submitNodeRename(tag, rawName.trim()).catch((err) => showNotice(err.message, "bad"));
+    return;
+  }
   const form = event.target.closest("[data-iprecon-form]");
   if (!form) return;
   event.preventDefault();
@@ -5595,6 +5751,11 @@ $("relayModal").addEventListener("click", (event) => {
   }
   if (event.target.closest("[data-iprecon-reprobe]") && _ipReconState?.node?.tag) {
     openNodeIpRecon(_ipReconState.node.tag, { forceProbe: true, fast: false, nocache: true });
+    return;
+  }
+  const resetRenameTag = event.target.closest("[data-node-rename-reset]")?.dataset.nodeRenameReset;
+  if (resetRenameTag) {
+    submitNodeRename(resetRenameTag, "").catch((err) => showNotice(err.message, "bad"));
     return;
   }
   if (event.target.closest("[data-iprecon-toggle-scenes]") && _ipReconState) {

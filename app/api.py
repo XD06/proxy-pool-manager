@@ -48,6 +48,7 @@ from .models import (
     NodeGroup,
     PoolMember,
     PortMapping,
+    ProxyNode,
     ProxyPool,
     RelayListener,
     SubscriptionSource,
@@ -79,6 +80,7 @@ from .schemas import (
     SubscriptionConfigRequest,
     SubscriptionSourceRequest,
     NodeGroupRequest,
+    NodeRenameRequest,
     TestJob,
     TestRequest,
 )
@@ -114,6 +116,8 @@ from .settings import (
 from .store import StateStore, StateStoreError
 from .tester import (
     measure_port_latency,
+    probe_exit_ip_via_port,
+    probe_node_exit_ip_fast,
     prune_same_exit_ip,
     query_exit_ip,
     sort_nodes_by_test_result,
@@ -507,6 +511,17 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         app_state.subscription_last_count = source.last_count
         next_subscription_refresh_at["value"] = subscription_next_refresh_at.get(source.id)
 
+    def _preserve_custom_name(existing_node: ProxyNode | None, incoming: ProxyNode) -> ProxyNode:
+        if existing_node and existing_node.custom_name:
+            return incoming.model_copy(
+                update={
+                    "original_name": incoming.name,
+                    "name": existing_node.name,
+                    "custom_name": True,
+                }
+            )
+        return incoming
+
     async def refresh_subscription_source(source: SubscriptionSource) -> dict:
         async with subscription_refresh_lock:
             try:
@@ -515,11 +530,12 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 added = 0
                 updated = 0
                 for node in result.nodes:
-                    if node.tag in existing:
+                    prev = existing.get(node.tag)
+                    if prev is not None:
                         updated += 1
                     else:
                         added += 1
-                    existing[node.tag] = node
+                    existing[node.tag] = _preserve_custom_name(prev, node)
                 app_state.nodes = list(existing.values())
                 group = ensure_subscription_group(source)
                 group.name = source.name
@@ -1911,7 +1927,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             filtered = [
                 node
                 for node in filtered
-                if normalized_query in f"{node.name} {node.tag} {node.type} {node.server} {node.server_port}".lower()
+                if normalized_query in f"{node.name} {node.original_name or ''} {node.tag} {node.type} {node.server} {node.server_port}".lower()
             ]
         if sort == "name":
             filtered.sort(key=lambda node: node.name.lower())
@@ -2102,7 +2118,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             raise HTTPException(status_code=400, detail=detail)
         existing = node_by_tag()
         for node in result.nodes:
-            existing[node.tag] = node
+            existing[node.tag] = _preserve_custom_name(existing.get(node.tag), node)
         app_state.nodes = list(existing.values())
         if payload.url:
             source = next((item for item in app_state.subscription_sources if item.url == payload.url), None)
@@ -2217,7 +2233,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             values = [node for node in values if status_matches(node)]
         normalized_query = (query or "").strip().lower()
         if normalized_query:
-            values = [node for node in values if normalized_query in f"{node.name} {node.tag} {node.type} {node.server} {node.server_port}".lower()]
+            values = [node for node in values if normalized_query in f"{node.name} {node.original_name or ''} {node.tag} {node.type} {node.server} {node.server_port}".lower()]
         if page is not None:
             if sort == "name":
                 values.sort(key=lambda node: node.name.lower())
@@ -2244,6 +2260,35 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 "page_size": page_size if page is not None else total,
                 "total": total,
                 "total_pages": max(1, (total + max(1, page_size) - 1) // max(1, page_size)) if page is not None else 1,
+            },
+        }
+
+    @app.post("/api/nodes/rename")
+    async def rename_node(payload: NodeRenameRequest):
+        node = next((item for item in app_state.nodes if item.tag == payload.tag), None)
+        if not node:
+            raise HTTPException(status_code=404, detail="Node not found")
+        clean = payload.name.strip()
+        if clean:
+            if not node.custom_name and not node.original_name:
+                node.original_name = node.name
+            node.name = clean
+            node.custom_name = clean != (node.original_name or "")
+            if not node.custom_name:
+                node.original_name = None
+        else:
+            if not node.original_name:
+                raise HTTPException(status_code=400, detail="节点名称不能为空")
+            node.name = node.original_name
+            node.custom_name = False
+            node.original_name = None
+        await save_async()
+        latency = app_state.latency_cache.get(node.tag)
+        return {
+            "ok": True,
+            "node": {
+                **node.model_dump(exclude={"outbound"}),
+                "latency": attach_geoip_to_result(latency).model_dump() if latency else None,
             },
         }
 
@@ -2614,15 +2659,37 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             raise HTTPException(status_code=502, detail=f"ip-recon upstream HTTP {exc.response.status_code}") from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"ip-recon query failed: {exc}") from exc
-        status = await asyncio.to_thread(ip_intel_service.status_payload)
         return {
             "ok": True,
             "target_ip": report.get("ip") or ip.strip(),
             "target_source": "manual",
             "probe_error": None,
-            "keys_configured": status.get("keys_configured") or [],
+            "keys_configured": ip_intel_service.configured_keys(),
             "recon": report,
         }
+
+    async def _resolve_public_server_ipv4(server: str) -> str | None:
+        raw = (server or "").strip()
+        if not raw:
+            return None
+        try:
+            cand = validate_ip(raw)
+            return cand if not is_private_ip(cand) else None
+        except ValueError:
+            pass
+        try:
+            loop = asyncio.get_running_loop()
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(raw, None, family=socket.AF_INET, type=socket.SOCK_STREAM),
+                timeout=2.0,
+            )
+            for item in infos:
+                addr = item[4][0] if item and len(item) >= 5 and item[4] else None
+                if addr and not is_private_ip(addr):
+                    return addr
+        except Exception:
+            return None
+        return None
 
     @app.post("/api/ip-recon/node")
     async def ip_recon_for_node(payload: IpReconNodeRequest, request: Request):
@@ -2642,40 +2709,55 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             attach_geoip_to_result(cached)
             probed_latency = cached.model_dump()
         else:
-            if not test_job_lock.locked():
-                async with test_job_lock:
-                    try:
-                        tested = await test_nodes_with_temporary_engine(
-                            [node],
-                            include_exit_ip=True,
-                            concurrency=1,
-                            batch_size=1,
+            mapped_port = next(
+                (int(p) for p, m in app_state.port_mappings.items() if m.node_tag == node.tag),
+                None,
+            )
+            result: LatencyResult | None = None
+            if mapped_port and engine_manager.status().running and not pool_router.payload().get("running"):
+                result = await probe_exit_ip_via_port(mapped_port)
+            elif mapped_port and engine_manager.status().running and mapped_port in set(pool_router.listening_ports()):
+                result = await probe_exit_ip_via_port(mapped_port)
+
+            if result is None or not (result.exit_ip and not is_private_ip(result.exit_ip)):
+                if not test_job_lock.locked():
+                    async with test_job_lock:
+                        try:
+                            result = await probe_node_exit_ip_fast(node)
+                        except EngineError as exc:
+                            probe_error = str(exc)
+                else:
+                    probe_error = "正在运行批量测速，暂不能临时探测节点出口"
+
+            if result:
+                if result.exit_ip and not is_private_ip(result.exit_ip):
+                    merged = (
+                        cached.model_copy(
+                            update={
+                                "exit_ip": result.exit_ip,
+                                "alive": True,
+                                "delay": cached.delay if cached and cached.delay is not None else result.delay,
+                            }
                         )
-                        result = tested.get(node.tag)
-                        if result:
-                            attach_geoip_to_result(result)
-                            app_state.latency_cache[node.tag] = result
-                            probed_latency = result.model_dump()
-                            schedule_geoip_lookup(result.exit_ip)
-                            save_later()
-                            if result.exit_ip and not is_private_ip(result.exit_ip):
-                                target_ip = result.exit_ip
-                                target_source = "probed_exit"
-                            else:
-                                probe_error = result.error or "节点未能获取到有效公网出口 IP"
-                    except EngineError as exc:
-                        probe_error = str(exc)
-            else:
-                probe_error = "正在运行批量测速，暂不能临时探测节点出口"
+                        if cached
+                        else result
+                    )
+                    attach_geoip_to_result(merged)
+                    app_state.latency_cache[node.tag] = merged
+                    probed_latency = merged.model_dump()
+                    schedule_geoip_lookup(merged.exit_ip)
+                    save_later()
+                    target_ip = merged.exit_ip
+                    target_source = "probed_exit"
+                else:
+                    if not probe_error:
+                        probe_error = result.error or "节点未能获取到有效公网出口 IP"
 
             if target_ip is None and payload.fallback_server and node.server:
-                try:
-                    cand = validate_ip(node.server)
-                    if not is_private_ip(cand):
-                        target_ip = cand
-                        target_source = "server_fallback"
-                except ValueError:
-                    pass
+                cand = await _resolve_public_server_ipv4(node.server)
+                if cand:
+                    target_ip = cand
+                    target_source = "server_fallback"
 
         if target_ip is None:
             raise HTTPException(status_code=400, detail=probe_error or "无法解析该节点的公网出口 IP，请先测速或检查节点连通性")
@@ -2695,7 +2777,6 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"ip-recon query failed: {exc}") from exc
 
-        status = await asyncio.to_thread(ip_intel_service.status_payload)
         return {
             "ok": True,
             "node": {
@@ -2709,7 +2790,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             "target_source": target_source,
             "probe_error": probe_error,
             "probed_latency": probed_latency,
-            "keys_configured": status.get("keys_configured") or [],
+            "keys_configured": ip_intel_service.configured_keys(),
             "recon": report,
         }
 

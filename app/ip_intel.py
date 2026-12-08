@@ -90,11 +90,12 @@ def _tcp_reachable(proxy_url: str, timeout: float = 0.25) -> bool:
 class IpIntelService:
     """Thread-safe lifecycle wrapper around vendored ip-recon or an external ip-recon HTTP server."""
 
-    def __init__(self, cache_db_fn) -> None:
+    def __init__(self, cache_db_fn, *, warmup_tor: bool = True) -> None:
         self._cache_db_fn = cache_db_fn
+        self._warmup_tor = warmup_tor
         self._lock = threading.Lock()
         self._sdk: IpRecon | None = None
-        self._sdk_sig: tuple[str, str, float] | None = None
+        self._sdk_sig: tuple[str, str, float, int] | None = None
         self._proxy_probe_cache: tuple[str, float, bool] | None = None
         self._http_client: httpx.AsyncClient | None = None
 
@@ -118,7 +119,8 @@ class IpIntelService:
         sdk_proxy, _, _ = self._effective_proxy(cfg["proxy"])
         cache_path = str(self._cache_db_fn())
         budget = float(cfg["budget"])
-        sig = (cache_path, sdk_proxy, budget)
+        cache_ttl = int(cfg["cache_ttl"])
+        sig = (cache_path, sdk_proxy, budget, cache_ttl)
         with self._lock:
             if self._sdk is not None and self._sdk_sig == sig:
                 return self._sdk
@@ -127,11 +129,18 @@ class IpIntelService:
             self._sdk = IpRecon(
                 proxy=sdk_proxy,
                 budget=budget,
+                retries=0,
+                cache_ttl=cache_ttl,
                 cache_db=cache_path,
-                warmup_tor=False,
+                warmup_tor=self._warmup_tor,
             )
             self._sdk_sig = sig
             return self._sdk
+
+    def configured_keys(self) -> list[str]:
+        ensure_ip_recon_env_loaded()
+        keys = get_keys()
+        return sorted(k for k, v in keys.items() if v)
 
     async def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:

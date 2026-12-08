@@ -261,10 +261,31 @@ func (l *listener) pickWindow(exclude map[*backend]bool) *backend {
 	return selected
 }
 
+func tuneTCPConn(conn net.Conn) {
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+		_ = tcp.SetKeepAlive(true)
+		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
+	}
+}
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 64*1024)
+		return &buf
+	},
+}
+
+var upstreamDialer = &net.Dialer{
+	Timeout:   3 * time.Second,
+	KeepAlive: 30 * time.Second,
+}
+
 func (l *listener) handle(client net.Conn) {
 	l.counters.Active.Add(1)
 	defer l.counters.Active.Add(-1)
 	defer client.Close()
+	tuneTCPConn(client)
 	excluded := map[*backend]bool{}
 	var selected *backend
 	var upstream net.Conn
@@ -273,7 +294,7 @@ func (l *listener) handle(client net.Conn) {
 		if selected == nil {
 			return
 		}
-		candidate, err := net.DialTimeout("tcp", selected.Address, 3*time.Second)
+		candidate, err := upstreamDialer.Dial("tcp", selected.Address)
 		if err != nil {
 			l.counters.DialFailures.Add(1)
 			selected.counters.DialFailures.Add(1)
@@ -289,18 +310,23 @@ func (l *listener) handle(client net.Conn) {
 		return
 	}
 	defer upstream.Close()
+	tuneTCPConn(upstream)
 	l.counters.Selections.Add(1)
 	selected.counters.Selections.Add(1)
 	selected.counters.Active.Add(1)
 	defer selected.counters.Active.Add(-1)
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(countWriter{w: upstream, c: []*atomic.Uint64{&l.counters.Upload, &selected.counters.Upload}}, client)
+		bufPtr := copyBufPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(countWriter{w: upstream, c: []*atomic.Uint64{&l.counters.Upload, &selected.counters.Upload}}, client, *bufPtr)
+		copyBufPool.Put(bufPtr)
 		closeWrite(upstream)
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(countWriter{w: client, c: []*atomic.Uint64{&l.counters.Download, &selected.counters.Download}}, upstream)
+		bufPtr := copyBufPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(countWriter{w: client, c: []*atomic.Uint64{&l.counters.Download, &selected.counters.Download}}, upstream, *bufPtr)
+		copyBufPool.Put(bufPtr)
 		closeWrite(client)
 		done <- struct{}{}
 	}()

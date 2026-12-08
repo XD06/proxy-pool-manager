@@ -18,6 +18,8 @@ class ProxyNode(BaseModel):
     server: str
     server_port: int
     outbound: dict[str, Any]
+    custom_name: bool = False
+    original_name: str | None = None
 
 
 class PortMapping(BaseModel):

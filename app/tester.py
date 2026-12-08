@@ -34,11 +34,11 @@ DEFAULT_NODE_TEST_URLS = [
 ]
 
 EXIT_IP_URLS = [
-    "https://ipv4.webshare.io/",
     "https://api.ipify.org?format=text",
     "https://ipv4.icanhazip.com/",
-    "https://ifconfig.me/ip",
+    "https://ipv4.webshare.io/",
     "https://checkip.amazonaws.com/",
+    "https://ifconfig.me/ip",
     "https://ident.me/",
 ]
 
@@ -73,49 +73,151 @@ def extract_public_ipv4(text: str) -> str | None:
     return None
 
 
+async def _race_exit_ip_urls(
+    client: httpx.AsyncClient,
+    urls: list[str],
+    *,
+    timeout_per_req: float = 2.5,
+) -> tuple[str | None, int | None, str | None]:
+    if not urls:
+        return None, None, "no exit IP URLs configured"
+    started = time.perf_counter()
+
+    async def _fetch(url: str) -> tuple[str | None, str | None]:
+        try:
+            response = await client.get(url, timeout=timeout_per_req)
+            response.raise_for_status()
+            ip = extract_public_ipv4(response.text)
+            if ip:
+                return ip, None
+            return None, f"{url}: no public IPv4 in response"
+        except Exception as exc:
+            return None, str(exc)
+
+    tasks = [asyncio.create_task(_fetch(url)) for url in urls]
+    pending: set[asyncio.Task] = set(tasks)
+    last_error: str | None = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done:
+                ip, err = finished.result()
+                if ip:
+                    elapsed = max(int((time.perf_counter() - started) * 1000), 1)
+                    return ip, elapsed, None
+                if err:
+                    last_error = err
+        return None, None, last_error or "all exit IP URLs failed"
+    finally:
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def query_exit_ip(port: int, state: AppState, engine: EngineManager) -> ExitIpCache:
     cached = state.exit_ip_cache.get(str(port))
     if cached and _fresh(cached):
         return cached
     if not engine.status().running:
         return ExitIpCache(ip=None, error="sing-box is not running")
-    proxies = [f"socks5://127.0.0.1:{port}", f"socks5h://127.0.0.1:{port}"]
+    proxy = f"socks5h://127.0.0.1:{port}"
     last_error = None
-    for proxy in proxies:
-        try:
-            async with httpx.AsyncClient(proxy=proxy, timeout=10, verify=shared_ssl_context()) as client:
-                for url in EXIT_IP_URLS:
-                    try:
-                        response = await client.get(url)
-                        response.raise_for_status()
-                        ip = extract_public_ipv4(response.text)
-                        if ip:
-                            return ExitIpCache(ip=ip)
-                        last_error = f"{url}: no public IPv4 in response"
-                    except Exception as exc:
-                        last_error = str(exc)
-        except Exception as exc:
-            last_error = str(exc)
+    try:
+        async with httpx.AsyncClient(proxy=proxy, timeout=4.0, verify=shared_ssl_context()) as client:
+            for offset in range(0, len(EXIT_IP_URLS), 3):
+                ip, _, err = await _race_exit_ip_urls(client, EXIT_IP_URLS[offset:offset + 3], timeout_per_req=2.5)
+                if ip:
+                    return ExitIpCache(ip=ip)
+                if err:
+                    last_error = err
+    except Exception as exc:
+        last_error = str(exc)
     return ExitIpCache(ip=None, error=last_error or "exit IP query failed")
 
 
 async def _query_exit_ip_with_budget(client: httpx.AsyncClient, *, timeout_seconds: float = 3.0) -> tuple[str | None, str | None]:
     deadline = time.monotonic() + max(timeout_seconds, 0.1)
     last_error = None
-    for url in EXIT_IP_URLS:
+    for offset in range(0, len(EXIT_IP_URLS), 3):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        try:
-            response = await client.get(url, timeout=min(remaining, 2.0))
-            response.raise_for_status()
-            ip = extract_public_ipv4(response.text)
-            if ip:
-                return ip, None
-            last_error = f"{url}: no public IPv4 in response"
-        except Exception as exc:
-            last_error = str(exc)
+        ip, _, err = await _race_exit_ip_urls(
+            client,
+            EXIT_IP_URLS[offset:offset + 3],
+            timeout_per_req=min(remaining, 2.2),
+        )
+        if ip:
+            return ip, None
+        if err:
+            last_error = err
     return None, last_error or "exit IP query timed out"
+
+
+async def probe_exit_ip_via_port(port: int, *, timeout_seconds: float = 4.0) -> LatencyResult:
+    proxy = f"socks5h://127.0.0.1:{port}"
+    deadline = time.monotonic() + max(timeout_seconds, 0.5)
+    last_error: str | None = None
+    try:
+        async with httpx.AsyncClient(proxy=proxy, timeout=min(timeout_seconds, 3.0), follow_redirects=False, verify=shared_ssl_context()) as client:
+            for offset in range(0, len(EXIT_IP_URLS), 3):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ip, elapsed_ms, err = await _race_exit_ip_urls(
+                    client,
+                    EXIT_IP_URLS[offset:offset + 3],
+                    timeout_per_req=min(remaining, 2.5),
+                )
+                if ip:
+                    return LatencyResult(
+                        alive=True,
+                        delay=elapsed_ms,
+                        exit_ip=ip,
+                        test_port=port,
+                    )
+                if err:
+                    last_error = err
+    except Exception as exc:
+        last_error = str(exc)
+    return LatencyResult(
+        alive=False,
+        delay=None,
+        test_port=port,
+        error=last_error or "exit IP probe timed out",
+    )
+
+
+async def probe_node_exit_ip_fast(node: ProxyNode, *, timeout_seconds: float = 6.0) -> LatencyResult:
+    async with _TEST_ENGINE_LOCK:
+        cleanup_engine = EngineManager(SING_BOX_TEST_CONFIG_PATH)
+        await cleanup_engine.stop(SING_BOX_TEST_CONFIG_PATH)
+        ports = allocate_test_ports(1)
+        port = ports[0]
+        mappings = {str(port): PortMapping(node_tag=node.tag)}
+        config = generate_config(
+            [node],
+            mappings,
+            include_clash_api=False,
+            log_path=SING_BOX_TEST_CONFIG_PATH.with_suffix(".log"),
+            listen_host="127.0.0.1",
+        )
+        SING_BOX_TEST_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SING_BOX_TEST_CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        engine = EngineManager(SING_BOX_TEST_CONFIG_PATH)
+        try:
+            await engine.start(SING_BOX_TEST_CONFIG_PATH, check=False, settle_seconds=0.35)
+            return await asyncio.wait_for(
+                probe_exit_ip_via_port(port, timeout_seconds=timeout_seconds),
+                timeout=timeout_seconds + 1.0,
+            )
+        except asyncio.TimeoutError:
+            return LatencyResult(alive=False, delay=None, test_port=port, error="exit IP probe timed out")
+        finally:
+            await engine.stop()
 
 
 async def measure_port_latency(port: int) -> LatencyResult:
@@ -166,7 +268,7 @@ async def validate_proxy_targets(port: int, urls: list[str] | None = None) -> li
 
     # Relays commonly need 8-12s for a cold handshake (verified in the test
     # engine log); 5s killed nodes that pass when tested alone.
-    async with httpx.AsyncClient(proxy=proxy, timeout=8, follow_redirects=False, verify=shared_ssl_context()) as client:
+    async with httpx.AsyncClient(proxy=proxy, timeout=6, follow_redirects=False, verify=shared_ssl_context()) as client:
         return await asyncio.gather(*(fetch_target(client, url) for url in targets))
 
 
@@ -182,7 +284,7 @@ async def validate_proxy_port(
     test_urls = selected_urls or ([target_url] if target_url else DEFAULT_NODE_TEST_URLS)
     use_fallback = not selected_urls and not target_url
     try:
-        async with httpx.AsyncClient(proxy=proxy, timeout=8, follow_redirects=False, verify=shared_ssl_context()) as client:
+        async with httpx.AsyncClient(proxy=proxy, timeout=6, follow_redirects=False, verify=shared_ssl_context()) as client:
             if len(test_urls) > 1 and not use_fallback:
                 # Explicit multi-target checks fetch concurrently; gather keeps
                 # the request order for the per-URL report.
@@ -263,7 +365,7 @@ async def _fetch_one_test_url(client, url: str) -> dict:
         }
 
 
-_TEST_URL_STAGGER_SECONDS = 2.0
+_TEST_URL_STAGGER_SECONDS = 1.2
 
 # Max simultaneous probes against a single upstream server. Real node sets
 # concentrate dozens of siblings on one relay host, and each dead sibling
@@ -476,7 +578,7 @@ async def _test_node_batch_with_temporary_engine(
     should_cancel=None,
     concurrency: int = 12,
 ) -> dict[str, LatencyResult]:
-    preflight_errors = await preflight_nodes(nodes)
+    preflight_errors = await preflight_nodes(nodes) if len(nodes) > 1 else {}
     results: dict[str, LatencyResult] = {
         node.tag: LatencyResult(alive=False, delay=None, error=preflight_errors[node.tag])
         for node in nodes
@@ -507,13 +609,11 @@ async def _test_node_batch_with_temporary_engine(
 
     engine = EngineManager(SING_BOX_TEST_CONFIG_PATH)
     try:
-        settle_seconds = 0.8 if os.name != "nt" else 0.45
+        settle_seconds = 0.45
         await engine.start(SING_BOX_TEST_CONFIG_PATH, check=False, settle_seconds=settle_seconds)
         async def run_one(tag: str, port: int):
             try:
-                # Budget: staggered fallbacks start up to 4s late plus an 8s
-                # request timeout; cold relay handshakes alone take 8-12s.
-                timeout = 15 if include_exit_ip else 12
+                timeout = 13 if include_exit_ip else 11
                 result = await asyncio.wait_for(
                     validate_proxy_port(port, target_url=target_url, target_urls=target_urls, include_exit_ip=include_exit_ip),
                     timeout=timeout,

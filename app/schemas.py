@@ -41,6 +41,11 @@ class NodeGroupRequest(BaseModel):
     node_tags: list[str] = Field(default_factory=list)
 
 
+class NodeRenameRequest(BaseModel):
+    tag: str = Field(min_length=1, max_length=128)
+    name: str = Field(default="", max_length=120)
+
+
 class AssignRequest(BaseModel):
     mappings: dict[str, str]
 

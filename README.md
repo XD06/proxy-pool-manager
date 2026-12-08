@@ -256,6 +256,7 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `GET` | `/api/status` | 服务和引擎状态 |
 | `POST` | `/api/import` | 导入 URL 或文本 |
 | `GET` | `/api/nodes` | 节点列表 |
+| `POST` | `/api/nodes/rename` | 自定义节点备注名或恢复原名（订阅刷新后自动保留自定义名称） |
 | `POST` | `/api/nodes/delete` | 删除选中节点或清空节点 |
 | `POST` | `/api/test` | 临时启动 sing-box 测试导入节点，可选按出口 IP 去重 |
 | `POST` | `/api/test-ports` | 对已映射端口做运行后验证 |

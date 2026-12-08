@@ -45,7 +45,7 @@ from .sources import (
 )
 
 SCHEMA_VERSION = "ip-recon/v2"
-DEFAULT_CACHE_TTL = 600
+DEFAULT_CACHE_TTL = 21600
 DEFAULT_MAX_WORKERS = 14
 
 
@@ -82,6 +82,9 @@ class TTLCache:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5.0)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=3000")
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS ip_cache ("
             "cache_key TEXT PRIMARY KEY, "
@@ -569,7 +572,7 @@ class IpRecon:
         keys=None,
         proxy=None,
         timeout=TIMEOUT,
-        retries=1,
+        retries=0,
         budget=None,
         cache_ttl=DEFAULT_CACHE_TTL,
         cache_max_entries=2048,
@@ -645,7 +648,7 @@ class IpRecon:
                      if n not in FAST_SKIP_SOURCES and (n != "tor-exitlist" or tor_is_warm())]
         return names
 
-    def _gather_core(self, ip, *, only=None, tiers=None, fast=False, retries=1,
+    def _gather_core(self, ip, *, only=None, tiers=None, fast=False, retries=0,
                      budget=None, use_cache=True, is_self=False):
         mode_tag = "self" if is_self else "explicit"
         eff_budget = float(budget) if budget is not None else self.budget
@@ -766,7 +769,14 @@ class IpRecon:
                 "weight": REGISTRY[n]["weight"],
             }
 
-        verdict = merge.compute_verdict(risks, signals, sources_meta, results=results)
+        verdict = merge.compute_verdict(
+            risks,
+            signals,
+            sources_meta,
+            results=results,
+            fields=fields,
+            radar=radar_res,
+        )
         insights = merge.build_insights(
             results, fields, verdict, radar=radar_res, ippure=ippure_res
         )
@@ -818,7 +828,7 @@ class IpRecon:
             "warnings": warnings,
             "cache": {"hit": False, "ttlSeconds": self.cache.ttl},
         }
-        if use_cache:
+        if self.cache.ttl > 0 and ok_count > 0:
             self.cache.set(cache_key, payload)
         return copy.deepcopy(payload)
 

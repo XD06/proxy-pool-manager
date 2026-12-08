@@ -600,43 +600,106 @@ def detect_signals(fields, risks):
     return out
 
 
-def compute_verdict(risks, signals, sources_meta, results=None):
-    """档位由硬信号决定；分数只用于排序。"""
-    score, reasons = 0, []
+def compute_verdict(risks, signals, sources_meta, results=None, *, fields=None, radar=None):
+    """基于多源风险投票、第三方评分与上下文流量校准 0..100 连续风险分。"""
+    raw_score, reasons = 0.0, []
 
     def hit(flag):
         return risks[flag]["state"] in ("confirmed", "likely")
 
+    def vote_ratio(flag):
+        entry = risks.get(flag) or {}
+        pos = len(entry.get("positives") or [])
+        neg = len(entry.get("negatives") or [])
+        return pos / max(1, pos + neg)
+
     if hit("tor"):
-        score = max(score, 95); reasons.append("Tor 出口（权威列表命中）")
+        raw_score = max(raw_score, 95.0)
+        reasons.append("Tor 出口（权威列表命中）")
     if hit("residentialProxy"):
-        score = max(score, 70); reasons.append("疑似住宅代理隧道")
-    if hit("relay"):
-        score = max(score, 55); reasons.append("匿名中继/Apple Private Relay")
-    if hit("proxy"):
-        score = max(score, 60); reasons.append("代理标记成立")
-    if hit("vpn"):
-        score = max(score, 60); reasons.append("VPN 标记成立")
-    if hit("abuser"):
-        score = max(score, 65); reasons.append("存在滥用记录")
+        raw_score += 52.0
+        reasons.append("疑似住宅代理隧道")
     if hit("datacenter"):
-        score = max(score, 50); reasons.append("机房/数据中心出口")
-    if risks["proxy"]["state"] == "suspect":
-        score = max(score, 40); reasons.append("单源报代理（未确认）")
+        raw_score += 24.0
+        reasons.append("机房/数据中心出口")
+    if hit("proxy"):
+        raw_score += 16.0 + round(18.0 * vote_ratio("proxy"))
+        reasons.append("代理标记成立")
+    elif risks["proxy"]["state"] == "suspect":
+        raw_score += 10.0
+        reasons.append("单源报代理（未确认）")
+    if hit("vpn"):
+        raw_score += 10.0 if hit("proxy") else (16.0 + round(14.0 * vote_ratio("vpn")))
+        reasons.append("VPN 标记成立")
+    if hit("abuser"):
+        raw_score += 26.0
+        reasons.append("存在滥用记录")
+    if hit("relay"):
+        raw_score += 18.0
+        reasons.append("匿名中继/Apple Private Relay")
 
-    # 第三方专业风险分（仅高分兜底提示）
     if results:
-        scam_ex = (results.get("scamalytics") or {}).get("extra") or {}
-        if isinstance(scam_ex.get("score"), (int, float)) and scam_ex["score"] >= 75:
-            score = max(score, 65)
-            reasons.append("Scamalytics 欺诈分偏高 (%s)" % scam_ex["score"])
-        pc_ex = (results.get("proxycheck") or {}).get("extra") or {}
-        if isinstance(pc_ex.get("risk"), (int, float)) and pc_ex["risk"] >= 75:
-            score = max(score, 60)
-            reasons.append("ProxyCheck 风险分偏高 (%s)" % pc_ex["risk"])
+        ipok_ex = ((results.get("ipok") or {}).get("extra") or {}) if (results.get("ipok") or {}).get("ok") else {}
+        ipok_risk = ipok_ex.get("risk")
+        if isinstance(ipok_risk, (int, float)):
+            raw_score += max(-6.0, min(18.0, round((ipok_risk - 25.0) * 0.25)))
 
-    band = ("critical" if score >= 90 else "high" if score >= 60 else
-            "medium" if score >= 40 else "low" if score > 0 else "clean")
+        pc_ex = ((results.get("proxycheck") or {}).get("extra") or {}) if (results.get("proxycheck") or {}).get("ok") else {}
+        pc_risk = pc_ex.get("risk")
+        if isinstance(pc_risk, (int, float)):
+            raw_score += max(-5.0, min(12.0, round((pc_risk - 30.0) * 0.16)))
+            if pc_risk >= 75:
+                reasons.append("ProxyCheck 风险分偏高 (%s)" % pc_risk)
+
+        ab_ex = ((results.get("abuseipdb") or {}).get("extra") or {}) if (results.get("abuseipdb") or {}).get("ok") else {}
+        ab_conf = ab_ex.get("confidenceScore")
+        if isinstance(ab_conf, (int, float)) and ab_conf > 0:
+            raw_score += min(22.0, round(ab_conf * 0.22))
+
+        scam_ex = ((results.get("scamalytics") or {}).get("extra") or {}) if (results.get("scamalytics") or {}).get("ok") else {}
+        scam_score = scam_ex.get("score")
+        if isinstance(scam_score, (int, float)) and scam_score >= 40:
+            raw_score += min(14.0, round((scam_score - 30.0) * 0.20))
+            if scam_score >= 75:
+                reasons.append("Scamalytics 欺诈分偏高 (%s)" % scam_score)
+
+        seg = ipok_ex.get("segment") or {}
+        flagged = seg.get("flagged")
+        total = seg.get("total")
+        if isinstance(flagged, (int, float)) and isinstance(total, (int, float)) and flagged > 0 and total > 0:
+            raw_score += min(14.0, max(3.0, round((flagged / total) * 45.0)))
+
+    if fields:
+        reg_cc = (fields.get("registeredCountry") or {}).get("value")
+        loc_cc = (fields.get("countryCode") or {}).get("value")
+        if not loc_cc:
+            c = (fields.get("country") or {}).get("value")
+            loc_cc = country_to_code(c) if c else None
+        if reg_cc and loc_cc and str(reg_cc).upper() != str(loc_cc).upper():
+            raw_score += 5.0
+
+    if radar and radar.get("ok"):
+        bot_pct = radar.get("botPercent")
+        human_pct = radar.get("humanPercent")
+        if isinstance(bot_pct, (int, float)):
+            if bot_pct >= 80:
+                raw_score += 5.0
+            elif bot_pct >= 55:
+                raw_score += 2.0
+        if isinstance(human_pct, (int, float)) and human_pct >= 75:
+            raw_score -= 5.0
+
+    score = max(0, min(100, int(round(raw_score))))
+    if hit("tor"):
+        score = max(score, 95)
+
+    band = (
+        "critical" if score >= 85
+        else "high" if score >= 60
+        else "medium" if score >= 35
+        else "low" if score > 0
+        else "clean"
+    )
 
     ok_sources = [n for n, m in sources_meta.items() if m["status"] == "ok"]
     if band == "clean":

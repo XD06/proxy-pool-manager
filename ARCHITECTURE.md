@@ -33,10 +33,10 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **`app/parser.py`**：订阅/文本 → sing-box outbound 列表。支持 Clash YAML（含 `http`/`socks5`）/ Base64 订阅 / 协议链接（含 `http://`/`https://`/`socks5://`/`socks5h://`/`socks4://`/`socks://`）及六种常见单行代理（`ip:port:user:pass` / `user:pass:ip:port` / `user:pass@ip:port` / `ip:port@user:pass` / `ip:port`）。坏行跳过 + warnings，订阅下载流式限长 32MB 并拦截重定向私有地址。
 - **`app/generator.py`**：纯函数，`AppState` → `sing-box.json` / `pool-router.json`。同时负责本地 `mixed` 端口、节点池 `18000+` 内部端口，以及 VPS 中转多协议入站（`vless`/`hysteria2`/`tuic`/`anytls`/`shadowsocks`/`vmess`/`trojan`）、`sing-box 1.14+` 共享 `certificate_providers`（`<1.14` 回退内联 `tls.acme`）、`selector`/`pool` 桥接与 HTTP/Pool 出口 `hijack-dns` + `udp:443 reject` 兼容规则。
 - **`app/engine.py` / `app/pool_router.py`**：唯一能 spawn/kill 子进程的模块。启动前必 `sing-box check`，启动后以 40ms 快速端口/控制口探测就绪。Windows 下通过 Win32 `CreateToolhelp32Snapshot` 零开销筛选 `sing-box.exe`/`pool-router.exe` PID 并对命令行做短时 TTL 缓存；复用环回 `httpx.AsyncClient` 连接；进程归属严格按命令行配置文件路径判定，禁止按二进制路径粗暴匹配。
-- **`app/tester.py` / `app/proxy_check.py`**：探测面。节点测速用临时引擎 + 动态空闲端口（不再固定 `19001`）；端口验证走已运行引擎；`proxycheck` 二进制做本地质量检测。测速与正式引擎禁止并发互踩（正式启动时测速运行中返回 409）。
+- **`app/tester.py` / `app/proxy_check.py`**：探测面。节点测速用临时引擎 + 动态空闲端口（不再固定 `19001`），出口 IP 提取采用 3 路并发竞速并优先复用已运行映射端口，单节点探测直接跳过子进程 preflight；端口验证走已运行引擎；`proxycheck` 二进制做本地质量检测。测速与正式引擎禁止并发互踩（正式启动时测速运行中返回 409）。
 - **`app/traffic.py`**：`traffic.db` 双路增量采样（运行中约 3 秒采样 `pool-router` 端口/节点池计数器 + `sing-box` Clash API `/connections` 追踪 VPS 链式中转与直连端口及短连接汇总），只存增量聚合，不存请求内容。超过 35 天的桶/事件由流量采样循环每小时清理。
 - **`app/geoip.py`**：出口 IP 地理缓存，失败 1 小时重试，后台信号量限流。过期条目由任务清理循环每小时淘汰，避免状态文件无限膨胀。
-- **`app/ip_intel.py` / `app/iprecon/`**：内置零第三方依赖的 `ip-recon/v2` 多源 IP 体检服务（或可选通过 `IP_RECON_URL` 连接外部实例），聚合 15 路权威/风控/Cloudflare Radar 数据并做 10 分钟 SQLite/LRU 缓存（`config/ip-recon-cache.db`），支持自动读取 `.env` / `config/ip-recon.env` 免费密钥并按 TCP 可达性智能回退直连或节点出口探测。
+- **`app/ip_intel.py` / `app/iprecon/`**：内置零第三方依赖的 `ip-recon/v2` 多源 IP 体检服务（或可选通过 `IP_RECON_URL` 连接外部实例），聚合 15 路权威/风控/Cloudflare Radar 数据并采用校准连续风控评分模型（0–100 综合投票+第三方分+C段/Radar上下文）与 6 小时 SQLite WAL + LRU 缓存（`config/ip-recon-cache.db`），启动时后台预热 Tor 出口表并支持 3 秒全局预算、`nocache` 刷新回写缓存、域名服务器回退解析与 `.env` 密钥自动加载。
 - **`app/store.py`**：`assignments.json` 原子落盘（tmp + replace），损坏自动备份（`assignments.json.bak-*`），加载失败永不丢弃内存中的可用状态。
 - **`app/models.py` / `app/schemas.py`**：数据模型与请求/Job 模型。金额式“禁止裸类型”类规则在此层收敛校验（端口范围、保留端口、tag 存在性）。
 - **`app/jobs.py`**：三类后台 Job（节点测速 / 端口验证 / 本地检测），带保留时长与上限，超时清理。
@@ -45,7 +45,7 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **`app/routes/auth.py`**：`admin_key`（`config/app.json` 或 `PPM_ADMIN_KEY`）为空即无鉴权；会话 8 小时 TTL，5 次失败锁定 60 秒。
 - **`app/relay.py` / `app/routes/relay.py`**：VPS 中转控制面与客户端导出（Reality/自签证书密钥生成、随机非常用高端口探测 `/api/relay/suggest-port`（受 `PPM_RELAY_PORT_RANGE` 约束，默认 `20000-59999`）、UFW 放行命令生成、敏感凭据脱敏、Clash API 热切换、删除路由/入口/节点后立即重载引擎并 `wait_for_ports_released` 等待 TCP/UDP 端口释放、批量 `inspect_tcp_ports`/`inspect_udp_ports` 检测与 `X-Forwarded-Proto` 识别、单节点完整 Clash Meta YAML + `clash://install-config` 扫码导出 `/api/relay/routes/{id}/export`，以及支持 `?routes=` 多节点子集与 `?rule_mode=` 的 Token 订阅 `/api/relay/subscribe/{token}`）。
 - **前端（`templates/index.html` + `static/`，无构建）**：统一 54px 单行顶栏 + 4 Tab（`test` / `assign` / `dashboard` / `monitor`，`import` 已并入 `test`，`assign` 包含一键 VPS 链式中转向导），支持 Vitals Bento 5 预设主题色盘（跟随系统 / 浅色 / 纸张 / 深色 / 终端）与 `prefers-reduced-motion`。默认采用 `GET /api/bootstrap` 单请求加载、非活动 Tab 懒渲染、Clash 风格紧凑节点卡片网格（支持网格/列表切换与 `content-visibility: auto`）、500ms 测速流式就地 DOM 补丁、单帧合并滑块及乐观状态切换。`app.js` 引用的 DOM id / `data-tab` / `/api/*` 路径由 `tests/test_frontend_contract.py` 锁定，改 UI 必先跑它。
-- **Go（`proxycheck-api/`）**：`proxycheck`（质量检测）与 `pool-router`（公网入口：普通/加权轮询、排空、拨号失败跳过）。`Dockerfile` 用 `golang:1.22` 构建，`go.mod` 声明 `go 1.21`。
+- **Go（`proxycheck-api/`）**：`proxycheck`（质量检测）与 `pool-router`（公网入口：普通/加权轮询、排空、拨号失败跳过，转发使用 64KB `sync.Pool` 零分配缓冲与 `TCP_NODELAY`/KeepAlive 调优）。`Dockerfile` 用 `golang:1.22` 构建，`go.mod` 声明 `go 1.21`。
 - **`proxy-port-api/`**：独立 Node TS 辅助，仅 `scan` 脚本，非运行时依赖，不要把它的依赖并入 Python 运行时。
 
 依赖方向只允许：`Web → API →（parser/generator/engine/tester/traffic/store）→ 二进制/文件`。禁止反向：前端直读 `config/`、generator 启动进程、tester 写正式配置。

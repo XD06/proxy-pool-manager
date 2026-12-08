@@ -155,16 +155,22 @@ def current_ip_recon_settings() -> dict[str, Any]:
     url = str(os.environ.get("IP_RECON_URL") or os.environ.get("PPM_IP_RECON_URL") or config.get("ip_recon_url") or "").strip()
     api_key = str(os.environ.get("IP_RECON_API_KEY") or os.environ.get("PPM_IP_RECON_API_KEY") or config.get("ip_recon_api_key") or "").strip()
     proxy = str(os.environ.get("IP_RECON_PROXY") or os.environ.get("PPM_IP_RECON_PROXY") or config.get("ip_recon_proxy") or "").strip()
-    raw_budget = os.environ.get("IP_RECON_BUDGET") or os.environ.get("PPM_IP_RECON_BUDGET") or config.get("ip_recon_budget") or "5.5"
+    raw_budget = os.environ.get("IP_RECON_BUDGET") or os.environ.get("PPM_IP_RECON_BUDGET") or config.get("ip_recon_budget") or "3.0"
     try:
         budget = max(1.0, min(20.0, float(raw_budget)))
     except (TypeError, ValueError):
-        budget = 5.5
+        budget = 3.0
+    raw_ttl = os.environ.get("IP_RECON_CACHE_TTL") or os.environ.get("PPM_IP_RECON_CACHE_TTL") or config.get("ip_recon_cache_ttl") or "21600"
+    try:
+        cache_ttl = max(60, min(604_800, int(raw_ttl)))
+    except (TypeError, ValueError):
+        cache_ttl = 21600
     return {
         "url": url,
         "api_key": api_key,
         "proxy": proxy,
         "budget": budget,
+        "cache_ttl": cache_ttl,
     }
 
 
