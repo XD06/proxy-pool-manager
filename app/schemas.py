@@ -104,6 +104,15 @@ class LocalProxyCheckStartRequest(BaseModel):
     concurrency: int = 3
 
 
+class IpReconNodeRequest(BaseModel):
+    node_tag: str = Field(min_length=1)
+    force_probe: bool = False
+    fast: bool = False
+    nocache: bool = False
+    fallback_server: bool = True
+    tz: str | None = None
+
+
 class GeoIpConfig(BaseModel):
     enabled: bool = True
     cache_ttl_hours: int = 168

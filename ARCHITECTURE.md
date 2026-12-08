@@ -36,6 +36,7 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **`app/tester.py` / `app/proxy_check.py`**：探测面。节点测速用临时引擎 + 动态空闲端口（不再固定 `19001`）；端口验证走已运行引擎；`proxycheck` 二进制做本地质量检测。测速与正式引擎禁止并发互踩（正式启动时测速运行中返回 409）。
 - **`app/traffic.py`**：`traffic.db` 双路增量采样（运行中约 3 秒采样 `pool-router` 端口/节点池计数器 + `sing-box` Clash API `/connections` 追踪 VPS 链式中转与直连端口及短连接汇总），只存增量聚合，不存请求内容。超过 35 天的桶/事件由流量采样循环每小时清理。
 - **`app/geoip.py`**：出口 IP 地理缓存，失败 1 小时重试，后台信号量限流。过期条目由任务清理循环每小时淘汰，避免状态文件无限膨胀。
+- **`app/ip_intel.py` / `app/iprecon/`**：内置零第三方依赖的 `ip-recon/v2` 多源 IP 体检服务（或可选通过 `IP_RECON_URL` 连接外部实例），聚合 15 路权威/风控/Cloudflare Radar 数据并做 10 分钟 SQLite/LRU 缓存（`config/ip-recon-cache.db`），支持自动读取 `.env` / `config/ip-recon.env` 免费密钥并按 TCP 可达性智能回退直连或节点出口探测。
 - **`app/store.py`**：`assignments.json` 原子落盘（tmp + replace），损坏自动备份（`assignments.json.bak-*`），加载失败永不丢弃内存中的可用状态。
 - **`app/models.py` / `app/schemas.py`**：数据模型与请求/Job 模型。金额式“禁止裸类型”类规则在此层收敛校验（端口范围、保留端口、tag 存在性）。
 - **`app/jobs.py`**：三类后台 Job（节点测速 / 端口验证 / 本地检测），带保留时长与上限，超时清理。
@@ -72,6 +73,7 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 
 - sing-box releases（`SagerNet/sing-box`，默认 `1.14.8`）：引擎 + `check` 校验 + Clash API（`experimental.clash_api`）。
 - GeoIP 五源：`geojs → ipwho → freeipapi → ipinfo → ip-api`，失败项 1 小时后重试。
+- IP 深度体检（`app/iprecon/`）：免 Key 直连源（ip-api / ipwho.is / ipinfo / rdap / ripestat / ipok / tor-exitlist / dnsbl 等）与可选 `.env` 免费 Key 源（proxycheck / ipapi.is / ipregistry / abuseipdb / scamalytics / ip2location / Cloudflare Radar）。
 - 出口/验证目标：`ipv4.webshare.io` / `api.ipify.org` / `google/gstatic generate_204` / `cloudflare trace`，均可被自定义 URL 替代（单 URL 模式不混入默认目标）。
 - 部署：`Dockerfile`（`python:3.12-slim` + Go 构建 + sing-box 下载）与 `docker-compose.yml`（控制台 `127.0.0.1:9100`，代理段 `8001-8300` 按需公开，反代示例见 `docs/operation.md`）。
 

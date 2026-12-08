@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 import json
 import os
 
@@ -19,6 +20,7 @@ SING_BOX_TEST_CONFIG_PATH = CONFIG_DIR / "sing-box-test.json"
 SING_BOX_LOG_PATH = CONFIG_DIR / "sing-box.log"
 POOL_ROUTER_CONFIG_PATH = CONFIG_DIR / "pool-router.json"
 TRAFFIC_DB_PATH = CONFIG_DIR / "traffic.db"
+IP_RECON_CACHE_DB_PATH = CONFIG_DIR / "ip-recon-cache.db"
 RELAY_ACME_DIR = CONFIG_DIR / "acme"
 
 def _load_app_config() -> dict:
@@ -145,6 +147,25 @@ def current_relay_port_range() -> tuple[int, int]:
         except ValueError:
             pass
     return 20000, 59999
+
+
+def current_ip_recon_settings() -> dict[str, Any]:
+    """Read optional ip-recon integration configuration (`env > config/app.json > defaults`)."""
+    config = _load_app_config()
+    url = str(os.environ.get("IP_RECON_URL") or os.environ.get("PPM_IP_RECON_URL") or config.get("ip_recon_url") or "").strip()
+    api_key = str(os.environ.get("IP_RECON_API_KEY") or os.environ.get("PPM_IP_RECON_API_KEY") or config.get("ip_recon_api_key") or "").strip()
+    proxy = str(os.environ.get("IP_RECON_PROXY") or os.environ.get("PPM_IP_RECON_PROXY") or config.get("ip_recon_proxy") or "").strip()
+    raw_budget = os.environ.get("IP_RECON_BUDGET") or os.environ.get("PPM_IP_RECON_BUDGET") or config.get("ip_recon_budget") or "5.5"
+    try:
+        budget = max(1.0, min(20.0, float(raw_budget)))
+    except (TypeError, ValueError):
+        budget = 5.5
+    return {
+        "url": url,
+        "api_key": api_key,
+        "proxy": proxy,
+        "budget": budget,
+    }
 
 
 def current_performance_settings() -> PerformanceSettings:

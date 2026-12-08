@@ -326,7 +326,7 @@ function nodeHealthCellHtml(node) {
 }
 
 function nodeEgressCellHtml(node) {
-  return `<span class="mono">${escapeHtml(node.latency?.exit_ip || "-")}</span>${geoChipHtml(geoContextForNode(node))}`;
+  return `<div class="port-egress-stack"><span class="mono">${escapeHtml(node.latency?.exit_ip || "-")}</span>${geoChipHtml(geoContextForNode(node))}<button type="button" class="node-list-ip-btn" data-ip-recon-node="${escapeHtml(node.tag)}" title="查询该节点出口 IP 深度体检 (ip-recon)">IP 体检</button></div>`;
 }
 
 function nodeTargetResultCellHtml(node) {
@@ -369,6 +369,7 @@ function nodeCardHtml(node) {
         <span class="mono server-address" title="${escapeHtml(serverPort)}">${escapeHtml(serverPort)}</span>
         <span class="node-card-region node-target-result" data-node-slot="region" title="${escapeHtml(targetResponseText(node.latency))}">${escapeHtml(region)}</span>
         ${nodeLatencyCompactHtml(node)}
+        <button type="button" class="node-card-ip-btn" data-ip-recon-node="${escapeHtml(node.tag)}" title="IP 深度体检（多源风控 / 纯净度 / 人机流量 / 解锁评分）">IP</button>
         <button type="button" class="node-card-test-btn" data-test-single-node="${escapeHtml(node.tag)}" title="仅测速此节点">测速</button>
       </div>
     </article>`;
@@ -1067,126 +1068,171 @@ function syncAssignSelectionControl() {
 }
 
 let _portsTableHtml = "";
+let runRuntimeKind = "all";
+let runRuntimeSearch = "";
 
 function renderPortsTable() {
   const entries = sortedPortEntries();
-  if (!entries.length) {
+  const hasPorts = entries.length > 0;
+  const hasRelays = relayRoutes.length > 0;
+  if (!hasPorts && !hasRelays) {
     _portsTableHtml = "";
-    if (relayRoutes.length) {
-      $("portsTable").innerHTML = `
-        <table class="ports-data-table">
-          <thead>
-            <tr>
-              <th>中转端口与名称</th>
-              <th>协议</th>
-              <th>出口去向</th>
-              <th>最近验真</th>
-              <th class="ports-col-actions">操作</th>
-            </tr>
-          </thead>
-          <tbody>${relayRoutes.map((route) => {
-            const live = relayCheckResults[route.id];
-            const badge = !route.enabled
-              ? '<span class="badge idle">已停用</span>'
-              : live
-                ? (live.alive ? `<span class="badge ok">${Number(live.delay || 0)}ms · ${escapeHtml(live.exit_ip || "-")}</span>` : `<span class="badge bad" title="${escapeHtml(live.error || "失败")}">失败</span>`)
-                : '<span class="badge idle">未验真</span>';
-            const pubPort = route.public_port || route.listener_port || "-";
-            return `
-            <tr>
-              <td data-label="中转端口">
-                <div class="port-main-cell">
-                  <button type="button" class="port-pill mono" data-copy="${escapeHtml(route.share_uri || "")}" data-copy-label="分享链接" title="点击复制分享链接">:${escapeHtml(String(pubPort))}</button>
-                  <div class="port-node-meta"><div class="port-node-name" title="${escapeHtml(route.name)}">${escapeHtml(route.name)}</div></div>
-                </div>
-              </td>
-              <td data-label="协议">${protocolChip(route.listener_protocol || "-")}</td>
-              <td data-label="出口去向">${escapeHtml(route.target_summary)}</td>
-              <td data-label="最近验真">${badge}</td>
-              <td data-label="操作" class="ports-col-actions">
-                <div class="port-btn-group">
-                  <button type="button" data-relay-dash-check="${escapeHtml(route.id)}">验真</button>
-                  <button type="button" data-copy="${escapeHtml(route.share_uri || "")}" data-copy-label="${escapeHtml(route.name)}">复制链接</button>
-                  <button type="button" data-go-relay="1">管理中转</button>
-                </div>
-              </td>
-            </tr>`;
-          }).join("")}</tbody>
-        </table>`;
-      return;
-    }
     $("portsTable").innerHTML = `<div class="empty"><strong>还没有运行中的本地端口或链式中转</strong><span>到「中转与端口」选择节点映射端口，或一键新建 VPS 链式中转。</span><div class="actions" style="justify-content:center;margin-top:10px"><button type="button" class="primary" data-go-relay="1">去配置链式中转</button><button type="button" data-go-local="1">去分配本地端口</button></div></div>`;
     return;
   }
+
+  if (runRuntimeKind === "relay" && !hasRelays && hasPorts) runRuntimeKind = "all";
+  if (runRuntimeKind === "local" && !hasPorts && hasRelays) runRuntimeKind = "all";
+
+  const query = runRuntimeSearch.trim().toLowerCase();
+  const filteredRelays = hasRelays
+    ? relayRoutes.filter((route) => {
+      if (!query) return true;
+      const pubPort = route.public_port || route.listener_port || "";
+      return `${pubPort} ${route.name || ""} ${route.listener_protocol || ""} ${route.target_summary || ""}`.toLowerCase().includes(query);
+    })
+    : [];
+  const filteredPorts = hasPorts
+    ? entries.filter(([port, item]) => {
+      if (!query) return true;
+      const ipValue = item.exit_ip || item.latency?.exit_ip || localProxyCheckResults[String(port)]?.exit_ip || "";
+      return `${port} ${item.node_name || ""} ${item.node_tag || ""} ${item.type || ""} ${ipValue}`.toLowerCase().includes(query);
+    })
+    : [];
+
+  const showRelaySection = hasRelays && (runRuntimeKind === "all" || runRuntimeKind === "relay");
+  const showLocalSection = hasPorts && (runRuntimeKind === "all" || runRuntimeKind === "local");
+
+  const relayCardsHtml = filteredRelays.map((route) => {
+    const live = relayCheckResults[route.id];
+    const pubPort = route.public_port || route.listener_port || "-";
+    const statusHtml = !route.enabled
+      ? '<span class="badge idle">已停用</span>'
+      : live
+        ? (live.alive
+          ? `<span class="latency-pill ${latencyClass({ alive: true, delay: live.delay })}">${Number(live.delay || 0)}ms</span>`
+          : `<span class="badge bad" title="${escapeHtml(live.error || "失败")}">失败</span>`)
+        : '<span class="badge idle">未验真</span>';
+    const exitText = live?.alive && live.exit_ip
+      ? `出口 ${escapeHtml(live.exit_ip)} · ${escapeHtml(route.target_summary || "-")}`
+      : `出口去向 · ${escapeHtml(route.target_summary || "-")}`;
+    return `
+      <article class="run-card is-relay">
+        <div class="run-card-top">
+          <button type="button" class="port-pill relay mono" data-copy="${escapeHtml(route.share_uri || "")}" data-copy-label="分享链接" title="点击复制分享链接">:${escapeHtml(String(pubPort))}</button>
+          <span class="run-kind-pill relay">中转</span>
+          ${protocolChip(route.listener_protocol || "-")}
+          ${statusHtml}
+        </div>
+        <div class="run-card-name" title="${escapeHtml(route.name)}">${escapeHtml(route.name)}</div>
+        <div class="run-card-meta">
+          <div class="run-card-sub" title="${escapeHtml(exitText)}">${exitText}</div>
+        </div>
+        <div class="run-card-foot">
+          <div class="port-btn-group">
+            <button type="button" data-relay-dash-check="${escapeHtml(route.id)}">验真</button>
+            <button type="button" data-relay-dash-export="${escapeHtml(route.id)}">二维码</button>
+            <button type="button" data-copy="${escapeHtml(route.share_uri || "")}" data-copy-label="${escapeHtml(route.name)}">复制链接</button>
+          </div>
+          <div class="port-btn-group">
+            <button type="button" data-go-relay="1">管理</button>
+          </div>
+        </div>
+      </article>`;
+  }).join("");
+
+  const portCardsHtml = filteredPorts.map(([port, item]) => {
+    const authority = proxyAuthority(port);
+    const httpProxy = `http://${authority}/`;
+    const socksProxy = `socks5://${authority}`;
+    const curlCommand = `curl --proxy "http://${authority}/" https://ipv4.webshare.io`;
+    const nodeLabel = item.node_name || item.node_tag || "-";
+    const ipValue = item.exit_ip || item.latency?.exit_ip || localProxyCheckResults[String(port)]?.exit_ip || "-";
+    const healthHtml = validatingPorts.has(String(port))
+      ? '<span class="badge testing">验证中</span>'
+      : latencyBarHtml(item.latency);
+    const checkHtml = localProxyPortSummary(port) || "";
+    return `
+      <article class="run-card is-local">
+        <div class="run-card-top">
+          <button type="button" class="port-pill mono" data-copy="${escapeHtml(httpProxy)}" data-copy-label="HTTP 代理" title="点击复制 HTTP 代理：${escapeHtml(httpProxy)}">:${port}</button>
+          <span class="run-kind-pill local">本地</span>
+          ${protocolChip(item.type || "-")}
+          ${healthHtml}
+        </div>
+        <div class="run-card-name" title="${escapeHtml(nodeLabel)}">${escapeHtml(nodeLabel)}</div>
+        <div class="run-card-meta">
+          <div class="run-card-meta-row">
+            <span class="mono copyable port-ip-text" id="ip-${port}" data-copy="${escapeHtml(ipValue)}" data-copy-label="出口 IP">${escapeHtml(ipValue)}</span>
+            <span id="geo-${port}" class="port-geo-line">${geoChipHtml(geoContextForPort(port, item))}</span>
+          </div>
+          ${checkHtml ? `<div class="run-card-meta-row">${checkHtml}</div>` : ""}
+        </div>
+        <div class="run-card-foot">
+          <div class="port-btn-group">
+            <button type="button" class="copy-command" data-copy="${escapeHtml(curlCommand)}" data-copy-label="curl 命令" title="${escapeHtml(curlCommand)}" aria-label="复制端口 ${port} 的 curl 验证命令">复制 curl</button>
+            <button type="button" class="copy-command" data-copy="${escapeHtml(socksProxy)}" data-copy-label="标准 SOCKS5" title="复制 SOCKS5 代理 ${escapeHtml(socksProxy)}" aria-label="复制端口 ${port} 的 SOCKS5 代理">SOCKS</button>
+          </div>
+          <div class="port-btn-group">
+            <button type="button" data-validate-port="${port}" title="验证端口 ${port}">验证</button>
+            <button type="button" data-ip-port="${port}" title="查询端口 ${port} 出口 IP" aria-label="查询端口 ${port} 出口 IP">出口</button>
+            <button type="button" class="btn-del-ghost" data-remove-port="${port}" title="移除端口 ${port} 映射" aria-label="移除端口 ${port} 映射">移除</button>
+          </div>
+        </div>
+      </article>`;
+  }).join("");
+
+  const totalCount = relayRoutes.length + entries.length;
   const html = `
-    <table class="ports-data-table">
-      <thead>
-        <tr>
-          <th>端口与节点</th>
-          <th>连通与延迟</th>
-          <th>出口与地区</th>
-          <th>AI / 质量</th>
-          <th>代理复制</th>
-          <th class="ports-col-actions">操作</th>
-        </tr>
-      </thead>
-      <tbody>${entries.map(([port, item]) => {
-        const authority = proxyAuthority(port);
-        const httpProxy = `http://${authority}/`;
-        const socksProxy = `socks5://${authority}`;
-        const curlCommand = `curl --proxy "http://${authority}/" https://ipv4.webshare.io`;
-        const nodeLabel = item.node_name || item.node_tag || "-";
-        const respPreview = item.latency ? targetResponsePreview(item.latency) : "";
-        const respHtml = respPreview && respPreview !== "-"
-          ? `<span class="port-resp-tag mono" title="${escapeHtml(targetResponseText(item.latency))}">${escapeHtml(respPreview)}</span>`
-          : "";
-        const ipValue = item.exit_ip || item.latency?.exit_ip || localProxyCheckResults[String(port)]?.exit_ip || "-";
-        const healthHtml = validatingPorts.has(String(port))
-          ? '<span class="badge testing">验证中</span>'
-          : `${statusBadge(item.latency)}${latencyBarHtml(item.latency)}`;
-        return `
-        <tr>
-          <td data-label="端口与节点">
-            <div class="port-main-cell">
-              <button type="button" class="port-pill mono" data-copy="${escapeHtml(httpProxy)}" data-copy-label="HTTP 代理" title="点击复制 HTTP 代理：${escapeHtml(httpProxy)}">:${port}</button>
-              <div class="port-node-meta">
-                <div class="port-node-name" title="${escapeHtml(nodeLabel)}">${escapeHtml(nodeLabel)}</div>
-                <div class="port-node-sub">${protocolChip(item.type || "-")}${respHtml}</div>
-              </div>
-            </div>
-          </td>
-          <td data-label="连通与延迟"><div class="port-health-stack">${healthHtml}</div></td>
-          <td data-label="出口与地区">
-            <div class="port-egress-stack">
-              <span class="mono copyable port-ip-text" id="ip-${port}" data-copy="${escapeHtml(ipValue)}" data-copy-label="出口 IP">${escapeHtml(ipValue)}</span>
-              <span id="geo-${port}" class="port-geo-line">${geoChipHtml(geoContextForPort(port, item))}</span>
-            </div>
-          </td>
-          <td data-label="AI / 质量">${localProxyPortSummary(port) || '<span class="muted">未检测</span>'}</td>
-          <td data-label="代理复制">
-            <div class="port-btn-group">
-              <button type="button" class="copy-command" data-copy="${escapeHtml(curlCommand)}" data-copy-label="curl 命令" title="${escapeHtml(curlCommand)}" aria-label="复制端口 ${port} 的 curl 验证命令">复制 curl</button>
-              <button type="button" class="copy-command" data-copy="${escapeHtml(socksProxy)}" data-copy-label="标准 SOCKS5" title="复制 SOCKS5 代理 ${escapeHtml(socksProxy)}" aria-label="复制端口 ${port} 的 SOCKS5 代理">SOCKS</button>
-            </div>
-          </td>
-          <td data-label="操作" class="ports-col-actions">
-            <div class="port-btn-group">
-              <button type="button" data-validate-port="${port}" title="验证端口 ${port}">验证</button>
-              <button type="button" data-ip-port="${port}" title="查询端口 ${port} 出口 IP" aria-label="查询端口 ${port} 出口 IP">出口</button>
-              <button type="button" class="btn-del-ghost" data-remove-port="${port}" title="移除端口 ${port} 映射" aria-label="移除端口 ${port} 映射">移除</button>
-            </div>
-          </td>
-        </tr>`;
-      }).join("")}</tbody>
-    </table>`;
-  // Skip identical re-renders: polling redraws this table up to ~1x/sec and
-  // rebuilding the DOM would eat in-flight clicks and hover states.
+    <div class="run-ports-toolbar">
+      <div class="run-filter-pills" role="group" aria-label="运行条目筛选">
+        <button type="button" class="run-filter-pill ${runRuntimeKind === "all" ? "active" : ""}" data-run-kind="all">全部 (${totalCount})</button>
+        ${hasRelays ? `<button type="button" class="run-filter-pill ${runRuntimeKind === "relay" ? "active" : ""}" data-run-kind="relay">链式中转 (${relayRoutes.length})</button>` : ""}
+        ${hasPorts ? `<button type="button" class="run-filter-pill ${runRuntimeKind === "local" ? "active" : ""}" data-run-kind="local">本地端口 (${entries.length})</button>` : ""}
+      </div>
+      <label class="inline-field"><span class="sr-only">筛选运行条目</span><input type="search" class="run-search-input" data-run-search value="${escapeHtml(runRuntimeSearch)}" placeholder="筛选端口 / 名称 / IP"></label>
+    </div>
+    ${showRelaySection ? `
+      <section class="run-section-block">
+        <header class="run-section-title">
+          <strong><span class="run-kind-pill relay">VPS 中转</span> 链式中转入口 (${filteredRelays.length})</strong>
+          <button type="button" data-go-relay="1">前往管理中转</button>
+        </header>
+        ${filteredRelays.length ? `<div class="run-bento-grid">${relayCardsHtml}</div>` : `<div class="empty"><strong>没有匹配的链式中转</strong><span>更换筛选关键字后再试。</span></div>`}
+      </section>
+    ` : ""}
+    ${showLocalSection ? `
+      <section class="run-section-block">
+        <header class="run-section-title">
+          <strong><span class="run-kind-pill local">本地映射</span> 固定 SOCKS5 / HTTP 端口 (${filteredPorts.length})</strong>
+          <button type="button" data-go-local="1">前往调整映射</button>
+        </header>
+        ${filteredPorts.length ? `<div class="run-bento-grid">${portCardsHtml}</div>` : `<div class="empty"><strong>没有匹配的本地端口</strong><span>更换筛选关键字后再试。</span></div>`}
+      </section>
+    ` : ""}`;
+
+  // Skip identical re-renders when search input is focused or DOM matches
   if (html !== _portsTableHtml) {
+    const searchActive = document.activeElement?.matches?.("[data-run-search]");
     _portsTableHtml = html;
     $("portsTable").innerHTML = html;
+    if (searchActive) {
+      const box = $("portsTable").querySelector("[data-run-search]");
+      if (box) {
+        box.focus();
+        box.setSelectionRange(box.value.length, box.value.length);
+      }
+    }
   }
   renderValidationResults();
 }
+
+$("portsTable").addEventListener("input", (event) => {
+  const input = event.target.closest("[data-run-search]");
+  if (!input) return;
+  runRuntimeSearch = input.value;
+  renderPortsTable();
+});
 
 // Event delegation for ports table — avoids re-attaching listeners on every render
 $("portsTable").addEventListener("click", async (event) => {
@@ -1223,6 +1269,24 @@ $("portsTable").addEventListener("click", async (event) => {
     await removePortMapping(button.dataset.removePort);
   } else if (button.dataset.copy) {
     copyText(button.dataset.copy, button.dataset.copyLabel || "内容", button);
+  } else if (button.dataset.runKind) {
+    runRuntimeKind = button.dataset.runKind;
+    renderPortsTable();
+  } else if (button.dataset.relayDashExport) {
+    const id = button.dataset.relayDashExport;
+    runTask("生成节点二维码与配置", async () => {
+      const data = await request(`/api/relay/routes/${encodeURIComponent(id)}/export`);
+      _routeExportState = {
+        routeId: id,
+        data,
+        tab: "uri",
+        ruleMode: data.rule_mode || "cn_direct",
+        qrMode: "install",
+      };
+      openRelayModal(`客户端导出 · ${data.route_name || id}`, "");
+      renderRouteExportModalBody();
+      return "节点导出详情已打开";
+    });
   } else if (button.dataset.relayDashCheck) {
     const routeId = button.dataset.relayDashCheck;
     runTask("端到端验真", async () => {
@@ -1737,6 +1801,8 @@ function trafficEntityLabel(type) {
   return "节点";
 }
 
+let trafficIdleExpanded = false;
+
 function renderTrafficTable(items = []) {
   const target = $("trafficTable");
   if (!target) return;
@@ -1750,14 +1816,16 @@ function renderTrafficTable(items = []) {
   const idleItems = [];
   filtered.forEach((item) => {
     const total = Number(item.download || 0) + Number(item.upload || 0);
-    if (total > 0 || Number(item.active || 0) > 0) activeItems.push(item);
+    const act = statusSnapshot.running ? Number(item.active || 0) : 0;
+    if (total > 0 || act > 0) activeItems.push(item);
     else idleItems.push(item);
   });
   activeItems.sort((a, b) => (Number(b.download || 0) + Number(b.upload || 0)) - (Number(a.download || 0) + Number(a.upload || 0)));
-  const combined = [...activeItems, ...idleItems];
-  const visible = combined.slice(0, trafficDisplayLimit);
-  const visibleActive = visible.filter((item) => activeItems.includes(item));
-  const visibleIdle = visible.filter((item) => idleItems.includes(item));
+
+  const visibleActive = activeItems.slice(0, trafficDisplayLimit);
+  const idlePreviewLimit = search ? idleItems.length : (activeItems.length > 0 ? 0 : 6);
+  const showAllIdle = trafficIdleExpanded || idleItems.length <= idlePreviewLimit;
+  const visibleIdle = showAllIdle ? idleItems : idleItems.slice(0, idlePreviewLimit);
   const maxTotal = Math.max(1, ...visibleActive.map((item) => Number(item.download || 0) + Number(item.upload || 0)));
 
   const displayParts = (item) => {
@@ -1807,13 +1875,21 @@ function renderTrafficTable(items = []) {
         </button>`;
     }).join("")}</div>` : "";
 
-  const idleHtml = visibleIdle.length ? `
+  const hiddenIdleCount = Math.max(0, idleItems.length - visibleIdle.length);
+  const idleToggleBtn = (!search && idleItems.length > idlePreviewLimit)
+    ? `<button type="button" class="traffic-idle-toggle" data-traffic-idle-toggle>${showAllIdle ? "收起空闲" : (activeItems.length > 0 ? `查看空闲 (${idleItems.length})` : `展开全部 (${idleItems.length})`)}</button>`
+    : "";
+
+  const idleHtml = idleItems.length ? `
     <div class="traffic-idle-section">
       <header class="traffic-idle-head">
         <strong>${visibleActive.length ? `空闲${trafficEntityLabel(trafficEntityType)} (${idleItems.length})` : `暂无流量记录 (${idleItems.length})`}</strong>
-        <span class="muted">点击任意卡片查看明细</span>
+        <div class="traffic-idle-actions">
+          ${visibleIdle.length ? `<span class="muted">${hiddenIdleCount ? `已折叠 ${hiddenIdleCount} 项 · ` : ""}点击查看明细</span>` : ""}
+          ${idleToggleBtn}
+        </div>
       </header>
-      <div class="traffic-idle-grid">${visibleIdle.map((item) => {
+      ${visibleIdle.length ? `<div class="traffic-idle-grid">${visibleIdle.map((item) => {
         const { id, badge, title, hasDistinctName, showBadge } = displayParts(item);
         const selected = _selectedTrafficId === id ? " is-selected" : "";
         return `
@@ -1824,11 +1900,11 @@ function renderTrafficTable(items = []) {
             </div>
             <div class="idle-chip-sub mono">${showBadge && hasDistinctName ? `${escapeHtml(badge)} · ` : ""}${escapeHtml(formatCompactTime(item.last_activity))}</div>
           </button>`;
-      }).join("")}</div>
+      }).join("")}</div>` : ""}
     </div>` : "";
 
-  const moreHtml = combined.length > trafficDisplayLimit
-    ? `<div class="traffic-table-more"><span>显示前 ${trafficDisplayLimit} / ${combined.length} 条</span><button type="button" data-traffic-show-more>展开全部</button></div>`
+  const moreHtml = activeItems.length > trafficDisplayLimit
+    ? `<div class="traffic-table-more"><span>活跃条目显示前 ${trafficDisplayLimit} / ${activeItems.length} 条</span><button type="button" data-traffic-show-more>展开全部</button></div>`
     : "";
 
   target.innerHTML = `${activeHtml}${idleHtml}${moreHtml}`;
@@ -2693,6 +2769,7 @@ document.querySelectorAll(".traffic-range").forEach((button) => {
 document.querySelectorAll(".traffic-entity").forEach((button) => {
   button.addEventListener("click", async () => {
     trafficEntityType = button.dataset.entity;
+    trafficIdleExpanded = false;
     document.querySelectorAll(".traffic-entity").forEach((item) => item.classList.toggle("active", item === button));
     requestAnimationFrame(syncSlidingIndicators);
     await refreshTraffic();
@@ -2710,6 +2787,10 @@ $("trafficSearch").addEventListener("input", () => {
 $("trafficTable").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-traffic-detail]");
   if (button) openTrafficDetail(button.dataset.trafficDetail);
+  if (event.target.closest("[data-traffic-idle-toggle]")) {
+    trafficIdleExpanded = !trafficIdleExpanded;
+    renderTrafficTable(trafficEntities);
+  }
   if (event.target.closest("[data-traffic-show-more]")) {
     trafficDisplayLimit = 500;
     renderTrafficTable(trafficEntities);
@@ -3068,6 +3149,20 @@ $("nodeNextStepBar").addEventListener("click", (event) => {
 
 $("testSelectedBtn").addEventListener("click", () => runNodeTest(false));
 
+$("nodeIpLookupBtn")?.addEventListener("click", () => {
+  const selected = selectedNodeTags();
+  if (selected.length === 1) {
+    openNodeIpRecon(selected[0]);
+    return;
+  }
+  const firstWithExit = nodes.find((item) => item.latency?.exit_ip);
+  if (firstWithExit) {
+    openNodeIpRecon(firstWithExit.tag);
+    return;
+  }
+  openManualIpRecon("1.1.1.1");
+});
+
 $("testWorkspaceBtn").addEventListener("click", () => {
   const tags = workspaceNodeTags();
   if (!tags.length) {
@@ -3241,6 +3336,11 @@ $("nodeGroupList").addEventListener("click", (event) => {
 });
 
 $("nodeTable").addEventListener("click", (event) => {
+  const ipReconBtn = event.target.closest("[data-ip-recon-node]");
+  if (ipReconBtn) {
+    openNodeIpRecon(ipReconBtn.dataset.ipReconNode);
+    return;
+  }
   const singleTestBtn = event.target.closest("[data-test-single-node]");
   if (singleTestBtn) {
     return runNodeTest(false, [singleTestBtn.dataset.testSingleNode]);
@@ -4348,7 +4448,7 @@ function openRouteForm(route = null) {
   syncRouteFormVisibility();
 }
 
-function openRelayModal(title, bodyHtml, { initialFocusSelector = "" } = {}) {
+function openRelayModal(title, bodyHtml, { initialFocusSelector = "", wide = false } = {}) {
   const modal = $("relayModal");
   if (_activeConfirmResolver) {
     const resolve = _activeConfirmResolver;
@@ -4359,6 +4459,7 @@ function openRelayModal(title, bodyHtml, { initialFocusSelector = "" } = {}) {
   if (wasHidden && document.activeElement instanceof HTMLElement && !modal.contains(document.activeElement)) {
     _lastModalTrigger = document.activeElement;
   }
+  modal.querySelector(".relay-modal-card")?.classList.toggle("is-wide", Boolean(wide));
   $("relayModalTitle").textContent = title;
   $("relayModalBody").innerHTML = bodyHtml;
   modal.classList.remove("hidden");
@@ -4379,7 +4480,11 @@ function closeRelayModal() {
     _activeConfirmResolver = null;
     resolve(false);
   }
+  _ipReconState = null;
+  _subModalState = null;
+  _routeExportState = null;
   $("relayModal").classList.add("hidden");
+  $("relayModal").querySelector(".relay-modal-card")?.classList.remove("is-wide");
   $("relayModalBody").innerHTML = "";
   document.body.classList.remove("modal-open");
   const appShell = document.querySelector(".app-shell");
@@ -4545,6 +4650,526 @@ async function openRelayWizard(preset = "vless") {
 
 let _subModalState = null;
 let _routeExportState = null;
+let _ipReconState = null;
+let _ipReconShowAllScenes = false;
+
+function browserTimezoneName() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+}
+
+function ipReconBandMeta(band) {
+  const key = String(band || "unknown").toLowerCase();
+  if (key === "clean") return { label: "极纯净", cls: "ok", tone: "ok", summary: "多源未检出明显代理或风险特征" };
+  if (key === "low") return { label: "低风险", cls: "ok", tone: "ok", summary: "风险迹象较低，接近常规网络出口" };
+  if (key === "medium") return { label: "中风险", cls: "warn", tone: "warn", summary: "存在部分疑点特征，部分敏感业务可能受限" };
+  if (key === "high") return { label: "高风险", cls: "bad", tone: "bad", summary: "风险特征明显，代理或机房出口容易触发风控" };
+  if (key === "critical") return { label: "极高危", cls: "bad", tone: "bad", summary: "高危出口节点（Tor/高危滥用），建议更换" };
+  return { label: "源覆盖不足", cls: "muted", tone: "muted", summary: "部分上游源未能完成检测，请重查确认" };
+}
+
+function ipReconTypeLabel(type) {
+  const map = {
+    residential: { label: "住宅家宽", cls: "ok" },
+    hosting: { label: "机房 IDC", cls: "violet" },
+    business: { label: "商业宽带", cls: "info" },
+    mobile: { label: "移动网络", cls: "ok" },
+    education: { label: "教育科研", cls: "info" },
+    government: { label: "政府机构", cls: "info" },
+  };
+  return map[String(type || "").toLowerCase()] || { label: type ? String(type) : "类型未知", cls: "" };
+}
+
+function ipReconScenarioLabel(key) {
+  const labels = {
+    tiktok: "TikTok",
+    ecommerce: "跨境电商",
+    social: "社媒矩阵",
+    ai: "AI 工具",
+    netflix: "Netflix",
+    paypal: "PayPal",
+    stripe: "Stripe",
+    prolific: "Prolific 问卷",
+    steam: "Steam",
+    google: "Google",
+    telegram: "Telegram",
+  };
+  return labels[String(key || "").toLowerCase()] || key || "-";
+}
+
+function ipReconFieldVal(report, name) {
+  const field = report?.fields?.[name];
+  if (field && typeof field === "object") return field.value;
+  if (report?.location && name in report.location) return report.location[name];
+  if (report?.network && name in report.network) return report.network[name];
+  return null;
+}
+
+function renderIpReconLoading(title, subtitle) {
+  openRelayModal(title, `
+    <div class="iprecon-shell">
+      <div class="iprecon-banner">
+        <strong>${escapeHtml(subtitle)}</strong>
+        <span class="badge testing">多源探测中…</span>
+      </div>
+      <div class="skeleton-grid">
+        <div class="skeleton-line"></div>
+        <div class="skeleton-line"></div>
+        <div class="skeleton-line"></div>
+      </div>
+    </div>
+  `, { wide: true });
+}
+
+function renderIpReconModalBody(payload, { resetScenes = true } = {}) {
+  if (resetScenes) _ipReconShowAllScenes = false;
+  _ipReconState = payload;
+  const r = payload?.recon || {};
+  const verdict = r.verdict || {};
+  const score = Number.isFinite(Number(verdict.score)) ? Math.max(0, Math.min(100, Number(verdict.score))) : 0;
+  const bandMeta = ipReconBandMeta(verdict.riskBand);
+  const ipTypeRaw = r.classification?.value || r.network?.type || "";
+  const typeMeta = ipReconTypeLabel(ipTypeRaw);
+  const targetIp = payload?.target_ip || r.query?.ip || r.ip || "-";
+  const ipVer = targetIp.includes(":") ? "IPv6" : "IPv4";
+
+  const sourceBannerMap = {
+    cached_exit: { text: "测速缓存出口", cls: "ok" },
+    probed_exit: { text: "实时拨测出口", cls: "ok" },
+    server_fallback: { text: `接入 IP 回退（${payload.probe_error || "超时"}）`, cls: "warn" },
+    manual: { text: "手动指定查询", cls: "" },
+  };
+  const srcMeta = sourceBannerMap[payload?.target_source] || { text: "IP 体检", cls: "" };
+
+  const cc = ipReconFieldVal(r, "countryCode") || r.location?.country || "";
+  const country = ipReconFieldVal(r, "country") || cc || "-";
+  const region = ipReconFieldVal(r, "region") || "";
+  const city = ipReconFieldVal(r, "city") || "";
+  const tz = ipReconFieldVal(r, "timezone") || "-";
+  const lat = ipReconFieldVal(r, "lat");
+  const lon = ipReconFieldVal(r, "lon");
+  const asn = ipReconFieldVal(r, "asn") || r.network?.asn || "-";
+  const asnName = ipReconFieldVal(r, "asnName") || r.network?.asnName || "";
+  const isp = ipReconFieldVal(r, "ispName") || ipReconFieldVal(r, "isp") || r.network?.isp || "-";
+  const regName = ipReconFieldVal(r, "registeredName") || "";
+  const reverse = ipReconFieldVal(r, "reverse") || r.network?.reverse || "-";
+  const regCc = ipReconFieldVal(r, "registeredCountry") || r.network?.registeredCountry || r.insights?.purity?.registeredCountry || "";
+
+  const ins = r.insights || {};
+  const pur = ins.purity || {};
+  const isBroadcast = pur.isBroadcast;
+  const broadcastPill = isBroadcast === true
+    ? `<span class="iprecon-pill warn">广播 IP${regCc && cc ? `（${escapeHtml(regCc)} → ${escapeHtml(cc)}）` : ""}</span>`
+    : isBroadcast === false
+      ? `<span class="iprecon-pill ok">原生 IP${regCc ? `（${escapeHtml(regCc)}）` : ""}</span>`
+      : regCc
+        ? `<span class="iprecon-pill">登记国 ${escapeHtml(regCc)}</span>`
+        : "";
+
+  const cons = r.consistency || {};
+  const tzChip = cons.timezoneMatches === true
+    ? `<span class="iprecon-pill ok">时区一致</span>`
+    : cons.timezoneMatches === false
+      ? `<span class="iprecon-pill warn" title="${escapeHtml(cons.note || "")}">与当前浏览器时区不同</span>`
+      : "";
+
+  const rs = ins.riskScores || {};
+  const extraScoreBits = [
+    rs.proxycheck ? `ProxyCheck ${rs.proxycheck.score}${rs.proxycheck.type ? ` (${rs.proxycheck.type})` : ""}` : null,
+    rs.abuseipdb ? `AbuseIPDB ${rs.abuseipdb.confidenceScore} (${rs.abuseipdb.totalReports || 0}次举报)` : null,
+    rs.scamalytics ? `Scamalytics ${rs.scamalytics.score}` : null,
+    rs.ippure ? `IPPure ${rs.ippure.fraudScore}` : null,
+  ].filter(Boolean);
+
+  const cb = pur.cBlock;
+  const bl = pur.blocklist;
+  const at = ins.asnTraffic;
+  const hasRadar = at && at.humanPercent !== null && at.humanPercent !== undefined;
+  const cov = r.coverage || {};
+  const cacheHit = r.cache?.hit;
+  const okCount = cov.sourcesOk || verdict.okSourceCount || 0;
+  const selCount = cov.sourcesSelected || 15;
+  const confLabel = okCount >= 11 ? "置信度 高" : okCount >= 6 ? "置信度 中" : "置信度 低";
+  const confCls = okCount >= 11 ? "ok" : okCount >= 6 ? "warn" : "muted";
+
+  const secObj = r.security || {};
+  const renderVoteTile = ([key, label]) => {
+    const entry = secObj[key] || r.risks?.[key] || {};
+    const state = entry.state || (entry.coverage === "none" ? "unknown" : "no_signal");
+    const positives = entry.positives ? entry.positives.map((p) => p.source) : (entry.by || []);
+    const negatives = entry.negatives || [];
+    const posCount = positives.length;
+    const totalVotes = posCount + negatives.length;
+    let tileCls = "";
+    let resCls = "ok";
+    let resText = "未命中";
+    if (state === "confirmed" || state === "likely" || state === "suspect") {
+      tileCls = state === "confirmed" ? "hit-bad" : "hit-warn";
+      resCls = state === "confirmed" ? "bad" : "warn";
+      resText = totalVotes > 1 ? `${posCount}/${totalVotes} 命中` : "已命中";
+    } else if (state === "negative") {
+      resCls = "ok";
+      resText = "权威排除";
+    } else if (state === "unknown") {
+      resCls = "muted";
+      resText = "未覆盖";
+    }
+    const tip = positives.length ? `命中源: ${positives.join(", ")}` : (negatives.length ? `否定源: ${negatives.join(", ")}` : "本次未见异常信号");
+    return `
+      <div class="iprecon-vote-tile ${tileCls}" title="${escapeHtml(tip)}">
+        <strong>${escapeHtml(label)}</strong>
+        <span class="iprecon-vote-res ${resCls}">${escapeHtml(resText)}</span>
+      </div>`;
+  };
+
+  const anonGroup = [
+    ["proxy", "代理 Proxy"],
+    ["vpn", "VPN"],
+    ["tor", "Tor 出口"],
+    ["residentialProxy", "住宅代理"],
+    ["relay", "隐私中继"],
+  ].map(renderVoteTile).join("");
+
+  const infraGroup = [
+    ["datacenter", "机房 / 服务器"],
+    ["abuser", "滥用记录"],
+  ].map(renderVoteTile).join("");
+
+  const sourcesObj = r.sources || {};
+  const abuserPositives = new Set((secObj.abuser?.positives || []).map((p) => p.source));
+  const blChips = [];
+  if (bl) {
+    if (bl.listed?.length) {
+      blChips.push(`<span class="iprecon-bl-chip hit">✕ DNSBL 命中 ${bl.listed.length} 项</span>`);
+    } else {
+      blChips.push(`<span class="iprecon-bl-chip">✓ DNSBL (${bl.checked}/${bl.total})</span>`);
+    }
+  }
+  if (sourcesObj.stopforumspam?.status === "ok") {
+    const hit = abuserPositives.has("stopforumspam");
+    blChips.push(`<span class="iprecon-bl-chip ${hit ? "hit" : ""}">${hit ? "✕" : "✓"} StopForumSpam</span>`);
+  }
+  if (sourcesObj["blocklist.de"]?.status === "ok") {
+    const hit = abuserPositives.has("blocklist.de");
+    blChips.push(`<span class="iprecon-bl-chip ${hit ? "hit" : ""}">${hit ? "✕" : "✓"} Blocklist.de</span>`);
+  }
+  if (sourcesObj["tor-exitlist"]?.status === "ok") {
+    const hit = secObj.tor?.state === "confirmed" || secObj.tor?.state === "likely";
+    blChips.push(`<span class="iprecon-bl-chip ${hit ? "hit" : ""}">${hit ? "✕" : "✓"} Tor ExitList</span>`);
+  }
+  if (rs.abuseipdb) {
+    const rep = Number(rs.abuseipdb.totalReports || 0);
+    blChips.push(`<span class="iprecon-bl-chip ${rep > 0 ? "hit" : ""}">${rep > 0 ? "✕" : "✓"} AbuseIPDB (${rep} 举报)</span>`);
+  }
+
+  const sceneOrder = ["tiktok", "ecommerce", "social", "ai", "netflix", "google", "paypal", "stripe", "steam", "prolific", "telegram"];
+  const rawScenarios = [...(ins.scenarios || [])].sort((a, b) => {
+    const ia = sceneOrder.indexOf(String(a.key || "").toLowerCase());
+    const ib = sceneOrder.indexOf(String(b.key || "").toLowerCase());
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+  const visibleScenarios = _ipReconShowAllScenes ? rawScenarios : rawScenarios.slice(0, 6);
+  const serviceBadges = [...(ins.services || []), ...(ins.media || [])];
+  const signals = r.signals || [];
+  const reasonItems = [
+    ...(verdict.reasons || []).map((txt) => ({ hit: true, text: txt })),
+    ...signals.map((sig) => ({ hit: true, text: sig.detail || sig.key })),
+  ];
+  const sourceEntries = Object.entries(sourcesObj).sort((a, b) => String(a[1]?.tier || "").localeCompare(String(b[1]?.tier || "")) || a[0].localeCompare(b[0]));
+
+  const locLine = [cc, country !== cc ? country : "", region, city].filter((x) => x && x !== "-").join(" · ") || "-";
+  const asnLine = asn && asn !== "-" ? `${asn}${asnName ? ` · ${asnName}` : ""}` : "-";
+  const coordLine = [tz !== "-" ? tz : "", lat !== null && lat !== undefined && lon !== null && lon !== undefined ? `${Number(lat).toFixed(3)}, ${Number(lon).toFixed(3)}` : ""].filter(Boolean).join(" · ");
+
+  $("relayModalBody").innerHTML = `
+    <div class="iprecon-shell">
+      <div class="iprecon-toolbar">
+        <form class="iprecon-search-form" data-iprecon-form>
+          <input type="text" name="ip" autocomplete="off" data-iprecon-input value="${escapeHtml(targetIp)}" placeholder="输入任意公网 IPv4 / IPv6">
+          <button type="submit" class="primary">查询此 IP</button>
+        </form>
+        <div class="iprecon-toolbar-actions">
+          ${payload?.node?.tag ? `<button type="button" data-iprecon-reprobe title="重新用临时引擎拨测该节点真实出口 IP 并查详情">重新探测出口</button>` : ""}
+          <button type="button" data-iprecon-refresh="full" title="跳过 10 分钟缓存强制深查全源">深度重查</button>
+          <button type="button" data-iprecon-refresh="fast" title="跳过慢尾源约 1 秒返回">极速重查</button>
+        </div>
+      </div>
+
+      <section class="iprecon-card iprecon-master-card">
+        <div class="iprecon-master-head">
+          <div class="iprecon-identity-left">
+            <span class="iprecon-proto-tag">${ipVer}</span>
+            <span class="iprecon-ip-title" data-modal-copy="${escapeHtml(targetIp)}" data-modal-label="出口 IP" title="点击复制 IP">${escapeHtml(targetIp)}</span>
+            <button type="button" class="iprecon-copy-btn" data-modal-copy="${escapeHtml(targetIp)}" data-modal-label="出口 IP">复制</button>
+            ${broadcastPill}
+            <span class="iprecon-pill ${typeMeta.cls}">${escapeHtml(typeMeta.label)}</span>
+          </div>
+          <div class="iprecon-identity-meta">
+            <span>${escapeHtml(srcMeta.text)}${payload?.node?.name ? ` · ${escapeHtml(payload.node.name)}` : ""}</span>
+            <span class="badge ${cacheHit ? "idle" : "ok"}">${cacheHit ? `缓存 ${r.cache?.ttlSeconds || 0}s` : `实时 ${okCount}/${selCount} 源`}</span>
+          </div>
+        </div>
+
+        <div class="iprecon-master-split">
+          <div class="iprecon-score-pane">
+            <div class="iprecon-card-head">
+              <strong>综合风控分（越低越纯净）</strong>
+              <span class="iprecon-pill ${confCls}">${confLabel} (${okCount}/${selCount})</span>
+            </div>
+
+            <div class="iprecon-score-hero">
+              <span class="iprecon-big-score ${bandMeta.tone}">${score}</span>
+              <div class="iprecon-score-summary">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span class="iprecon-pill ${bandMeta.cls}">${escapeHtml(bandMeta.label)}</span>
+                </div>
+                <span class="iprecon-score-desc">${escapeHtml(bandMeta.summary)}</span>
+              </div>
+            </div>
+
+            <div class="iprecon-ruler-wrap" title="当前综合风控分 ${score} / 100">
+              <div class="iprecon-ruler-track">
+                <span class="iprecon-ruler-pin" style="left:clamp(3%, ${score}%, 97%)"></span>
+              </div>
+              <div class="iprecon-ruler-ticks">
+                <span>0 极纯净</span>
+                <span>25 较低</span>
+                <span>50 中等</span>
+                <span>70 高危</span>
+                <span>100</span>
+              </div>
+            </div>
+
+            <ul class="iprecon-reasons">
+              ${reasonItems.length ? reasonItems.slice(0, 3).map((item) => `<li><span class="${item.hit ? "tone-bad" : "tone-ok"}">${item.hit ? "⊗" : "✓"}</span><span>${escapeHtml(item.text)}</span></li>`).join("") : `<li><span class="tone-ok">✓</span><span>本次多源核验未命中高风险代理/滥用标记</span></li>`}
+            </ul>
+
+            <div class="iprecon-stat-strip">
+              <div class="iprecon-stat-cell">
+                <span>IPOK 风险分</span>
+                <strong title="${escapeHtml(rs.ipok?.band || "")}">${rs.ipok ? `${rs.ipok.score} / 100` : "未检出"}</strong>
+              </div>
+              <div class="iprecon-stat-cell">
+                <span>共享人数</span>
+                <strong>${escapeHtml(pur.sharedUsers || "未检出")}</strong>
+              </div>
+              <div class="iprecon-stat-cell">
+                <span>C 段 (/24) 污染</span>
+                <strong>${cb ? `${cb.flagged ?? 0} / ${cb.total ?? 256}` : "未检出"}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="iprecon-spec-pane">
+            <div class="iprecon-spec-row">
+              <span class="iprecon-spec-label">地理位置</span>
+              <div class="iprecon-spec-val">
+                <span>${escapeHtml(locLine)}</span>
+                ${tzChip}
+              </div>
+            </div>
+            <div class="iprecon-spec-row">
+              <span class="iprecon-spec-label">ASN 自治域</span>
+              <div class="iprecon-spec-val mono">${escapeHtml(asnLine)}</div>
+            </div>
+            <div class="iprecon-spec-row">
+              <span class="iprecon-spec-label">运营商 / 企业</span>
+              <div class="iprecon-spec-val">
+                <span>${escapeHtml(isp)}${regName && regName !== isp ? ` · ${escapeHtml(regName)}` : ""}</span>
+              </div>
+            </div>
+            <div class="iprecon-spec-row">
+              <span class="iprecon-spec-label">反向域名 PTR</span>
+              <div class="iprecon-spec-val mono">${escapeHtml(reverse)}</div>
+            </div>
+            <div class="iprecon-spec-row">
+              <span class="iprecon-spec-label">人机流量比</span>
+              <div class="iprecon-spec-val">
+                ${hasRadar ? `
+                  <div class="iprecon-radar-split">
+                    <div class="iprecon-radar-bar">
+                      <span class="iprecon-radar-human" style="width:${Math.max(4, Number(at.humanPercent))}%">${Number(at.humanPercent) >= 18 ? `真人 ${Number(at.humanPercent).toFixed(1)}%` : ""}</span>
+                      <span class="iprecon-radar-bot" style="width:${Math.max(4, Number(at.botPercent || 0))}%">${Number(at.botPercent || 0) >= 18 ? `脚本 ${Number(at.botPercent || 0).toFixed(1)}%` : ""}</span>
+                    </div>
+                    <div class="iprecon-radar-meta">
+                      <span class="tone-emerald">真人 Human ${Number(at.humanPercent).toFixed(1)}%</span>
+                      <span class="tone-bad">脚本 Bot ${Number(at.botPercent || 0).toFixed(1)}%</span>
+                    </div>
+                  </div>
+                ` : `<span class="muted">暂无 Cloudflare Radar 7 日流量分布数据</span>`}
+              </div>
+            </div>
+            ${(coordLine || extraScoreBits.length) ? `
+              <div class="iprecon-spec-row">
+                <span class="iprecon-spec-label">时区与辅源分</span>
+                <div class="iprecon-spec-val mono" style="font-size:12px">
+                  <span>${escapeHtml([coordLine, ...extraScoreBits].filter(Boolean).join(" · "))}</span>
+                </div>
+              </div>
+            ` : ""}
+          </div>
+        </div>
+      </section>
+
+      ${(rawScenarios.length || serviceBadges.length) ? `
+        <section class="iprecon-card">
+          <div class="iprecon-card-head">
+            <div>
+              <strong>场景适配</strong>
+              <small style="margin-left:8px">按已知风险估算适配度，非平台实测</small>
+            </div>
+            ${rawScenarios.length > 6 ? `<button type="button" class="iprecon-scene-toggle" data-iprecon-toggle-scenes>${_ipReconShowAllScenes ? "收起至 6 项" : `展开全部 (${rawScenarios.length})`}</button>` : ""}
+          </div>
+          ${visibleScenarios.length ? `
+            <div class="iprecon-scene-grid">
+              ${visibleScenarios.map((sc) => {
+                const stars = Math.max(0, Math.min(5, Number(sc.stars || 0)));
+                const pct = Math.round((stars / 5) * 100);
+                const rScene = 14;
+                const cScene = 2 * Math.PI * rScene;
+                const dashScene = ((pct / 100) * cScene).toFixed(1);
+                const isOk = sc.verdict === "ok";
+                const isTry = sc.verdict === "try";
+                const stroke = isOk ? "var(--cat-emerald)" : isTry ? "var(--warn)" : "var(--bad)";
+                const verdictText = isOk ? "推荐" : isTry ? "一般" : (stars <= 1 ? "不推荐" : "较差");
+                const txtCls = isOk ? "tone-ok" : isTry ? "tone-warn" : "tone-bad";
+                return `
+                  <div class="iprecon-scene-card">
+                    <span class="iprecon-scene-title">${escapeHtml(ipReconScenarioLabel(sc.key))}</span>
+                    <div class="iprecon-scene-body">
+                      <svg viewBox="0 0 38 38" class="iprecon-scene-ring" aria-label="${escapeHtml(ipReconScenarioLabel(sc.key))} ${pct}分">
+                        <circle cx="19" cy="19" r="${rScene}" fill="none" stroke="var(--line-strong)" stroke-width="4"/>
+                        <circle cx="19" cy="19" r="${rScene}" fill="none" stroke="${stroke}" stroke-width="4" stroke-linecap="round" stroke-dasharray="${dashScene} ${cScene.toFixed(1)}" transform="rotate(-90 19 19)"/>
+                        <text x="19" y="23" text-anchor="middle" class="iprecon-scene-num">${pct}</text>
+                      </svg>
+                      <div class="iprecon-scene-verdict">
+                        <b class="${txtCls}">${verdictText}</b>
+                        <small>${stars}/5 ★</small>
+                      </div>
+                    </div>
+                  </div>`;
+              }).join("")}
+            </div>
+          ` : ""}
+          ${serviceBadges.length ? `
+            <div class="iprecon-media-row">
+              <small class="muted" style="font-size:12px">AI / 流媒体预估：</small>
+              ${serviceBadges.map((sv) => {
+                const st = String(sv.status || "");
+                const ok = /ok|unlock|allow/i.test(st);
+                const bad = /restrict|block|deny/i.test(st);
+                const icon = ok ? "✓" : bad ? "✕" : "•";
+                const cls = ok ? "ok" : bad ? "bad" : "";
+                return `<span class="iprecon-pill ${cls}">${icon} ${escapeHtml(sv.name || sv.key)}</span>`;
+              }).join("")}
+            </div>
+          ` : ""}
+        </section>
+      ` : ""}
+
+      <section class="iprecon-card">
+        <div class="iprecon-card-head">
+          <strong>风险检测</strong>
+          <small>多源投票 · 命中数 / 有效来源数</small>
+        </div>
+        <div class="iprecon-risk-groups">
+          <div class="iprecon-risk-group">
+            <span class="iprecon-risk-group-title">匿名性</span>
+            <div class="iprecon-vote-grid">${anonGroup}</div>
+          </div>
+          <div class="iprecon-risk-group">
+            <span class="iprecon-risk-group-title">滥用与基础设施</span>
+            <div class="iprecon-vote-grid">${infraGroup}</div>
+          </div>
+        </div>
+        ${blChips.length ? `
+          <div class="iprecon-bl-strip">
+            <small class="muted" style="font-size:12px;margin-right:4px">黑名单检查</small>
+            ${blChips.join("")}
+          </div>
+        ` : ""}
+      </section>
+
+      <details class="iprecon-details">
+        <summary>上游 15 源探测耗时与字段冲突明细（${okCount} 成功 / ${selCount} 选择 · 字段冲突 ${cov.fieldsConflict || 0} 处）</summary>
+        <div class="iprecon-sources-grid">
+          ${sourceEntries.map(([srcName, meta]) => {
+            const ok = meta?.status === "ok";
+            return `
+              <div class="iprecon-source-chip" title="${escapeHtml(meta?.error || meta?.note || "")}">
+                <span><b>${escapeHtml(srcName)}</b> <small class="muted">${escapeHtml(meta?.tier || "")}</small></span>
+                <span class="mono ${ok ? "tone-ok" : "tone-warn"}">${ok ? `${meta?.latencyMs ?? 0}ms` : "降级/跳过"}</span>
+              </div>`;
+          }).join("")}
+        </div>
+      </details>
+    </div>
+  `;
+}
+
+async function openNodeIpRecon(nodeTag, { forceProbe = false, fast = false, nocache = false } = {}) {
+  const node = nodes.find((item) => item.tag === nodeTag) || nodePageItems.find((item) => item.tag === nodeTag);
+  const title = `IP 节点深度体检 · ${node?.name || nodeTag}`;
+  renderIpReconLoading(title, node?.latency?.exit_ip ? `正在体检出口 IP ${node.latency.exit_ip}` : `正在拨测节点「${node?.name || nodeTag}」出口 IP 并体检…`);
+  try {
+    const res = await request("/api/ip-recon/node", {
+      method: "POST",
+      body: JSON.stringify({
+        node_tag: nodeTag,
+        force_probe: forceProbe,
+        fast,
+        nocache,
+        fallback_server: true,
+        tz: browserTimezoneName() || null,
+      }),
+    });
+    if (res.probed_latency) {
+      updateNodeLatency(nodeTag, res.probed_latency);
+      patchNodeElement(nodeTag);
+    }
+    if ($("relayModal")?.classList.contains("hidden")) return;
+    renderIpReconModalBody(res);
+  } catch (error) {
+    if ($("relayModal")?.classList.contains("hidden")) return;
+    $("relayModalBody").innerHTML = `
+      <div class="iprecon-shell">
+        <div class="iprecon-banner warn"><strong>IP 体检失败：${escapeHtml(error.message)}</strong></div>
+        <form class="iprecon-search-form" data-iprecon-form>
+          <input type="text" name="ip" autocomplete="off" data-iprecon-input placeholder="可在此直接输入公网 IPv4 / IPv6 手动体检">
+          <button type="submit" class="primary">查询 IP</button>
+        </form>
+      </div>`;
+  }
+}
+
+async function openManualIpRecon(ip, { fast = false, nocache = false } = {}) {
+  const clean = String(ip || "").trim();
+  if (!clean) return;
+  renderIpReconLoading(`IP 深度体检 · ${clean}`, `正在体检 ${clean}`);
+  try {
+    const params = new URLSearchParams({ ip: clean });
+    if (fast) params.set("fast", "1");
+    if (nocache) params.set("nocache", "1");
+    const tz = browserTimezoneName();
+    if (tz) params.set("tz", tz);
+    const res = await request(`/api/ip-recon/lookup?${params.toString()}`);
+    if ($("relayModal")?.classList.contains("hidden")) return;
+    renderIpReconModalBody(res);
+  } catch (error) {
+    if ($("relayModal")?.classList.contains("hidden")) return;
+    $("relayModalBody").innerHTML = `
+      <div class="iprecon-shell">
+        <div class="iprecon-banner warn"><strong>查询失败：${escapeHtml(error.message)}</strong></div>
+        <form class="iprecon-search-form" data-iprecon-form>
+          <input type="text" name="ip" autocomplete="off" data-iprecon-input value="${escapeHtml(clean)}" placeholder="输入公网 IPv4 / IPv6">
+          <button type="submit" class="primary">重试</button>
+        </form>
+      </div>`;
+  }
+}
 
 function downloadTextFile(filename, content, mimeType = "text/plain;charset=utf-8") {
   const blob = new Blob([content], { type: mimeType });
@@ -4837,6 +5462,14 @@ function renderRouteExportModalBody() {
 }
 
 $("relayModalCloseBtn").addEventListener("click", closeRelayModal);
+$("relayModal").addEventListener("submit", (event) => {
+  const form = event.target.closest("[data-iprecon-form]");
+  if (!form) return;
+  event.preventDefault();
+  const input = form.querySelector("[data-iprecon-input]");
+  const ip = input?.value.trim();
+  if (ip) openManualIpRecon(ip);
+});
 $("relayModal").addEventListener("change", (event) => {
   const routeCheck = event.target.closest("[data-sub-route]");
   if (routeCheck && _subModalState) {
@@ -4948,6 +5581,25 @@ $("relayModal").addEventListener("click", (event) => {
       renderSubscriptionModalBody(info, { resetSelection: false });
       return "订阅链接已重置，旧地址已失效";
     });
+    return;
+  }
+  const reconRefresh = event.target.closest("[data-iprecon-refresh]")?.dataset.ipreconRefresh;
+  if (reconRefresh && _ipReconState) {
+    const fast = reconRefresh === "fast";
+    if (_ipReconState.node?.tag && _ipReconState.target_source !== "manual") {
+      openNodeIpRecon(_ipReconState.node.tag, { forceProbe: false, fast, nocache: true });
+    } else if (_ipReconState.target_ip) {
+      openManualIpRecon(_ipReconState.target_ip, { fast, nocache: true });
+    }
+    return;
+  }
+  if (event.target.closest("[data-iprecon-reprobe]") && _ipReconState?.node?.tag) {
+    openNodeIpRecon(_ipReconState.node.tag, { forceProbe: true, fast: false, nocache: true });
+    return;
+  }
+  if (event.target.closest("[data-iprecon-toggle-scenes]") && _ipReconState) {
+    _ipReconShowAllScenes = !_ipReconShowAllScenes;
+    renderIpReconModalBody(_ipReconState, { resetScenes: false });
   }
 });
 

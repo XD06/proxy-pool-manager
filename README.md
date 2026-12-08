@@ -238,7 +238,7 @@ curl.exe --proxy "http://127.0.0.1:8001/" https://ipv4.webshare.io/
 ```text
 main.py               # 入口：create_app() + uvicorn（默认 127.0.0.1:9000）
 app/                  # FastAPI 管理面（见 ARCHITECTURE.md 各模块职责）
-config/               # app.json / assignments.json / sing-box.json / traffic.db（凭据与生成文件，不提交）
+config/               # app.json / assignments.json / sing-box.json / traffic.db / ip-recon-cache.db（不提交）
 bin/                  # sing-box 各平台二进制（不提交，见 .gitignore）
 static/ templates/    # 无构建前端（4 Tab：monitor / test / assign / dashboard）
 proxycheck-api/       # Go：proxycheck + pool-router
@@ -273,6 +273,9 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `POST` | `/api/relay/apply` | 预检配置并应用重载 VPS 中转引擎 |
 | `GET` | `/api/relay/routes/{id}/export` | 生成单节点分享 URI、`clash://` 扫码链接、完整 Clash Meta YAML 与 sing-box JSON |
 | `GET` | `/api/relay/subscribe/{token}` | 免后台 Cookie 的 Token 鉴权客户端订阅（支持 `?routes=` 多节点过滤与 `?rule_mode=cn_direct\|global_proxy`） |
+| `GET` | `/api/ip-recon/status` | IP 深度体检服务状态（运行模式 / 已配源脱敏列表 / 代理可达性与缓存条目） |
+| `GET` | `/api/ip-recon/lookup` | 对指定公网 IPv4/IPv6 执行多源风控、纯净度、C 段、DNSBL 与流媒体/AI 解锁体检 |
+| `POST` | `/api/ip-recon/node` | 查询指定节点出口 IP（优先最近缓存，缺失/强制时临时引擎拨测或回退服务器 IP）深度体检 |
 
 ## 测试
 

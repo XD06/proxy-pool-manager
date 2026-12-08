@@ -14,6 +14,7 @@ def isolate_runtime_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(api_module, "SING_BOX_TEST_CONFIG_PATH", tmp_path / "sing-box-test.json")
     monkeypatch.setattr(api_module, "APP_CONFIG_PATH", tmp_path / "app.json")
     monkeypatch.setattr(api_module, "TRAFFIC_DB_PATH", tmp_path / "traffic.db")
+    monkeypatch.setattr(api_module, "IP_RECON_CACHE_DB_PATH", tmp_path / "ip-recon-cache.db")
     monkeypatch.setattr(api_module, "POOL_ROUTER_CONFIG_PATH", tmp_path / "pool-router.json")
     # Never let tests touch real processes: the router binary exists on dev
     # machines, and orphan cleanup filters by config path via taskkill.

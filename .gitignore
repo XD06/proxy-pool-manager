@@ -24,6 +24,9 @@ bin/*
 
 # Environment
 .env
+.env.*
+!.env.example
+config/*.env
 
 # Local-only: never commit
 AGENTS.md

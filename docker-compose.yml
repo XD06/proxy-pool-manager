@@ -7,6 +7,9 @@ services:
     image: proxy-pool-manager:latest
     container_name: proxy-pool-manager
     restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
     environment:
       PPM_HOST: "0.0.0.0"
       PPM_PORT: "9100"

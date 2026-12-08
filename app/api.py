@@ -55,6 +55,8 @@ from .models import (
 )
 from .pool_router import PoolRouterError, PoolRouterManager
 from .traffic import TrafficStore
+from .ip_intel import IpIntelService
+from .iprecon import is_private_ip, validate_ip
 from .parser import import_nodes
 from .schemas import (
     AssignRequest,
@@ -62,6 +64,7 @@ from .schemas import (
     DeleteNodesRequest,
     GeoIpConfig,
     ImportRequest,
+    IpReconNodeRequest,
     LocalProxyCheckJob,
     LocalProxyCheckRequest,
     LocalProxyCheckStartRequest,
@@ -93,6 +96,7 @@ from .proxy_check import check_proxy_quality
 from .settings import (
     APP_CONFIG_PATH,
     ASSET_VERSION,
+    IP_RECON_CACHE_DB_PATH,
     PORT,
     ROOT_DIR,
     SING_BOX_CONFIG_PATH,
@@ -126,6 +130,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     engine_manager = engine or EngineManager(SING_BOX_CONFIG_PATH)
     pool_router = PoolRouterManager(POOL_ROUTER_CONFIG_PATH)
     traffic_store = TrafficStore(TRAFFIC_DB_PATH)
+    ip_intel_service = IpIntelService(lambda: IP_RECON_CACHE_DB_PATH)
     performance = current_performance_settings()
     test_mgr = JobManager()
     test_jobs = test_mgr.jobs
@@ -246,6 +251,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 logger.exception("Failed to stop pool router on shutdown")
             if clash_api_client is not None and not clash_api_client.is_closed:
                 await clash_api_client.aclose()
+            await ip_intel_service.close()
             await flush_save()
 
     # No default docs routes: the auth middleware only guards /api/*, so /docs
@@ -2581,6 +2587,131 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 if active_test_job["id"] == job_id:
                     active_test_job["id"] = None
                 canceled_test_jobs.discard(job_id)
+
+    @app.get("/api/ip-recon/status")
+    async def ip_recon_status():
+        return await asyncio.to_thread(ip_intel_service.status_payload)
+
+    @app.get("/api/ip-recon/lookup")
+    async def ip_recon_lookup(
+        ip: str,
+        request: Request,
+        fast: bool = False,
+        nocache: bool = False,
+        tz: str | None = None,
+    ):
+        try:
+            report = await ip_intel_service.lookup_ip(
+                ip,
+                fast=fast,
+                nocache=nocache,
+                client_timezone=tz,
+                client_language=request.headers.get("accept-language"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(status_code=502, detail=f"ip-recon upstream HTTP {exc.response.status_code}") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"ip-recon query failed: {exc}") from exc
+        status = await asyncio.to_thread(ip_intel_service.status_payload)
+        return {
+            "ok": True,
+            "target_ip": report.get("ip") or ip.strip(),
+            "target_source": "manual",
+            "probe_error": None,
+            "keys_configured": status.get("keys_configured") or [],
+            "recon": report,
+        }
+
+    @app.post("/api/ip-recon/node")
+    async def ip_recon_for_node(payload: IpReconNodeRequest, request: Request):
+        node = next((item for item in app_state.nodes if item.tag == payload.node_tag), None)
+        if not node:
+            raise HTTPException(status_code=404, detail="Node not found")
+
+        target_ip: str | None = None
+        target_source = "cached_exit"
+        probe_error: str | None = None
+        probed_latency: dict | None = None
+
+        cached = app_state.latency_cache.get(node.tag)
+        if not payload.force_probe and cached and cached.exit_ip and not is_private_ip(cached.exit_ip):
+            target_ip = cached.exit_ip
+            target_source = "cached_exit"
+            attach_geoip_to_result(cached)
+            probed_latency = cached.model_dump()
+        else:
+            if not test_job_lock.locked():
+                async with test_job_lock:
+                    try:
+                        tested = await test_nodes_with_temporary_engine(
+                            [node],
+                            include_exit_ip=True,
+                            concurrency=1,
+                            batch_size=1,
+                        )
+                        result = tested.get(node.tag)
+                        if result:
+                            attach_geoip_to_result(result)
+                            app_state.latency_cache[node.tag] = result
+                            probed_latency = result.model_dump()
+                            schedule_geoip_lookup(result.exit_ip)
+                            save_later()
+                            if result.exit_ip and not is_private_ip(result.exit_ip):
+                                target_ip = result.exit_ip
+                                target_source = "probed_exit"
+                            else:
+                                probe_error = result.error or "节点未能获取到有效公网出口 IP"
+                    except EngineError as exc:
+                        probe_error = str(exc)
+            else:
+                probe_error = "正在运行批量测速，暂不能临时探测节点出口"
+
+            if target_ip is None and payload.fallback_server and node.server:
+                try:
+                    cand = validate_ip(node.server)
+                    if not is_private_ip(cand):
+                        target_ip = cand
+                        target_source = "server_fallback"
+                except ValueError:
+                    pass
+
+        if target_ip is None:
+            raise HTTPException(status_code=400, detail=probe_error or "无法解析该节点的公网出口 IP，请先测速或检查节点连通性")
+
+        try:
+            report = await ip_intel_service.lookup_ip(
+                target_ip,
+                fast=payload.fast,
+                nocache=payload.nocache,
+                client_timezone=payload.tz,
+                client_language=request.headers.get("accept-language"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(status_code=502, detail=f"ip-recon upstream HTTP {exc.response.status_code}") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"ip-recon query failed: {exc}") from exc
+
+        status = await asyncio.to_thread(ip_intel_service.status_payload)
+        return {
+            "ok": True,
+            "node": {
+                "tag": node.tag,
+                "name": node.name,
+                "type": node.type,
+                "server": node.server,
+                "server_port": node.server_port,
+            },
+            "target_ip": target_ip,
+            "target_source": target_source,
+            "probe_error": probe_error,
+            "probed_latency": probed_latency,
+            "keys_configured": status.get("keys_configured") or [],
+            "recon": report,
+        }
 
     @app.post("/api/test-ports")
     async def test_ports(payload: PortTestRequest | None = None):

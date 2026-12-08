@@ -9,6 +9,11 @@ config/*.json
 config/*.log
 config/*.db
 config/*.tmp
+config/*.env
+.env
+.env.*
+AGENTS.md
+docs/archive
 tmp
 node_modules
 proxy-port-api/node_modules
