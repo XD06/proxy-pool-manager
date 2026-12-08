@@ -173,6 +173,9 @@ FIELD_POLICY = {
                                     "ipwho.is", "ipok"]},
     "registeredCountry": {"mode": "authority", "chain": ["rdap"]},
     "registeredName":    {"mode": "authority", "chain": ["rdap"]},
+    "rir":               {"mode": "authority", "chain": ["rdap", "ipapi.is"]},
+    "registrantCountryRaw": {"mode": "authority", "chain": ["rdap"]},
+    "asnCountry":        {"mode": "authority", "chain": ["ipapi.is"]},
     "reverse":           {"mode": "authority",
                           "chain": ["ip-api", "ipinfo", "ipapi.is", "proxycheck", "ipok"]},
 
@@ -548,22 +551,87 @@ def merge_ip_type(results):
             "note": "各源原始枚举见 rawValues（已归一化为 6 类）"}
 
 
-def detect_signals(fields, risks):
+ARIN_COUNTRIES = frozenset({
+    "US", "CA", "PR", "VI", "GU", "AS", "MP", "UM", "BM", "BS", "BB", "JM",
+    "KY", "VG", "TC", "AG", "AI", "DM", "GD", "KN", "LC", "MF", "PM", "VC",
+})
+
+
+def resolve_native_broadcast(fields, results=None, ippure=None):
+    """判定原生 vs 广播 IP，返回 `(is_broadcast, reg_cc, loc_cc)`。"""
+    fields = fields or {}
+    results = results or {}
+
+    def _fv(key: str):
+        entry = fields.get(key)
+        if isinstance(entry, dict):
+            return entry.get("value")
+        return entry
+
+    raw_loc = _fv("countryCode")
+    if not raw_loc:
+        c = _fv("country")
+        raw_loc = country_to_code(c) if c else None
+    loc_cc = str(raw_loc).strip().upper() if raw_loc else None
+
+    raw_reg = _fv("registeredCountry")
+    reg_cc = str(raw_reg).strip().upper() if raw_reg else None
+    if reg_cc and loc_cc:
+        return (reg_cc != loc_cc), reg_cc, loc_cc
+
+    ipok_ex = ((results.get("ipok") or {}).get("extra") or {}) if (results.get("ipok") or {}).get("ok") else {}
+    native_type = str(ipok_ex.get("nativeType") or "").strip().lower()
+    if native_type == "native":
+        return False, reg_cc or loc_cc, loc_cc
+    if native_type == "broadcast":
+        return True, reg_cc, loc_cc
+
+    if ippure and ippure.get("ok") and isinstance(ippure.get("isBroadcast"), bool):
+        return ippure["isBroadcast"], reg_cc, loc_cc
+
+    rir_val = _fv("rir")
+    if not rir_val:
+        rir_val = ((results.get("ipapi.is") or {}).get("extra") or {}).get("rir") or ((results.get("rdap") or {}).get("fields") or {}).get("rir")
+    rir = str(rir_val).strip().upper() if rir_val else None
+
+    asn_cc_val = _fv("asnCountry")
+    if not asn_cc_val:
+        asn_cc_val = ((results.get("ipapi.is") or {}).get("extra") or {}).get("asnCountry")
+    asn_cc = str(asn_cc_val).strip().upper() if asn_cc_val else None
+
+    reg_adr_raw = _fv("registrantCountryRaw") or ((results.get("rdap") or {}).get("fields") or {}).get("registrantCountryRaw")
+    reg_adr_cc = country_to_code(reg_adr_raw) if reg_adr_raw else None
+    if reg_adr_cc:
+        reg_adr_cc = str(reg_adr_cc).strip().upper()
+
+    if rir == "ARIN" and loc_cc and loc_cc not in ARIN_COUNTRIES:
+        return True, (asn_cc or "US"), loc_cc
+
+    if asn_cc and loc_cc:
+        return (asn_cc != loc_cc), asn_cc, loc_cc
+
+    if reg_adr_cc and loc_cc:
+        return (reg_adr_cc != loc_cc), reg_adr_cc, loc_cc
+
+    return None, (reg_cc or asn_cc or reg_adr_cc), loc_cc
+
+
+def detect_signals(fields, risks, results=None):
     """跨字段派生信号 —— 这些往往比任何单一分数更有判断价值。"""
     out = []
 
     reg = fields.get("registeredCountry") or {}
     loc = fields.get("countryCode") or {}
-    if reg.get("value") and loc.get("value"):
-        if str(reg["value"]).upper() != str(loc["value"]).upper():
-            out.append({
-                "key": "geo_mismatch",
-                "severity": "warn",
-                "detail": ("网段登记在 %s，但定位在 %s。常见于把网段广播到别国，"
-                           "平台通常会以定位国为准，但这是需要留意的信号。"
-                           % (reg["value"], loc["value"])),
-                "sources": sorted(set(reg.get("sources", []) + loc.get("sources", []))),
-            })
+    is_broadcast, eff_reg_cc, eff_loc_cc = resolve_native_broadcast(fields, results)
+    if is_broadcast is True and eff_loc_cc:
+        out.append({
+            "key": "geo_mismatch",
+            "severity": "warn",
+            "detail": ("网段登记在 %s，但定位在 %s。常见于把网段广播到别国，"
+                       "平台通常会以定位国为准，但这是需要留意的信号。"
+                       % (eff_reg_cc or "RIR", eff_loc_cc)),
+            "sources": sorted(set(reg.get("sources", []) + loc.get("sources", []))),
+        })
 
     if risks["datacenter"]["state"] in ("confirmed", "likely"):
         extra = [f for f in ("proxy", "vpn", "residentialProxy", "relay")
@@ -669,14 +737,9 @@ def compute_verdict(risks, signals, sources_meta, results=None, *, fields=None, 
         if isinstance(flagged, (int, float)) and isinstance(total, (int, float)) and flagged > 0 and total > 0:
             raw_score += min(14.0, max(3.0, round((flagged / total) * 45.0)))
 
-    if fields:
-        reg_cc = (fields.get("registeredCountry") or {}).get("value")
-        loc_cc = (fields.get("countryCode") or {}).get("value")
-        if not loc_cc:
-            c = (fields.get("country") or {}).get("value")
-            loc_cc = country_to_code(c) if c else None
-        if reg_cc and loc_cc and str(reg_cc).upper() != str(loc_cc).upper():
-            raw_score += 5.0
+    is_broadcast, _, _ = resolve_native_broadcast(fields, results)
+    if is_broadcast is True:
+        raw_score += 5.0
 
     if radar and radar.get("ok"):
         bot_pct = radar.get("botPercent")
@@ -729,14 +792,7 @@ def build_insights(results, fields, verdict, *, radar=None, ippure=None):
     pb = ipok_ex.get("purityBand") or {}
     su = ipok_ex.get("sharedUsers") or {}
 
-    reg_cc = (fields.get("registeredCountry") or {}).get("value")
-    loc_cc = (fields.get("countryCode") or {}).get("value")
-    if not loc_cc:
-        c = (fields.get("country") or {}).get("value")
-        loc_cc = country_to_code(c) if c else None
-    is_broadcast = None
-    if reg_cc and loc_cc:
-        is_broadcast = str(reg_cc).upper() != str(loc_cc).upper()
+    is_broadcast, reg_cc, loc_cc = resolve_native_broadcast(fields, results, ippure=ippure)
 
     return {
         "riskScores": {

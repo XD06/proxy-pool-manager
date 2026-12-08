@@ -277,6 +277,8 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `GET` | `/api/ip-recon/status` | IP 深度体检服务状态（运行模式 / 已配源脱敏列表 / 代理可达性与缓存条目） |
 | `GET` | `/api/ip-recon/lookup` | 对指定公网 IPv4/IPv6 执行多源风控、纯净度、C 段、DNSBL 与流媒体/AI 解锁体检 |
 | `POST` | `/api/ip-recon/node` | 查询指定节点出口 IP（优先最近缓存，缺失/强制时临时引擎拨测或回退服务器 IP）深度体检 |
+| `POST` | `/api/ip-recon/batch/start` | 批量后台体检节点出口 IP（自动按出口 IP 去重并持久化摘要，支持按 IP 质量排序 `GET /api/nodes?sort=ip_quality`） |
+| `GET` | `/api/ip-recon/batch/jobs/{job_id}` | 轮询批量 IP 体检任务进度与结果（另提供 `POST /api/ip-recon/batch/jobs/{job_id}/cancel` 取消任务） |
 
 ## 测试
 

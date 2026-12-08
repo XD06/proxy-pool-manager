@@ -8,6 +8,7 @@ let assignFilterTags = null;
 let validatingPorts = new Set();
 let nodeSearchQuery = "";
 let nodeStatusFilter = "all";
+let nodeSortMode = "quality";
 let _nodeTableFingerprint = "";
 let singBoxInfoLoaded = false;
 let localProxyCheckResults = {};
@@ -15,6 +16,7 @@ let localProxyCheckingPorts = new Set();
 let activeNodeTestJobId = null;
 let nodeTestProgress = null;
 let nodeTestRevision = 0;
+let activeBatchIpReconJobId = null;
 let activePortValidationJobId = null;
 let activeLocalProxyCheckJobId = null;
 let pools = [];
@@ -325,8 +327,40 @@ function nodeHealthCellHtml(node) {
   return `<div>${nodeStatusBadge(node)}</div>${latencyBarHtml(node.latency)}`;
 }
 
+function nodeIpIntelChipsHtml(node) {
+  const intel = node?.ip_intel;
+  if (!intel) return "";
+  const tag = escapeHtml(node.tag);
+  const score = Number.isFinite(Number(intel.score)) ? Number(intel.score) : 0;
+  const riskCls = score >= 60 ? "bad" : score >= 35 ? "warn" : "ok";
+  const typeMap = {
+    residential: { text: "家宽", cls: "ok" },
+    mobile: { text: "移动", cls: "ok" },
+    business: { text: "商宽", cls: "info" },
+    hosting: { text: "机房", cls: "violet" },
+    education: { text: "教育", cls: "info" },
+    government: { text: "政府", cls: "info" },
+  };
+  const typeInfo = typeMap[String(intel.ip_type || "").toLowerCase()] || null;
+  const chips = [
+    `<span class="node-intel-chip ${riskCls}" data-ip-recon-node="${tag}" title="出口 ${escapeHtml(intel.ip || "")} 综合风控分 ${score}（点击查看详情）">风控 ${score}</span>`,
+  ];
+  if (typeInfo) {
+    chips.push(`<span class="node-intel-chip ${typeInfo.cls}" data-ip-recon-node="${tag}">${typeInfo.text}</span>`);
+  }
+  if (intel.is_broadcast === false) {
+    chips.push(`<span class="node-intel-chip ok" data-ip-recon-node="${tag}" title="${intel.registered_country ? `登记 ${escapeHtml(intel.registered_country)}` : "原生 IP"}">原生</span>`);
+  } else if (intel.is_broadcast === true) {
+    const tip = intel.registered_country && intel.located_country
+      ? `广播 ${escapeHtml(intel.registered_country)} → ${escapeHtml(intel.located_country)}`
+      : "广播 IP";
+    chips.push(`<span class="node-intel-chip warn" data-ip-recon-node="${tag}" title="${tip}">广播</span>`);
+  }
+  return chips.join("");
+}
+
 function nodeEgressCellHtml(node) {
-  return `<div class="port-egress-stack"><span class="mono">${escapeHtml(node.latency?.exit_ip || "-")}</span>${geoChipHtml(geoContextForNode(node))}<button type="button" class="node-list-ip-btn" data-ip-recon-node="${escapeHtml(node.tag)}" title="查询该节点出口 IP 深度体检 (ip-recon)">IP 体检</button></div>`;
+  return `<div class="port-egress-stack"><span class="mono">${escapeHtml(node.latency?.exit_ip || "-")}</span>${geoChipHtml(geoContextForNode(node))}<div class="node-card-intel" data-node-slot="intel">${nodeIpIntelChipsHtml(node)}</div><button type="button" class="node-list-ip-btn" data-ip-recon-node="${escapeHtml(node.tag)}" title="查询该节点出口 IP 深度体检 (ip-recon)">IP 体检</button></div>`;
 }
 
 function nodeTargetResultCellHtml(node) {
@@ -338,6 +372,13 @@ function updateNodeLatency(tag, result) {
   if (node) node.latency = result;
   const visibleNode = nodePageItems.find((item) => item.tag === tag);
   if (visibleNode) visibleNode.latency = result;
+}
+
+function updateNodeIpIntel(tag, intel) {
+  const node = nodes.find((item) => item.tag === tag);
+  if (node) node.ip_intel = intel;
+  const visibleNode = nodePageItems.find((item) => item.tag === tag);
+  if (visibleNode) visibleNode.ip_intel = intel;
 }
 
 function nodeLatencyCompactHtml(node) {
@@ -379,6 +420,7 @@ function nodeCardHtml(node) {
         <button type="button" class="node-card-ip-btn" data-ip-recon-node="${escapeHtml(node.tag)}" title="IP 深度体检（多源风控 / 纯净度 / 人机流量 / 解锁评分）">IP</button>
         <button type="button" class="node-card-test-btn" data-test-single-node="${escapeHtml(node.tag)}" title="仅测速此节点">测速</button>
       </div>
+      <div class="node-card-intel" data-node-slot="intel">${nodeIpIntelChipsHtml(node)}</div>
     </article>`;
 }
 
@@ -420,6 +462,8 @@ function patchNodeElement(tag) {
   }
   const latEl = el.querySelector('[data-node-slot="latency"]');
   if (latEl) latEl.outerHTML = nodeLatencyCompactHtml(node);
+  const intelEl = el.querySelector('[data-node-slot="intel"]');
+  if (intelEl) intelEl.innerHTML = nodeIpIntelChipsHtml(node);
 }
 
 function localProxyCheckForNodeTag(tag) {
@@ -2150,7 +2194,7 @@ function nodeWorkspaceQuery() {
   const params = new URLSearchParams({
     page: String(nodePagination.page || 1),
     page_size: String(nodePagination.page_size || 50),
-    sort: "quality"
+    sort: nodeSortMode || "quality"
   });
   if (activeNodeGroupId) params.set("group_id", activeNodeGroupId);
   if (nodeStatusFilter !== "all") params.set("status", nodeStatusFilter);
@@ -3178,6 +3222,15 @@ $("nodeIpLookupBtn")?.addEventListener("click", () => {
     return;
   }
   openManualIpRecon("1.1.1.1");
+});
+
+$("batchIpReconBtn")?.addEventListener("click", () => runBatchIpRecon());
+$("cancelBatchIpReconBtn")?.addEventListener("click", () => cancelBatchIpRecon());
+
+$("nodeSortSelect")?.addEventListener("change", (event) => {
+  nodeSortMode = event.target.value || "quality";
+  nodePagination.page = 1;
+  refreshNodeWorkspace().catch((error) => showNotice(error.message, "bad"));
 });
 
 $("testWorkspaceBtn").addEventListener("click", () => {
@@ -4822,7 +4875,7 @@ function renderIpReconModalBody(payload, { resetScenes = true } = {}) {
   const isp = ipReconFieldVal(r, "ispName") || ipReconFieldVal(r, "isp") || r.network?.isp || "-";
   const regName = ipReconFieldVal(r, "registeredName") || "";
   const reverse = ipReconFieldVal(r, "reverse") || r.network?.reverse || "-";
-  const regCc = ipReconFieldVal(r, "registeredCountry") || r.network?.registeredCountry || r.insights?.purity?.registeredCountry || "";
+  const regCc = r.insights?.purity?.registeredCountry || ipReconFieldVal(r, "registeredCountry") || r.network?.registeredCountry || "";
 
   const ins = r.insights || {};
   const pur = ins.purity || {};
@@ -4831,9 +4884,7 @@ function renderIpReconModalBody(payload, { resetScenes = true } = {}) {
     ? `<span class="iprecon-pill warn">广播 IP${regCc && cc ? `（${escapeHtml(regCc)} → ${escapeHtml(cc)}）` : ""}</span>`
     : isBroadcast === false
       ? `<span class="iprecon-pill ok">原生 IP${regCc ? `（${escapeHtml(regCc)}）` : ""}</span>`
-      : regCc
-        ? `<span class="iprecon-pill">登记国 ${escapeHtml(regCc)}</span>`
-        : "";
+      : `<span class="iprecon-pill">${regCc ? `登记国 ${escapeHtml(regCc)}` : "来源未知"}</span>`;
 
   const cons = r.consistency || {};
   const tzChip = cons.timezoneMatches === true
@@ -5255,6 +5306,11 @@ async function openNodeIpRecon(nodeTag, { forceProbe = false, fast = false, noca
     });
     if (res.probed_latency) {
       updateNodeLatency(nodeTag, res.probed_latency);
+    }
+    if (res.ip_intel) {
+      updateNodeIpIntel(nodeTag, res.ip_intel);
+    }
+    if (res.probed_latency || res.ip_intel) {
       patchNodeElement(nodeTag);
     }
     if (!fast) {
@@ -5312,6 +5368,85 @@ async function openManualIpRecon(ip, { fast = false, nocache = false } = {}) {
           <button type="submit" class="primary">重试</button>
         </form>
       </div>`;
+  }
+}
+
+function setBatchIpReconUi(running, labelText = "一键检 IP") {
+  const btn = $("batchIpReconBtn");
+  if (btn) {
+    btn.disabled = running;
+    btn.textContent = labelText;
+  }
+  setCancelButton("cancelBatchIpReconBtn", running);
+}
+
+async function cancelBatchIpRecon() {
+  if (!activeBatchIpReconJobId) return;
+  try {
+    await request(`/api/ip-recon/batch/jobs/${encodeURIComponent(activeBatchIpReconJobId)}/cancel`, {
+      method: "POST",
+      body: "{}",
+    });
+    showNotice("正在停止批量 IP 检测…", "ok");
+  } catch (error) {
+    showNotice(error.message, "bad");
+  }
+}
+
+async function runBatchIpRecon() {
+  if (activeBatchIpReconJobId) return;
+  const selected = selectedNodeTags();
+  const targetTags = selected.length ? selected : nodePageItems.map((item) => item.tag);
+  if (!targetTags.length) {
+    showNotice("当前列表没有可检测节点", "warn");
+    return;
+  }
+  setBatchIpReconUi(true, `检 IP 0/${targetTags.length}…`);
+  try {
+    const job = await request("/api/ip-recon/batch/start", {
+      method: "POST",
+      body: JSON.stringify({
+        node_tags: targetTags,
+        fallback_server: true,
+        tz: browserTimezoneName() || null,
+      }),
+    });
+    activeBatchIpReconJobId = job.id;
+    const seenTags = new Set();
+    while (activeBatchIpReconJobId === job.id) {
+      await new Promise((r) => setTimeout(r, 800));
+      const snap = await request(`/api/ip-recon/batch/jobs/${encodeURIComponent(job.id)}`);
+      const results = snap.results || {};
+      for (const [tag, summary] of Object.entries(results)) {
+        if (!seenTags.has(tag)) {
+          seenTags.add(tag);
+          updateNodeIpIntel(tag, summary);
+          patchNodeElement(tag);
+        }
+      }
+      setBatchIpReconUi(true, `检 IP ${snap.completed || 0}/${snap.total || targetTags.length}…`);
+      if (snap.status !== "running") {
+        activeBatchIpReconJobId = null;
+        setBatchIpReconUi(false, "一键检 IP");
+        if (snap.status === "done") {
+          nodeSortMode = "ip_quality";
+          if ($("nodeSortSelect")) $("nodeSortSelect").value = "ip_quality";
+          nodePagination.page = 1;
+          await refreshNodeWorkspace();
+          showNotice(`IP 检测完成：成功 ${snap.succeeded || 0} 个${snap.failed ? `，失败 ${snap.failed} 个` : ""}（已按 IP 质量排序）`, "ok");
+        } else if (snap.status === "canceled") {
+          await refreshNodeWorkspace();
+          showNotice(`已取消批量检测，已完成 ${snap.succeeded || 0} 个`, "warn");
+        } else {
+          showNotice(`批量检测异常：${snap.error || "未知错误"}`, "bad");
+        }
+        return;
+      }
+    }
+  } catch (error) {
+    activeBatchIpReconJobId = null;
+    setBatchIpReconUi(false, "一键检 IP");
+    showNotice(`启动批量 IP 检测失败：${error.message}`, "bad");
   }
 }
 

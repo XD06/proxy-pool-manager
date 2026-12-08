@@ -65,6 +65,19 @@ class ExitIpCache(BaseModel):
     checked_at: str = Field(default_factory=utc_now_iso)
 
 
+class IpReconSummary(BaseModel):
+    ip: str
+    score: int
+    risk_band: str = "unknown"
+    ip_type: str = ""
+    is_broadcast: bool | None = None
+    registered_country: str | None = None
+    located_country: str | None = None
+    isp: str | None = None
+    target_source: str = "cached_exit"
+    checked_at: str = Field(default_factory=utc_now_iso)
+
+
 class GeoIpResult(BaseModel):
     ip: str
     country: str | None = None
@@ -196,6 +209,7 @@ class AppState(BaseModel):
     latency_cache: dict[str, LatencyResult] = Field(default_factory=dict)
     exit_ip_cache: dict[str, ExitIpCache] = Field(default_factory=dict)
     geoip_cache: dict[str, GeoIpResult] = Field(default_factory=dict)
+    ip_recon_summaries: dict[str, IpReconSummary] = Field(default_factory=dict)
     local_proxy_check_results: dict[str, dict[str, Any]] = Field(default_factory=dict)
     tls_profiles: list[TlsProfile] = Field(default_factory=list)
     relay_listeners: list[RelayListener] = Field(default_factory=list)

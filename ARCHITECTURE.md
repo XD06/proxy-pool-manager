@@ -36,7 +36,7 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **`app/tester.py` / `app/proxy_check.py`**：探测面。节点测速用临时引擎 + 动态空闲端口（不再固定 `19001`），出口 IP 提取采用 3 路并发竞速并优先复用已运行映射端口，单节点探测直接跳过子进程 preflight；端口验证走已运行引擎；`proxycheck` 二进制做本地质量检测。测速与正式引擎禁止并发互踩（正式启动时测速运行中返回 409）。
 - **`app/traffic.py`**：`traffic.db` 双路增量采样（运行中约 3 秒采样 `pool-router` 端口/节点池计数器 + `sing-box` Clash API `/connections` 追踪 VPS 链式中转与直连端口及短连接汇总），只存增量聚合，不存请求内容。超过 35 天的桶/事件由流量采样循环每小时清理。
 - **`app/geoip.py`**：出口 IP 地理缓存，失败 1 小时重试，后台信号量限流。过期条目由任务清理循环每小时淘汰，避免状态文件无限膨胀。
-- **`app/ip_intel.py` / `app/iprecon/`**：内置零第三方依赖的 `ip-recon/v2` 多源 IP 体检服务（或可选通过 `IP_RECON_URL` 连接外部实例），聚合 15 路权威/风控/Cloudflare Radar 数据并采用校准连续风控评分模型（0–100 综合投票+第三方分+C段/Radar上下文）与 6 小时 SQLite WAL + LRU 缓存（`config/ip-recon-cache.db`），启动时后台预热 Tor 出口表并支持 3 秒全局预算、`nocache` 刷新回写缓存、域名服务器回退解析与 `.env` 密钥自动加载。
+- **`app/ip_intel.py` / `app/iprecon/`**：内置零第三方依赖的 `ip-recon/v2` 多源 IP 体检服务（或可选通过 `IP_RECON_URL` 连接外部实例），聚合 15 路权威/风控/Cloudflare Radar 数据，结合 RDAP / RIR（如 ARIN 跨区识别）/ ASN 归属国交叉判定原生或广播 IP，并采用校准连续风控评分模型（0–100 综合投票+第三方分+C段/Radar上下文）与 6 小时 SQLite WAL + LRU 缓存（`config/ip-recon-cache.db`）；启动时后台预热 Tor 出口表并支持 3 秒全局预算、`nocache` 刷新回写缓存、域名服务器回退解析、`.env` 密钥自动加载、批量去重体检 Job 以及持久化节点质量摘要（`ip_recon_summaries`）与质量排序（`sort=ip_quality`）。
 - **`app/store.py`**：`assignments.json` 原子落盘（tmp + replace），损坏自动备份（`assignments.json.bak-*`），加载失败永不丢弃内存中的可用状态。
 - **`app/models.py` / `app/schemas.py`**：数据模型与请求/Job 模型。金额式“禁止裸类型”类规则在此层收敛校验（端口范围、保留端口、tag 存在性）。
 - **`app/jobs.py`**：三类后台 Job（节点测速 / 端口验证 / 本地检测），带保留时长与上限，超时清理。

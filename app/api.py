@@ -44,6 +44,7 @@ from .geoip import geoip_compact_summary, geoip_summary, lookup_geoip, prune_exp
 from .models import (
     AppState,
     ExitIpCache,
+    IpReconSummary,
     LatencyResult,
     NodeGroup,
     PoolMember,
@@ -65,6 +66,8 @@ from .schemas import (
     DeleteNodesRequest,
     GeoIpConfig,
     ImportRequest,
+    IpReconBatchJob,
+    IpReconBatchStartRequest,
     IpReconNodeRequest,
     LocalProxyCheckJob,
     LocalProxyCheckRequest,
@@ -151,6 +154,11 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     local_proxy_check_job_lock = local_proxy_check_mgr.lock
     active_local_proxy_check_job: dict[str, str | None] = {"id": None}
     canceled_local_proxy_check_jobs = local_proxy_check_mgr.canceled
+    ip_recon_batch_mgr = JobManager()
+    ip_recon_batch_jobs = ip_recon_batch_mgr.jobs
+    ip_recon_batch_lock = ip_recon_batch_mgr.lock
+    active_ip_recon_batch_job: dict[str, str | None] = {"id": None}
+    canceled_ip_recon_batch_jobs = ip_recon_batch_mgr.canceled
     # token -> unix expiry timestamp
     auth_sessions: dict[str, float] = {}
     auth_failures: dict[str, list[float]] = {}
@@ -415,6 +423,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         test_mgr.cleanup(active_test_job["id"], retention, performance.max_jobs_per_type)
         port_test_mgr.cleanup(active_port_test_job["id"], retention, performance.max_jobs_per_type)
         local_proxy_check_mgr.cleanup(active_local_proxy_check_job["id"], retention, performance.max_jobs_per_type)
+        ip_recon_batch_mgr.cleanup(active_ip_recon_batch_job["id"], retention, performance.max_jobs_per_type)
 
     async def job_cleanup_loop() -> None:
         while True:
@@ -1883,9 +1892,49 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 "latency": attach_geoip_to_result(app_state.latency_cache.get(node.tag)).model_dump()
                 if node.tag in app_state.latency_cache
                 else None,
+                "ip_intel": app_state.ip_recon_summaries[node.tag].model_dump()
+                if node.tag in app_state.ip_recon_summaries
+                else None,
             }
             for node in values
         ]
+
+    def sort_nodes_by_ip_quality(values: list[ProxyNode]) -> list[ProxyNode]:
+        def key(node: ProxyNode):
+            intel = app_state.ip_recon_summaries.get(node.tag)
+            lat = app_state.latency_cache.get(node.tag)
+            dead = bool(lat and not lat.alive)
+            delay = lat.delay if (lat and lat.alive and lat.delay is not None) else 10**9
+            if intel:
+                tier = 1 if dead else 0
+                high_risk = 1 if intel.score >= 60 else 0
+                if intel.ip_type in {"residential", "mobile"}:
+                    type_bonus = -28
+                    type_rank = 0
+                elif intel.ip_type in {"business", "education", "government"}:
+                    type_bonus = -12
+                    type_rank = 1
+                elif intel.ip_type == "hosting":
+                    type_bonus = 0
+                    type_rank = 2
+                else:
+                    type_bonus = 0
+                    type_rank = 3
+                if intel.is_broadcast is False:
+                    native_bonus = -14
+                    native_rank = 0
+                elif intel.is_broadcast is True:
+                    native_bonus = 6
+                    native_rank = 2
+                else:
+                    native_bonus = 0
+                    native_rank = 1
+                composite = intel.score + type_bonus + native_bonus
+                return (tier, high_risk, composite, intel.score, type_rank, native_rank, delay, node.name.lower())
+            tier = 3 if dead else 2
+            return (tier, 1, 999, 999, 9, 9, delay, node.name.lower())
+
+        return sorted(values, key=key)
 
     @app.get("/api/status")
     async def status(request: Request):
@@ -1931,6 +1980,8 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             ]
         if sort == "name":
             filtered.sort(key=lambda node: node.name.lower())
+        elif sort == "ip_quality":
+            filtered = sort_nodes_by_ip_quality(filtered)
         else:
             filtered = sort_nodes_by_test_result(filtered, app_state.latency_cache)
         page = max(1, page)
@@ -2234,9 +2285,11 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         normalized_query = (query or "").strip().lower()
         if normalized_query:
             values = [node for node in values if normalized_query in f"{node.name} {node.original_name or ''} {node.tag} {node.type} {node.server} {node.server_port}".lower()]
-        if page is not None:
+        if page is not None or sort == "ip_quality":
             if sort == "name":
                 values.sort(key=lambda node: node.name.lower())
+            elif sort == "ip_quality":
+                values = sort_nodes_by_ip_quality(values)
             else:
                 values = sort_nodes_by_test_result(values, app_state.latency_cache)
         total = len(values)
@@ -2246,15 +2299,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             start = (page - 1) * page_size
             values = values[start:start + page_size]
         return {
-            "nodes": [
-                {
-                    **node.model_dump(exclude={"outbound"}),
-                    "latency": attach_geoip_to_result(app_state.latency_cache.get(node.tag)).model_dump()
-                    if node.tag in app_state.latency_cache
-                    else None,
-                }
-                for node in values
-            ],
+            "nodes": _serialize_nodes(values),
             "pagination": {
                 "page": page or 1,
                 "page_size": page_size if page is not None else total,
@@ -2283,14 +2328,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             node.custom_name = False
             node.original_name = None
         await save_async()
-        latency = app_state.latency_cache.get(node.tag)
-        return {
-            "ok": True,
-            "node": {
-                **node.model_dump(exclude={"outbound"}),
-                "latency": attach_geoip_to_result(latency).model_dump() if latency else None,
-            },
-        }
+        return {"ok": True, "node": _serialize_nodes([node])[0]}
 
     @app.post("/api/nodes/delete")
     async def delete_nodes(payload: DeleteNodesRequest):
@@ -2358,6 +2396,11 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         app_state.latency_cache = {
             tag: result
             for tag, result in app_state.latency_cache.items()
+            if tag not in remove_tags
+        }
+        app_state.ip_recon_summaries = {
+            tag: summary
+            for tag, summary in app_state.ip_recon_summaries.items()
             if tag not in remove_tags
         }
         assigned_tags = {mapping.node_tag for mapping in app_state.port_mappings.values()}
@@ -2691,6 +2734,33 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             return None
         return None
 
+    def summarize_ip_recon(target_ip: str, report: dict, *, target_source: str) -> IpReconSummary:
+        verdict = report.get("verdict") or {}
+        insights = report.get("insights") or {}
+        purity = insights.get("purity") or {}
+        classification = report.get("classification") or {}
+        network = report.get("network") or {}
+        fields = report.get("fields") or {}
+        isp_val = (
+            (fields.get("ispName") or {}).get("value")
+            or (fields.get("isp") or {}).get("value")
+            or network.get("isp")
+        )
+        raw_score = verdict.get("score")
+        score_int = max(0, min(100, int(raw_score))) if isinstance(raw_score, (int, float)) else 0
+        ip_type = str(classification.get("value") or network.get("type") or "").strip().lower()
+        return IpReconSummary(
+            ip=str(report.get("ip") or target_ip),
+            score=score_int,
+            risk_band=str(verdict.get("riskBand") or "unknown"),
+            ip_type=ip_type,
+            is_broadcast=purity.get("isBroadcast") if isinstance(purity.get("isBroadcast"), bool) else None,
+            registered_country=purity.get("registeredCountry"),
+            located_country=purity.get("locatedCountry"),
+            isp=str(isp_val) if isp_val else None,
+            target_source=target_source,
+        )
+
     @app.post("/api/ip-recon/node")
     async def ip_recon_for_node(payload: IpReconNodeRequest, request: Request):
         node = next((item for item in app_state.nodes if item.tag == payload.node_tag), None)
@@ -2777,6 +2847,10 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"ip-recon query failed: {exc}") from exc
 
+        summary = summarize_ip_recon(target_ip, report, target_source=target_source)
+        app_state.ip_recon_summaries[node.tag] = summary
+        save_later()
+
         return {
             "ok": True,
             "node": {
@@ -2790,9 +2864,244 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             "target_source": target_source,
             "probe_error": probe_error,
             "probed_latency": probed_latency,
+            "ip_intel": summary.model_dump(),
             "keys_configured": ip_intel_service.configured_keys(),
             "recon": report,
         }
+
+    @app.post("/api/ip-recon/batch/start")
+    async def start_ip_recon_batch_job(request: Request, payload: IpReconBatchStartRequest | None = None):
+        payload = payload or IpReconBatchStartRequest()
+        if active_ip_recon_batch_job["id"] is not None or ip_recon_batch_lock.locked():
+            raise HTTPException(status_code=409, detail="An IP recon batch job is already running")
+        cleanup_all_jobs()
+        if payload.node_tags is not None:
+            by_tag = node_by_tag()
+            target_nodes = [by_tag[tag] for tag in dict.fromkeys(payload.node_tags) if tag in by_tag]
+        else:
+            target_nodes = list(app_state.nodes)
+        if payload.only_alive:
+            target_nodes = [
+                n for n in target_nodes
+                if app_state.latency_cache.get(n.tag) and app_state.latency_cache[n.tag].alive
+            ]
+        if not target_nodes:
+            raise HTTPException(status_code=400, detail="没有可供批量检测的节点")
+        job = IpReconBatchJob(id=str(uuid.uuid4()), total=len(target_nodes))
+        ip_recon_batch_jobs[job.id] = job
+        active_ip_recon_batch_job["id"] = job.id
+        accept_lang = request.headers.get("accept-language")
+        asyncio.create_task(run_ip_recon_batch_job(job.id, target_nodes, payload, accept_lang))
+        return job.model_dump()
+
+    @app.get("/api/ip-recon/batch/jobs/{job_id}")
+    async def get_ip_recon_batch_job(job_id: str):
+        job = ip_recon_batch_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="IP recon batch job not found")
+        return job.model_dump()
+
+    @app.post("/api/ip-recon/batch/jobs/{job_id}/cancel")
+    async def cancel_ip_recon_batch_job(job_id: str):
+        job = ip_recon_batch_mgr.request_cancel(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="IP recon batch job not found")
+        return job.model_dump()
+
+    async def run_ip_recon_batch_job(
+        job_id: str,
+        target_nodes: list[ProxyNode],
+        payload: IpReconBatchStartRequest,
+        accept_language: str | None,
+    ) -> None:
+        job = ip_recon_batch_jobs[job_id]
+        async with ip_recon_batch_lock:
+            try:
+                resolved: dict[str, tuple[str, str]] = {}
+                probe_errors: dict[str, str] = {}
+                need_probe: list[ProxyNode] = []
+
+                port_by_tag = {m.node_tag: int(p) for p, m in app_state.port_mappings.items()}
+                engine_running = engine_manager.status().running
+                router_up = bool(pool_router.payload().get("running"))
+                live_router_ports = set(pool_router.listening_ports()) if router_up else None
+
+                mapped_to_probe: list[tuple[ProxyNode, int]] = []
+                for node in target_nodes:
+                    cached = app_state.latency_cache.get(node.tag)
+                    if not payload.force_probe and cached and cached.exit_ip and not is_private_ip(cached.exit_ip):
+                        resolved[node.tag] = (cached.exit_ip, "cached_exit")
+                        continue
+                    mp = port_by_tag.get(node.tag)
+                    if mp and engine_running and (live_router_ports is None or mp in live_router_ports):
+                        mapped_to_probe.append((node, mp))
+                    else:
+                        need_probe.append(node)
+
+                if mapped_to_probe and job_id not in canceled_ip_recon_batch_jobs:
+                    job.current_node = "正在探测已映射端口出口…"
+                    touch_job(job)
+
+                    async def _probe_mapped(node: ProxyNode, port: int):
+                        res = await probe_exit_ip_via_port(port)
+                        return node, res
+
+                    mapped_res = await asyncio.gather(*(_probe_mapped(n, p) for n, p in mapped_to_probe))
+                    for node, res in mapped_res:
+                        if res.exit_ip and not is_private_ip(res.exit_ip):
+                            prev = app_state.latency_cache.get(node.tag)
+                            merged = (
+                                prev.model_copy(
+                                    update={
+                                        "exit_ip": res.exit_ip,
+                                        "alive": True,
+                                        "delay": prev.delay if prev and prev.delay is not None else res.delay,
+                                    }
+                                )
+                                if prev
+                                else res
+                            )
+                            attach_geoip_to_result(merged)
+                            app_state.latency_cache[node.tag] = merged
+                            schedule_geoip_lookup(merged.exit_ip)
+                            resolved[node.tag] = (merged.exit_ip, "probed_exit")
+                        else:
+                            need_probe.append(node)
+
+                if need_probe and job_id not in canceled_ip_recon_batch_jobs:
+                    job.current_node = f"正在拨测 {len(need_probe)} 个节点真实出口…"
+                    touch_job(job)
+                    if not test_job_lock.locked():
+                        async with test_job_lock:
+                            try:
+                                if len(need_probe) == 1:
+                                    single_node = need_probe[0]
+                                    tested = {single_node.tag: await probe_node_exit_ip_fast(single_node)}
+                                else:
+                                    tested = await test_nodes_with_temporary_engine(
+                                        need_probe,
+                                        include_exit_ip=True,
+                                        should_cancel=lambda: job_id in canceled_ip_recon_batch_jobs,
+                                        concurrency=min(12, performance.max_node_test_concurrency),
+                                        batch_size=performance.node_test_batch_size,
+                                    )
+                                for node in need_probe:
+                                    res = tested.get(node.tag)
+                                    if not res:
+                                        continue
+                                    prev = app_state.latency_cache.get(node.tag)
+                                    if res.exit_ip and not is_private_ip(res.exit_ip):
+                                        merged = (
+                                            prev.model_copy(
+                                                update={
+                                                    "exit_ip": res.exit_ip,
+                                                    "alive": True,
+                                                    "delay": prev.delay if prev and prev.delay is not None else res.delay,
+                                                }
+                                            )
+                                            if prev
+                                            else res
+                                        )
+                                        attach_geoip_to_result(merged)
+                                        app_state.latency_cache[node.tag] = merged
+                                        schedule_geoip_lookup(merged.exit_ip)
+                                        resolved[node.tag] = (merged.exit_ip, "probed_exit")
+                                    else:
+                                        if not prev:
+                                            app_state.latency_cache[node.tag] = res
+                                        probe_errors[node.tag] = res.error or "节点未能获取到公网出口 IP"
+                            except EngineError as exc:
+                                for node in need_probe:
+                                    probe_errors[node.tag] = str(exc)
+                    else:
+                        for node in need_probe:
+                            probe_errors[node.tag] = "正在运行批量测速，无法同时探测节点出口"
+
+                resolved_servers: dict[str, str | None] = {}
+                for node in target_nodes:
+                    if node.tag in resolved:
+                        continue
+                    if payload.fallback_server and node.server:
+                        srv = node.server.strip()
+                        if srv not in resolved_servers:
+                            resolved_servers[srv] = await _resolve_public_server_ipv4(srv)
+                        cand = resolved_servers[srv]
+                        if cand:
+                            resolved[node.tag] = (cand, "server_fallback")
+                            continue
+                    job.errors[node.tag] = probe_errors.get(node.tag) or "无法解析公网 IP"
+                    job.failed += 1
+                    job.completed += 1
+                    touch_job(job)
+
+                by_ip: dict[str, list[tuple[ProxyNode, str]]] = {}
+                for node in target_nodes:
+                    pair = resolved.get(node.tag)
+                    if not pair:
+                        continue
+                    ip_addr, src_kind = pair
+                    by_ip.setdefault(ip_addr, []).append((node, src_kind))
+
+                sem = asyncio.Semaphore(4)
+
+                async def _lookup_group(ip_addr: str, entries: list[tuple[ProxyNode, str]]) -> None:
+                    if job_id in canceled_ip_recon_batch_jobs:
+                        return
+                    async with sem:
+                        if job_id in canceled_ip_recon_batch_jobs:
+                            return
+                        job.current_node = f"{entries[0][0].name} ({ip_addr})"
+                        touch_job(job)
+                        try:
+                            report = await ip_intel_service.lookup_ip(
+                                ip_addr,
+                                fast=payload.fast,
+                                nocache=payload.nocache,
+                                client_timezone=payload.tz,
+                                client_language=accept_language,
+                            )
+                        except Exception as exc:
+                            err_msg = str(exc)
+                            for node, _ in entries:
+                                job.errors[node.tag] = err_msg
+                                job.failed += 1
+                                job.completed += 1
+                            touch_job(job)
+                            return
+
+                        for node, src_kind in entries:
+                            summary = summarize_ip_recon(ip_addr, report, target_source=src_kind)
+                            app_state.ip_recon_summaries[node.tag] = summary
+                            summary_dict = summary.model_dump()
+                            job.results[node.tag] = summary_dict
+                            job.succeeded += 1
+                            job.completed += 1
+                        save_later()
+                        touch_job(job)
+
+                if by_ip and job_id not in canceled_ip_recon_batch_jobs:
+                    await asyncio.gather(*(_lookup_group(ip_addr, entries) for ip_addr, entries in by_ip.items()))
+
+                await flush_save()
+                if job_id in canceled_ip_recon_batch_jobs:
+                    job.status = "canceled"
+                else:
+                    job.status = "done"
+                job.current_node = None
+                touch_job(job)
+            except Exception as exc:
+                if job_id in canceled_ip_recon_batch_jobs:
+                    job.status = "canceled"
+                else:
+                    job.status = "error"
+                    job.error = str(exc)
+                job.current_node = None
+                touch_job(job)
+            finally:
+                await flush_save()
+                if active_ip_recon_batch_job["id"] == job_id:
+                    active_ip_recon_batch_job["id"] = None
+                canceled_ip_recon_batch_jobs.discard(job_id)
 
     @app.post("/api/test-ports")
     async def test_ports(payload: PortTestRequest | None = None):

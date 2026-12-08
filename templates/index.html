@@ -226,6 +226,8 @@
             </button>
             <button id="cancelNodeTestBtn" class="danger-soft hidden" type="button">停止测速</button>
             <button id="nodeIpLookupBtn" type="button" title="查询选中节点出口或任意公网 IP 的多源安全体检">IP 体检</button>
+            <button id="batchIpReconBtn" type="button" title="一键检测选中/当前页节点的出口 IP 风险、家宽与原生属性，并按优质度排序">一键检 IP</button>
+            <button id="cancelBatchIpReconBtn" class="danger-soft hidden" type="button">停止检 IP</button>
             <details id="import" class="node-setup node-setup-import">
               <summary>导入节点</summary>
               <div class="node-setup-popover import-popover surface-card">
@@ -383,6 +385,7 @@
               <button class="node-layout-btn active" data-node-layout="grid" type="button" title="紧凑卡片视图">网格</button>
               <button class="node-layout-btn" data-node-layout="table" type="button" title="紧凑表格视图">列表</button>
             </div>
+            <label class="node-sort-select"><span class="sr-only">排序方式</span><select id="nodeSortSelect"><option value="quality">综合可用</option><option value="ip_quality">IP 质量优先</option><option value="name">按名称</option></select></label>
             <label class="node-page-size"><span class="sr-only">每页数量</span><select id="nodePageSize"><option value="25">25 / 页</option><option value="50" selected>50 / 页</option><option value="100">100 / 页</option></select></label>
             <span id="nodeFilterCount" class="node-filter-count"></span>
           </div>

@@ -118,6 +118,16 @@ class IpReconNodeRequest(BaseModel):
     tz: str | None = None
 
 
+class IpReconBatchStartRequest(BaseModel):
+    node_tags: list[str] | None = None
+    only_alive: bool = False
+    force_probe: bool = False
+    nocache: bool = False
+    fast: bool = False
+    fallback_server: bool = True
+    tz: str | None = None
+
+
 class GeoIpConfig(BaseModel):
     enabled: bool = True
     cache_ttl_hours: int = 168
@@ -218,5 +228,19 @@ class LocalProxyCheckJob(BaseModel):
     total: int = 0
     completed: int = 0
     results: dict[str, dict] = {}
+    error: str | None = None
+    touched_at: float = Field(default_factory=time.monotonic, exclude=True)
+
+
+class IpReconBatchJob(BaseModel):
+    id: str
+    status: str = "running"
+    total: int = 0
+    completed: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    current_node: str | None = None
+    results: dict[str, dict] = {}
+    errors: dict[str, str] = {}
     error: str | None = None
     touched_at: float = Field(default_factory=time.monotonic, exclude=True)

@@ -389,6 +389,38 @@ def src_ipinfo(ip, *, proxy=None, timeout=TIMEOUT, keys=None):
     }
 
 
+def _detect_rdap_rir(d):
+    port43 = str(d.get("port43") or "").lower()
+    hay = port43 + " " + " ".join(str(lk.get("href") or "").lower() for lk in (d.get("links") or []) if isinstance(lk, dict))
+    for rir in ("arin", "ripe", "apnic", "lacnic", "afrinic"):
+        if rir in hay:
+            return rir.upper()
+    return None
+
+
+def _extract_rdap_registrant_country(entities):
+    ordered = sorted(
+        entities or [],
+        key=lambda e: 0 if "registrant" in (e.get("roles") or []) else 1,
+    )
+    for e in ordered:
+        v = (e.get("vcardArray") or [None, None])[1]
+        if not v:
+            continue
+        for item in v:
+            if not item or item[0] != "adr":
+                continue
+            if len(item) > 3 and isinstance(item[3], list) and len(item[3]) > 6 and str(item[3][6]).strip():
+                return str(item[3][6]).strip()
+            if len(item) > 1 and isinstance(item[1], dict):
+                label = str(item[1].get("label") or "").strip()
+                if label:
+                    lines = [ln.strip() for ln in label.splitlines() if ln.strip()]
+                    if lines:
+                        return lines[-1]
+    return None
+
+
 def src_rdap(ip, *, proxy=None, timeout=TIMEOUT, keys=None):
     """T0 · 完全免费 · 权威(仅限「网段登记」相关字段)。
     注意：不提供 isp/org —— entity fn 是网络登记名(如 'HINET Network-Adm')，
@@ -406,9 +438,11 @@ def src_rdap(ip, *, proxy=None, timeout=TIMEOUT, keys=None):
         for item in v:
             if item and item[0] == "fn" and len(item) > 3 and item[3]:
                 names.append(item[3])
+    rir = _detect_rdap_rir(d)
+    reg_country_raw = _extract_rdap_registrant_country(d.get("entities") or [])
     return {
         "ok": True, "err": None,
-        "authority": ["registeredCountry", "registeredName", "registeredHandle"],
+        "authority": ["registeredCountry", "registeredName", "registeredHandle", "rir", "registrantCountryRaw"],
         "fields": {
             # 登记国 ≠ 定位国。分开存，由 merge 层判 geo_mismatch。
             "registeredCountry": d.get("country"),
@@ -416,6 +450,8 @@ def src_rdap(ip, *, proxy=None, timeout=TIMEOUT, keys=None):
             "registeredHandle": d.get("handle"),
             "registeredType": d.get("type"),
             "registeredEntities": names[:3],
+            "rir": rir,
+            "registrantCountryRaw": reg_country_raw,
         },
         "sec": {},
         "note": "RIR 网段登记，非实时定位",
@@ -732,15 +768,24 @@ def src_ipapi_is(ip, *, proxy=None, timeout=TIMEOUT, keys=None):
     comp_raw = d.get("company")
     comp = comp_raw if isinstance(comp_raw, dict) else {"name": comp_raw}
     asn = d.get("asn") if isinstance(d.get("asn"), dict) else {}
+    loc = d.get("location") if isinstance(d.get("location"), dict) else {}
     full = bool(k)
+    rir = (str(d.get("rir") or "").strip().upper()) or None
+    asn_country = (str(asn.get("country") or "").strip().upper()) or None
 
     fields = {
-        "country": d.get("country"), "region": d.get("region"),
-        "city": d.get("city"), "timezone": d.get("timezone"),
-        "lat": d.get("lat"), "lon": d.get("lon"),
+        "country": loc.get("country") or d.get("country"),
+        "countryCode": loc.get("country_code") or d.get("country_code"),
+        "region": loc.get("state") or d.get("region"),
+        "city": loc.get("city") or d.get("city"),
+        "timezone": loc.get("timezone") or d.get("timezone"),
+        "lat": loc.get("latitude") if loc.get("latitude") is not None else d.get("lat"),
+        "lon": loc.get("longitude") if loc.get("longitude") is not None else d.get("lon"),
         "isp": comp.get("name"), "org": comp.get("name"),
         "asn": ("AS%s" % asn["asn"]) if asn.get("asn") else None,
         "asnName": asn.get("descr"), "reverse": d.get("hostname"),
+        "rir": rir,
+        "asnCountry": asn_country,
     }
     sec = {}
     if full:
@@ -752,6 +797,7 @@ def src_ipapi_is(ip, *, proxy=None, timeout=TIMEOUT, keys=None):
         fields["asnAbuserScore"] = asn.get("abuser_score")
     return {
         "ok": True, "err": None, "fields": fields, "sec": sec,
+        "extra": {"rir": rir, "asnCountry": asn_country},
         "note": "完整字段" if full else "免 key 模式仅 11 字段，风险标记缺源",
     }
 

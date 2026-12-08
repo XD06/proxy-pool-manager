@@ -745,7 +745,8 @@ class IpRecon:
 
         # 合并字段
         fields = {}
-        for f in merge.GEO_FIELDS + ["registeredCountry", "registeredName",
+        for f in merge.GEO_FIELDS + ["registeredCountry", "registeredName", "rir",
+                                     "registrantCountryRaw", "asnCountry",
                                      "ipTypeRaw", "aggregateRisk", "purityBand",
                                      "sharedUsersRange", "segmentFlagged", "segmentTotal"]:
             fields[f] = merge.build_field(f, results, merge._authority_source(f, results))
@@ -753,7 +754,7 @@ class IpRecon:
 
         risks = {flag: merge.build_risk_flag(flag, results) for flag in merge.RISK_FLAGS}
         classification = merge.merge_ip_type(results)
-        signals = merge.detect_signals(fields, risks)
+        signals = merge.detect_signals(fields, risks, results=results)
 
         sources_meta = {}
         for n in plan:

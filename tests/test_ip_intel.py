@@ -1,3 +1,5 @@
+import time
+
 from fastapi.testclient import TestClient
 import pytest
 
@@ -5,7 +7,7 @@ from app import api as api_module
 from app.api import create_app
 from app.ip_intel import IpIntelService
 from app.iprecon import IpRecon, is_private_ip, validate_ip
-from app.iprecon.merge import RISK_FLAGS, compute_verdict
+from app.iprecon.merge import RISK_FLAGS, compute_verdict, resolve_native_broadcast
 from app.models import EngineStatus, LatencyResult
 from app.store import StateStore
 
@@ -388,3 +390,221 @@ def test_ip_recon_node_uses_mapped_running_port_and_hostname_fallback(tmp_path, 
         assert fb_resp.json()["target_ip"] == "93.184.216.34"
         assert fb_resp.json()["target_source"] == "server_fallback"
         assert fb_resp.json()["probe_error"] == "probe failed"
+
+
+def test_resolve_native_broadcast_handles_arin_and_rdap():
+    # 1) Explicit RDAP country matches geolocation -> Native
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {"countryCode": {"value": "HK"}, "registeredCountry": {"value": "HK"}},
+        results={"rdap": {"ok": True, "fields": {"registeredCountry": "HK", "rir": "APNIC"}}},
+    )
+    assert (is_bc, reg_cc, loc_cc) == (False, "HK", "HK")
+
+    # 2) Explicit RDAP country differs from geolocation -> Broadcast
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {"countryCode": {"value": "JP"}, "registeredCountry": {"value": "US"}},
+        results={"rdap": {"ok": True, "fields": {"registeredCountry": "US", "rir": "ARIN"}}},
+    )
+    assert (is_bc, reg_cc, loc_cc) == (True, "US", "JP")
+
+    # 3) ARIN omits top-level RDAP country (e.g. AWS Singapore 47.129.201.130): RIR=ARIN + asnCountry=US vs loc=SG -> Broadcast
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {"countryCode": {"value": "SG"}, "rir": {"value": "ARIN"}, "asnCountry": {"value": "US"}},
+        results={
+            "rdap": {"ok": True, "fields": {"registeredCountry": None, "rir": "ARIN"}},
+            "ipapi.is": {"ok": True, "fields": {"rir": "ARIN", "asnCountry": "US"}, "extra": {"rir": "ARIN", "asnCountry": "US"}},
+            "ipok": {"ok": True, "extra": {"nativeType": "unknown"}},
+        },
+    )
+    assert (is_bc, reg_cc, loc_cc) == (True, "US", "SG")
+
+    # 4) ARIN block physically located inside US -> Native (also supports raw scalar field values)
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {"countryCode": {"value": "US"}, "rir": {"value": "ARIN"}, "asnCountry": "US"},
+        results={
+            "rdap": {"ok": True, "fields": {"registeredCountry": None, "rir": "ARIN"}},
+            "ipapi.is": {"ok": True, "fields": {"rir": "ARIN", "asnCountry": "US"}, "extra": {"rir": "ARIN", "asnCountry": "US"}},
+        },
+    )
+    assert (is_bc, reg_cc, loc_cc) == (False, "US", "US")
+
+    # 5) Multi-country RIR without explicit registration evidence -> Unknown (None)
+    is_bc, reg_cc, loc_cc = resolve_native_broadcast(
+        {"countryCode": {"value": "DE"}, "rir": {"value": "RIPE"}},
+        results={"rdap": {"ok": True, "fields": {"registeredCountry": None, "rir": "RIPE"}}},
+    )
+    assert (is_bc, reg_cc, loc_cc) == (None, None, "DE")
+
+
+def test_node_sort_by_ip_quality_prefers_low_risk_native_residential(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.ip_intel.ensure_ip_recon_env_loaded", lambda: None)
+
+    async def _mock_fast_probe(node, **kwargs):
+        return LatencyResult(alive=True, delay=40, exit_ip=node.server)
+
+    reports_by_ip = {
+        "1.1.1.1": {
+            "ip": "1.1.1.1",
+            "verdict": {"score": 10, "riskBand": "clean"},
+            "classification": {"value": "residential"},
+            "network": {"type": "residential", "isp": "Home ISP"},
+            "insights": {"purity": {"isBroadcast": False, "registeredCountry": "US", "locatedCountry": "US"}},
+            "fields": {"ispName": {"value": "Home ISP"}},
+        },
+        "2.2.2.2": {
+            "ip": "2.2.2.2",
+            "verdict": {"score": 15, "riskBand": "low"},
+            "classification": {"value": "residential"},
+            "network": {"type": "residential", "isp": "Relay Home ISP"},
+            "insights": {"purity": {"isBroadcast": True, "registeredCountry": "US", "locatedCountry": "JP"}},
+            "fields": {"ispName": {"value": "Relay Home ISP"}},
+        },
+        "3.3.3.3": {
+            "ip": "3.3.3.3",
+            "verdict": {"score": 20, "riskBand": "low"},
+            "classification": {"value": "hosting"},
+            "network": {"type": "hosting", "isp": "Clean Cloud"},
+            "insights": {"purity": {"isBroadcast": True, "registeredCountry": "US", "locatedCountry": "SG"}},
+            "fields": {"ispName": {"value": "Clean Cloud"}},
+        },
+        "4.4.4.4": {
+            "ip": "4.4.4.4",
+            "verdict": {"score": 85, "riskBand": "high"},
+            "classification": {"value": "hosting"},
+            "network": {"type": "hosting", "isp": "Dirty Cloud"},
+            "insights": {"purity": {"isBroadcast": True, "registeredCountry": "US", "locatedCountry": "DE"}},
+            "fields": {"ispName": {"value": "Dirty Cloud"}},
+        },
+    }
+
+    async def _mock_lookup(self, target_ip: str, **kwargs):
+        return reports_by_ip[target_ip]
+
+    monkeypatch.setattr(api_module, "probe_node_exit_ip_fast", _mock_fast_probe)
+    monkeypatch.setattr(IpIntelService, "lookup_ip", _mock_lookup)
+
+    store = StateStore(tmp_path / "assignments.json")
+    app = create_app(store=store, engine=_StoppedEngine())
+
+    lines = "\n".join(
+        [
+            "vless://00000000-0000-0000-0000-000000000001@5.5.5.5:443?security=tls#UntestedNode",
+            "vless://00000000-0000-0000-0000-000000000002@4.4.4.4:443?security=tls#HighIdcNode",
+            "vless://00000000-0000-0000-0000-000000000003@3.3.3.3:443?security=tls#LowBroadcastIdcNode",
+            "vless://00000000-0000-0000-0000-000000000004@2.2.2.2:443?security=tls#LowBroadcastResNode",
+            "vless://00000000-0000-0000-0000-000000000005@1.1.1.1:443?security=tls#LowNativeResNode",
+        ]
+    )
+
+    with TestClient(app) as client:
+        imported = client.post("/api/import", json={"text": lines})
+        assert imported.status_code == 200
+        tags_by_name = {item["name"]: item["tag"] for item in imported.json()["nodes"]}
+
+        for name in ("HighIdcNode", "LowBroadcastIdcNode", "LowBroadcastResNode", "LowNativeResNode"):
+            r = client.post("/api/ip-recon/node", json={"node_tag": tags_by_name[name]})
+            assert r.status_code == 200
+
+        sorted_resp = client.get("/api/nodes", params={"sort": "ip_quality"})
+        assert sorted_resp.status_code == 200
+        ordered = sorted_resp.json()["nodes"]
+        assert [n["name"] for n in ordered] == [
+            "LowNativeResNode",
+            "LowBroadcastResNode",
+            "LowBroadcastIdcNode",
+            "HighIdcNode",
+            "UntestedNode",
+        ]
+        assert ordered[0]["ip_intel"]["ip_type"] == "residential"
+        assert ordered[0]["ip_intel"]["is_broadcast"] is False
+        assert ordered[-1]["ip_intel"] is None
+
+
+def test_ip_recon_batch_start_deduplicates_ips_and_persists_summaries(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.ip_intel.ensure_ip_recon_env_loaded", lambda: None)
+
+    async def _mock_temp_test(nodes, **kwargs):
+        assert kwargs.get("include_exit_ip") is True
+        mapping = {}
+        for idx, node in enumerate(nodes):
+            exit_ip = "1.1.1.1" if idx < 2 else "8.8.4.4"
+            mapping[node.tag] = LatencyResult(alive=True, delay=30 + idx * 10, exit_ip=exit_ip)
+        return mapping
+
+    looked_up_ips: list[str] = []
+
+    async def _mock_lookup(self, target_ip: str, **kwargs):
+        looked_up_ips.append(target_ip)
+        if target_ip == "1.1.1.1":
+            return {
+                "ip": "1.1.1.1",
+                "verdict": {"score": 12, "riskBand": "low"},
+                "classification": {"value": "residential"},
+                "network": {"type": "residential", "isp": "AT&T Fiber"},
+                "insights": {"purity": {"isBroadcast": False, "registeredCountry": "US", "locatedCountry": "US"}},
+                "fields": {"ispName": {"value": "AT&T Fiber"}},
+            }
+        return {
+            "ip": target_ip,
+            "verdict": {"score": 42, "riskBand": "medium"},
+            "classification": {"value": "hosting"},
+            "network": {"type": "hosting", "isp": "Cloud Corp"},
+            "insights": {"purity": {"isBroadcast": True, "registeredCountry": "US", "locatedCountry": "JP"}},
+            "fields": {"ispName": {"value": "Cloud Corp"}},
+        }
+
+    monkeypatch.setattr(api_module, "test_nodes_with_temporary_engine", _mock_temp_test)
+    monkeypatch.setattr(IpIntelService, "lookup_ip", _mock_lookup)
+
+    store = StateStore(tmp_path / "assignments.json")
+    app = create_app(store=store, engine=_StoppedEngine())
+
+    lines = "\n".join(
+        [
+            "vless://00000000-0000-0000-0000-000000000011@shared-a.example.com:443?security=tls#SharedExitA",
+            "vless://00000000-0000-0000-0000-000000000012@shared-b.example.com:443?security=tls#SharedExitB",
+            "vless://00000000-0000-0000-0000-000000000013@cloud-c.example.com:443?security=tls#CloudExitC",
+        ]
+    )
+
+    with TestClient(app) as client:
+        imported = client.post("/api/import", json={"text": lines})
+        assert imported.status_code == 200
+        tags_by_name = {item["name"]: item["tag"] for item in imported.json()["nodes"]}
+
+        start_resp = client.post(
+            "/api/ip-recon/batch/start",
+            json={"only_alive": False, "fallback_server": False},
+        )
+        assert start_resp.status_code == 200
+        job_id = start_resp.json()["id"]
+
+        job = start_resp.json()
+        deadline = time.monotonic() + 5.0
+        while job["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            poll_resp = client.get(f"/api/ip-recon/batch/jobs/{job_id}")
+            assert poll_resp.status_code == 200
+            job = poll_resp.json()
+
+        assert job["status"] == "done"
+        assert job["total"] == 3
+        assert job["succeeded"] == 3
+        assert job["failed"] == 0
+        # Two nodes share 1.1.1.1, so IP recon upstream runs only once per unique exit IP.
+        assert len(looked_up_ips) == 2
+        assert set(looked_up_ips) == {"1.1.1.1", "8.8.4.4"}
+
+        nodes_resp = client.get("/api/nodes", params={"sort": "ip_quality"})
+        assert nodes_resp.status_code == 200
+        names = [n["name"] for n in nodes_resp.json()["nodes"]]
+        assert set(names[:2]) == {"SharedExitA", "SharedExitB"}
+        assert names[2] == "CloudExitC"
+        for node in nodes_resp.json()["nodes"]:
+            assert node["ip_intel"] is not None
+            assert node["ip_intel"]["target_source"] == "probed_exit"
+
+    persisted = store.load()
+    assert set(persisted.ip_recon_summaries.keys()) == set(tags_by_name.values())
+    assert persisted.ip_recon_summaries[tags_by_name["SharedExitA"]].ip == "1.1.1.1"
+    assert persisted.ip_recon_summaries[tags_by_name["CloudExitC"]].is_broadcast is True
