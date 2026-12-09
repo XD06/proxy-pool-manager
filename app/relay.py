@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import platform
 import re
@@ -137,8 +138,20 @@ def generate_reality_keypair(binary: Path) -> tuple[str, str]:
     return priv_match.group(1), pub_match.group(1)
 
 
-def generate_tls_keypair(binary: Path, domain: str = "localhost", months: int = 120) -> tuple[str, str, str]:
-    server_name = (domain or "").strip() or "localhost"
+DEFAULT_SELF_SIGNED_SNI = "www.bing.com"
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address((value or "").strip().strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def generate_tls_keypair(binary: Path, domain: str = DEFAULT_SELF_SIGNED_SNI, months: int = 120) -> tuple[str, str, str]:
+    raw_domain = (domain or "").strip()
+    server_name = DEFAULT_SELF_SIGNED_SNI if (not raw_domain or raw_domain.lower() == "localhost" or _is_ip_literal(raw_domain)) else raw_domain
     output = _run_sing_box_command(
         binary,
         ["generate", "tls-keypair", server_name, "-m", str(max(1, int(months)))],
@@ -216,9 +229,16 @@ def resolve_listener_public_port(listener: RelayListener) -> int:
 def _listener_sni(listener: RelayListener, tls_profile: TlsProfile | None, public_host: str) -> str:
     if listener.tls_mode == "reality":
         return (listener.reality_server_name or "www.microsoft.com").strip()
-    if tls_profile and (tls_profile.domain or "").strip():
-        return tls_profile.domain.strip()
-    return public_host
+    domain = (tls_profile.domain or "").strip() if tls_profile else ""
+    if tls_profile and tls_profile.mode == "self_signed":
+        if domain and domain.lower() != "localhost" and not _is_ip_literal(domain):
+            return domain
+        return DEFAULT_SELF_SIGNED_SNI
+    if domain:
+        return domain
+    if public_host and public_host.lower() != "localhost" and not _is_ip_literal(public_host):
+        return public_host
+    return DEFAULT_SELF_SIGNED_SNI
 
 
 def _listener_is_insecure(listener: RelayListener, tls_profile: TlsProfile | None) -> bool:
@@ -278,7 +298,7 @@ def build_relay_share_uri(
         return f"vless://{quote(route.uuid, safe='')}@{uri_host}:{port}?{urlencode(params)}#{fragment}"
 
     if proto == "hysteria2":
-        params = {"sni": sni}
+        params = {"sni": sni, "alpn": "h3"}
         if insecure:
             params["insecure"] = "1"
         if listener.obfs_type == "salamander" and listener.obfs_password:
@@ -292,7 +312,10 @@ def build_relay_share_uri(
             "alpn": "h3",
             "sni": sni,
             "udp_relay_mode": "native",
+            "heartbeat": "10s",
         }
+        if listener.zero_rtt_handshake:
+            params["reduce_rtt"] = "1"
         if insecure:
             params["allow_insecure"] = "1"
             params["insecure"] = "1"
@@ -302,7 +325,7 @@ def build_relay_share_uri(
         )
 
     if proto == "anytls":
-        params = {"sni": sni, "fp": "chrome"}
+        params = {"sni": sni, "alpn": "h2,http/1.1", "fp": "chrome"}
         if insecure:
             params["insecure"] = "1"
         return f"anytls://{quote(route.password, safe='')}@{uri_host}:{port}?{urlencode(params)}#{fragment}"
@@ -384,6 +407,7 @@ def build_relay_clash_proxy(
             "uuid": route.uuid,
             "tls": True,
             "udp": True,
+            "packet-encoding": "xudp",
             "servername": sni,
             "client-fingerprint": "chrome",
         }
@@ -398,6 +422,8 @@ def build_relay_clash_proxy(
             proxy["network"] = "tcp"
             if listener.flow:
                 proxy["flow"] = listener.flow
+                if listener.flow == "xtls-rprx-vision":
+                    proxy["smux"] = {"enabled": False}
         _add_transport(proxy)
         return proxy
 
@@ -432,6 +458,8 @@ def build_relay_clash_proxy(
             "password": route.password,
             "congestion-controller": listener.congestion_control or "bbr",
             "udp-relay-mode": "native",
+            "heartbeat-interval": 10000,
+            "request-timeout": 8000,
             "alpn": ["h3"],
             "sni": sni,
             "skip-cert-verify": insecure,
@@ -447,8 +475,12 @@ def build_relay_clash_proxy(
             "port": port,
             "password": route.password,
             "sni": sni,
+            "alpn": ["h2", "http/1.1"],
             "skip-cert-verify": insecure,
             "client-fingerprint": "chrome",
+            "idle-session-check-interval": 30,
+            "idle-session-timeout": 30,
+            "min-idle-session": 3,
             "udp": True,
         }
 
@@ -477,6 +509,7 @@ def build_relay_clash_proxy(
         }
         if listener.tls_mode == "tls":
             proxy["servername"] = sni
+            proxy["client-fingerprint"] = "chrome"
             if insecure:
                 proxy["skip-cert-verify"] = True
         _add_transport(proxy)
@@ -490,6 +523,7 @@ def build_relay_clash_proxy(
             "port": port,
             "password": route.password,
             "sni": sni,
+            "client-fingerprint": "chrome",
             "skip-cert-verify": insecure,
             "udp": True,
         }
@@ -523,9 +557,12 @@ def build_relay_singbox_outbound(
             tls["utls"] = {"enabled": True, "fingerprint": "chrome"}
         elif insecure:
             tls["insecure"] = True
-        if proto == "tuic":
+        if proto in {"tuic", "hysteria2"}:
             tls["alpn"] = ["h3"]
-        elif proto in {"anytls", "vless"}:
+        elif proto == "anytls":
+            tls["alpn"] = ["h2", "http/1.1"]
+            tls.setdefault("utls", {"enabled": True, "fingerprint": "chrome"})
+        elif proto == "vless":
             tls.setdefault("utls", {"enabled": True, "fingerprint": "chrome"})
         return tls
 
@@ -548,8 +585,10 @@ def build_relay_singbox_outbound(
             "uuid": route.uuid,
             "tls": _tls_obj(),
         }
-        if listener.transport_type == "tcp" and listener.flow:
-            outbound["flow"] = listener.flow
+        if listener.transport_type == "tcp":
+            outbound["packet_encoding"] = "xudp"
+            if listener.flow:
+                outbound["flow"] = listener.flow
         tr = _transport_obj()
         if tr:
             outbound["transport"] = tr
@@ -582,6 +621,7 @@ def build_relay_singbox_outbound(
             "password": route.password,
             "congestion_control": listener.congestion_control or "bbr",
             "udp_relay_mode": "native",
+            "heartbeat": "10s",
             "tls": _tls_obj(),
         }
         if listener.zero_rtt_handshake:
@@ -595,6 +635,9 @@ def build_relay_singbox_outbound(
             "server": host,
             "server_port": port,
             "password": route.password,
+            "idle_session_check_interval": "30s",
+            "idle_session_timeout": "60s",
+            "min_idle_session": 3,
             "tls": _tls_obj(),
         }
 
@@ -732,6 +775,7 @@ def render_relay_subscription(
                     "url": "http://www.gstatic.com/generate_204",
                     "interval": 300,
                     "tolerance": 50,
+                    "lazy": True,
                     "proxies": proxy_names,
                 }
             )
@@ -772,6 +816,7 @@ def render_relay_subscription(
         dns_cfg: dict[str, Any] = {
             "enable": True,
             "ipv6": False,
+            "cache-algorithm": "arc",
             "respect-rules": True,
             "enhanced-mode": "fake-ip",
             "fake-ip-range": "198.18.0.1/16",
@@ -785,6 +830,7 @@ def render_relay_subscription(
             "nameserver": ["https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"],
         }
         if not global_proxy:
+            dns_cfg["direct-nameserver"] = ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
             dns_cfg["nameserver-policy"] = {
                 "geosite:cn,private,apple-cn,microsoft@cn,steam@cn": [
                     "https://dns.alidns.com/dns-query",
@@ -800,6 +846,13 @@ def render_relay_subscription(
             "ipv6": False,
             "unified-delay": True,
             "tcp-concurrent": True,
+            "keep-alive-interval": 15,
+            "keep-alive-idle": 600,
+            "global-client-fingerprint": "chrome",
+            "profile": {
+                "store-selected": True,
+                "store-fake-ip": True,
+            },
         }
         if not global_proxy:
             doc["geodata-mode"] = True
@@ -841,6 +894,7 @@ def render_relay_subscription(
                     {"tag": "remote", "type": "udp", "server": "1.1.1.1", "detour": "proxy"},
                     {"tag": "local", "type": "local"},
                 ],
+                "strategy": "prefer_ipv4",
                 "final": "remote",
             },
             "inbounds": [

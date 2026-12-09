@@ -130,6 +130,7 @@ def _build_relay_tls(
                     },
                     "private_key": listener.reality_private_key,
                     "short_id": list(listener.reality_short_ids or ["1a2b3c4d"]),
+                    "max_time_difference": "2m",
                 },
             },
             None,
@@ -181,6 +182,26 @@ def _build_relay_transport(listener: RelayListener) -> dict[str, Any] | None:
     return None
 
 
+_ANYTLS_DEFAULT_PADDING_SCHEME = [
+    "stop=8",
+    "0=30-30",
+    "1=100-400",
+    "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000",
+    "3=9-9,500-1000",
+    "4=500-1000",
+    "5=500-1000",
+    "6=500-1000",
+    "7=500-1000",
+]
+
+
+def _tls_with_alpn(tls_block: dict[str, Any] | None, alpn: list[str]) -> dict[str, Any]:
+    tls = dict(tls_block) if tls_block else {"enabled": True}
+    if alpn and not tls.get("alpn"):
+        tls["alpn"] = list(alpn)
+    return tls
+
+
 def _build_relay_inbound(
     listener: RelayListener,
     active_routes: list[RelayRoute],
@@ -213,7 +234,7 @@ def _build_relay_inbound(
             for route in active_routes
         ]
         if tls_block:
-            inbound["tls"] = tls_block
+            inbound["tls"] = dict(tls_block)
         transport = _build_relay_transport(listener)
         if transport:
             inbound["transport"] = transport
@@ -225,9 +246,10 @@ def _build_relay_inbound(
             inbound["up_mbps"] = int(listener.up_mbps)
         if listener.down_mbps > 0:
             inbound["down_mbps"] = int(listener.down_mbps)
+        inbound["ignore_client_bandwidth"] = False
         if listener.obfs_type == "salamander" and listener.obfs_password:
             inbound["obfs"] = {"type": "salamander", "password": listener.obfs_password}
-        inbound["tls"] = tls_block or {"enabled": True}
+        inbound["tls"] = _tls_with_alpn(tls_block, ["h3"])
         return inbound
 
     if proto == "tuic":
@@ -236,14 +258,17 @@ def _build_relay_inbound(
             for route in active_routes
         ]
         inbound["congestion_control"] = listener.congestion_control or "bbr"
+        inbound["auth_timeout"] = "5s"
+        inbound["heartbeat"] = "10s"
         if listener.zero_rtt_handshake:
             inbound["zero_rtt_handshake"] = True
-        inbound["tls"] = tls_block or {"enabled": True}
+        inbound["tls"] = _tls_with_alpn(tls_block, ["h3"])
         return inbound
 
     if proto == "anytls":
         inbound["users"] = [{"name": route.auth_user, "password": route.password} for route in active_routes]
-        inbound["tls"] = tls_block or {"enabled": True}
+        inbound["padding_scheme"] = list(_ANYTLS_DEFAULT_PADDING_SCHEME)
+        inbound["tls"] = _tls_with_alpn(tls_block, ["h2", "http/1.1"])
         return inbound
 
     if proto == "shadowsocks":
@@ -261,12 +286,12 @@ def _build_relay_inbound(
         if transport:
             inbound["transport"] = transport
         if tls_block:
-            inbound["tls"] = tls_block
+            inbound["tls"] = dict(tls_block)
         return inbound
 
     if proto == "trojan":
         inbound["users"] = [{"name": route.auth_user, "password": route.password} for route in active_routes]
-        inbound["tls"] = tls_block or {"enabled": True}
+        inbound["tls"] = dict(tls_block) if tls_block else {"enabled": True}
         transport = _build_relay_transport(listener)
         if transport:
             inbound["transport"] = transport
@@ -308,10 +333,38 @@ def generate_config(
         if node.tag not in used_tags:
             outbound = dict(node.outbound)
             outbound["tag"] = node.tag
-            if outbound.get("type") == "anytls":
+            ob_type = outbound.get("type")
+            if ob_type in {"anytls", "tuic", "hysteria2"}:
                 outbound.pop("tcp_fast_open", None)
             else:
                 outbound["tcp_fast_open"] = True
+            outbound.setdefault("connect_timeout", "8s")
+            if ob_type not in {"tuic", "hysteria2"}:
+                outbound.setdefault("tcp_keep_alive", "30s")
+                outbound.setdefault("tcp_keep_alive_interval", "10s")
+            if ob_type == "anytls":
+                if isinstance(outbound.get("tls"), dict):
+                    tls_copy = dict(outbound["tls"])
+                    tls_copy.setdefault("alpn", ["h2", "http/1.1"])
+                    outbound["tls"] = tls_copy
+                if include_clash_api:
+                    outbound.setdefault("idle_session_check_interval", "30s")
+                    outbound.setdefault("idle_session_timeout", "60s")
+                    outbound.setdefault("min_idle_session", 3)
+            elif ob_type == "tuic":
+                outbound.setdefault("congestion_control", "bbr")
+                if not outbound.get("udp_over_stream"):
+                    outbound.setdefault("udp_relay_mode", "native")
+                outbound.setdefault("heartbeat", "10s")
+                if isinstance(outbound.get("tls"), dict):
+                    tls_copy = dict(outbound["tls"])
+                    tls_copy.setdefault("alpn", ["h3"])
+                    outbound["tls"] = tls_copy
+            elif ob_type == "hysteria2":
+                if isinstance(outbound.get("tls"), dict):
+                    tls_copy = dict(outbound["tls"])
+                    tls_copy.setdefault("alpn", ["h3"])
+                    outbound["tls"] = tls_copy
             outbounds.append(outbound)
             used_tags.add(node.tag)
         return node
@@ -343,7 +396,7 @@ def generate_config(
                 "listen_port": item["listen_port"],
             }
         )
-        rules.append({"inbound": [inbound_tag], "action": "sniff"})
+        rules.append({"inbound": [inbound_tag], "action": "sniff", "timeout": "50ms"})
         if domain_resolve_strategy:
             rules.append({"inbound": [inbound_tag], "action": "resolve", "strategy": domain_resolve_strategy})
         rules.append({"inbound": [inbound_tag], "action": "route", "outbound": node.tag})
@@ -376,12 +429,11 @@ def generate_config(
         inbound_obj = _build_relay_inbound(listener, active_routes, tls_block, proxy_listen_host)
         inbound_tag = inbound_obj["tag"]
         inbounds.append(inbound_obj)
-        rules.append({"inbound": [inbound_tag], "action": "sniff"})
-        if domain_resolve_strategy:
-            rules.append({"inbound": [inbound_tag], "action": "resolve", "strategy": domain_resolve_strategy})
 
         single_user = effective_single_user(listener)
         seen_auth_users: set[str] = set()
+        listener_rules: list[dict[str, Any]] = []
+        listener_needs_sniff = bool(domain_resolve_strategy)
         for route in active_routes:
             if not single_user:
                 if not route.auth_user or route.auth_user in seen_auth_users:
@@ -443,9 +495,16 @@ def generate_config(
 
             if needs_tcp_protection:
                 needs_relay_dns = True
-                rules.append({**matcher, "protocol": "dns", "action": "hijack-dns"})
-                rules.append({**matcher, "network": "udp", "port": 443, "action": "reject"})
-            rules.append({**matcher, "action": "route", "outbound": target_tag})
+                listener_needs_sniff = True
+                listener_rules.append({**matcher, "protocol": "dns", "action": "hijack-dns"})
+                listener_rules.append({**matcher, "network": "udp", "port": 443, "action": "reject"})
+            listener_rules.append({**matcher, "action": "route", "outbound": target_tag})
+
+        if listener_needs_sniff:
+            rules.append({"inbound": [inbound_tag], "action": "sniff", "timeout": "50ms"})
+        if domain_resolve_strategy:
+            rules.append({"inbound": [inbound_tag], "action": "resolve", "strategy": domain_resolve_strategy})
+        rules.extend(listener_rules)
 
     outbounds.append({"type": "direct", "tag": "direct"})
 
@@ -460,23 +519,22 @@ def generate_config(
         "route": {
             "rules": rules,
             "final": "direct",
-            "auto_detect_interface": True,
+            "default_domain_resolver": "dns_direct",
         },
     }
 
     if cert_providers:
         config["certificate_providers"] = [cert_providers[tag] for tag in sorted(cert_providers)]
 
-    if domain_resolve_strategy or needs_relay_dns:
-        servers: list[dict[str, Any]] = [{"tag": "dns_direct", "type": "local"}]
-        dns_cfg: dict[str, Any] = {"servers": servers}
-        if domain_resolve_strategy:
-            dns_cfg["strategy"] = domain_resolve_strategy
-        if needs_relay_dns:
-            servers.append({"tag": "dns_remote", "type": "udp", "server": "1.1.1.1"})
-            dns_cfg["final"] = "dns_remote"
-        config["dns"] = dns_cfg
-        config["route"]["default_domain_resolver"] = "dns_direct"
+    servers: list[dict[str, Any]] = [{"tag": "dns_direct", "type": "local"}]
+    dns_cfg: dict[str, Any] = {
+        "servers": servers,
+        "strategy": domain_resolve_strategy or "prefer_ipv4",
+    }
+    if needs_relay_dns:
+        servers.append({"tag": "dns_remote", "type": "udp", "server": "1.1.1.1"})
+        dns_cfg["final"] = "dns_remote"
+    config["dns"] = dns_cfg
 
     if include_clash_api:
         config["experimental"] = {

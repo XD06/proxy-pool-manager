@@ -818,3 +818,76 @@ def test_relay_clash_api_traffic_sampling_and_live_metrics(tmp_path, monkeypatch
 
     node_rows = client.get("/api/traffic/entities", params={"type": "node"}).json()["items"]
     assert any(row["entity_id"] == exit_tag and row["download"] == 10000 for row in node_rows)
+
+
+def test_relay_protocol_exports_sni_disguise_keepalive_and_batch_check(tmp_path, monkeypatch):
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    self_prof = client.post(
+        "/api/relay/tls-profiles",
+        json={"name": "Self-Local", "mode": "self_signed", "domain": "localhost"},
+    ).json()["profile"]
+    l_tuic = client.post(
+        "/api/relay/listeners",
+        json={"name": "TUIC-In", "protocol": "tuic", "listen_port": 42101, "tls_mode": "tls", "tls_profile_id": self_prof["id"]},
+    ).json()["listener"]
+    l_anytls = client.post(
+        "/api/relay/listeners",
+        json={"name": "AnyTLS-In", "protocol": "anytls", "listen_port": 42102, "tls_mode": "tls", "tls_profile_id": self_prof["id"]},
+    ).json()["listener"]
+    l_vless = client.post(
+        "/api/relay/listeners",
+        json={"name": "VLESS-In", "protocol": "vless", "listen_port": 42103, "tls_mode": "reality"},
+    ).json()["listener"]
+
+    r_tuic = client.post("/api/relay/routes", json={"name": "TUIC-Direct", "listener_id": l_tuic["id"], "target_type": "direct"}).json()["route"]
+    r_anytls = client.post("/api/relay/routes", json={"name": "AnyTLS-Direct", "listener_id": l_anytls["id"], "target_type": "direct"}).json()["route"]
+    r_vless = client.post("/api/relay/routes", json={"name": "VLESS-Direct", "listener_id": l_vless["id"], "target_type": "direct"}).json()["route"]
+
+    # Exported Clash profile must use www.bing.com (never localhost), keep-alive, and protocol tuning
+    sub_token = client.get("/api/relay/subscription-info").json()["token"]
+    clash_doc = yaml.safe_load(client.get(f"/api/relay/subscribe/{sub_token}?format=clash").text)
+    assert clash_doc["keep-alive-interval"] == 15
+    assert clash_doc["keep-alive-idle"] == 600
+    assert clash_doc["global-client-fingerprint"] == "chrome"
+    assert clash_doc["profile"]["store-selected"] is True
+    assert clash_doc["dns"]["cache-algorithm"] == "arc"
+    assert clash_doc["proxy-groups"][1]["lazy"] is True
+
+    by_name = {p["name"]: p for p in clash_doc["proxies"]}
+    assert by_name["TUIC-Direct"]["sni"] == "www.bing.com"
+    assert by_name["TUIC-Direct"]["alpn"] == ["h3"]
+    assert by_name["TUIC-Direct"]["heartbeat-interval"] == 10000
+    assert by_name["TUIC-Direct"]["request-timeout"] == 8000
+    assert by_name["AnyTLS-Direct"]["sni"] == "www.bing.com"
+    assert by_name["AnyTLS-Direct"]["alpn"] == ["h2", "http/1.1"]
+    assert by_name["AnyTLS-Direct"]["min-idle-session"] == 3
+    assert by_name["VLESS-Direct"]["packet-encoding"] == "xudp"
+    assert by_name["VLESS-Direct"]["smux"] == {"enabled": False}
+
+    # Batch check runs all routes in ONE temporary sing-box call
+    assert client.post("/api/relay/apply").status_code == 200
+    batch_calls = []
+
+    async def fake_batch_temp(nodes, **kwargs):
+        batch_calls.append(len(nodes))
+        return {node.tag: LatencyResult(alive=True, delay=33, exit_ip="203.0.113.77") for node in nodes}
+
+    async def fake_geo(ip, state, **kwargs):
+        return GeoIpResult(ip=ip, country="Japan", country_code="JP")
+
+    monkeypatch.setattr(relay_routes_module, "test_nodes_with_temporary_engine", fake_batch_temp)
+    monkeypatch.setattr(api_module, "lookup_geoip", fake_geo)
+
+    resp = client.post(
+        "/api/relay/routes/check-batch",
+        json={"route_ids": [r_tuic["id"], r_anytls["id"], r_vless["id"]]},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert batch_calls == [3]
+    assert body["total"] == 3 and body["passed"] == 3 and body["failed"] == 0
+    assert body["results"][r_tuic["id"]]["exit_ip"] == "203.0.113.77"

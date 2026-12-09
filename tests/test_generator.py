@@ -298,3 +298,100 @@ def test_generated_all_protocol_relay_config_passes_real_sing_box_check(tmp_path
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_relay_protocol_alpn_tuning_dns_and_no_udp_tfo():
+    tuic_node = ProxyNode(
+        tag="node-tuic-1",
+        name="TUIC-Exit",
+        type="tuic",
+        server="tuic.example.com",
+        server_port=443,
+        outbound={
+            "type": "tuic",
+            "tag": "node-tuic-1",
+            "server": "tuic.example.com",
+            "server_port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "password": "pw",
+            "tls": {"enabled": True, "server_name": "www.bing.com"},
+        },
+    )
+    hy2_node = ProxyNode(
+        tag="node-hy2-1",
+        name="HY2-Exit",
+        type="hysteria2",
+        server="hy2.example.com",
+        server_port=443,
+        outbound={
+            "type": "hysteria2",
+            "tag": "node-hy2-1",
+            "server": "hy2.example.com",
+            "server_port": 443,
+            "password": "pw",
+            "tls": {"enabled": True, "server_name": "www.bing.com"},
+        },
+    )
+    anytls_node = ProxyNode(
+        tag="node-anytls-1",
+        name="AnyTLS-Exit",
+        type="anytls",
+        server="anytls.example.com",
+        server_port=443,
+        outbound={
+            "type": "anytls",
+            "tag": "node-anytls-1",
+            "server": "anytls.example.com",
+            "server_port": 443,
+            "password": "pw",
+            "tls": {"enabled": True, "server_name": "www.bing.com"},
+        },
+    )
+    tls_self = TlsProfile(id="ts", name="Self", mode="self_signed", domain="localhost", cert_pem="CERT", key_pem="KEY")
+    listeners = [
+        RelayListener(id="lt", name="TUIC", protocol="tuic", listen_port=28001, tls_mode="tls", tls_profile_id="ts"),
+        RelayListener(id="lh", name="HY2", protocol="hysteria2", listen_port=28002, tls_mode="tls", tls_profile_id="ts"),
+        RelayListener(id="la", name="AnyTLS", protocol="anytls", listen_port=28003, tls_mode="tls", tls_profile_id="ts"),
+        RelayListener(id="lv", name="VLESS", protocol="vless", listen_port=28004, tls_mode="reality", reality_private_key="priv", reality_public_key="pub", reality_short_ids=["abcd1234"]),
+    ]
+    routes = [
+        RelayRoute(id="rt", name="T", listener_id="lt", auth_user="u_t", uuid="11111111-1111-4111-8111-111111111111", password="p", target_type="node", target_node_tag="node-tuic-1"),
+        RelayRoute(id="rh", name="H", listener_id="lh", auth_user="u_h", password="p", target_type="node", target_node_tag="node-hy2-1"),
+        RelayRoute(id="ra", name="A", listener_id="la", auth_user="u_a", password="p", target_type="node", target_node_tag="node-anytls-1"),
+        RelayRoute(id="rv", name="V", listener_id="lv", auth_user="u_v", uuid="22222222-2222-4222-8222-222222222222", target_type="direct"),
+    ]
+    cfg = generate_config(
+        [tuic_node, hy2_node, anytls_node],
+        {},
+        tls_profiles=[tls_self],
+        relay_listeners=listeners,
+        relay_routes=routes,
+    )
+    inbounds = {item["tag"]: item for item in cfg["inbounds"]}
+    assert inbounds["relay-in-lt"]["tls"]["alpn"] == ["h3"]
+    assert inbounds["relay-in-lt"]["auth_timeout"] == "5s"
+    assert inbounds["relay-in-lt"]["heartbeat"] == "10s"
+    assert inbounds["relay-in-lh"]["tls"]["alpn"] == ["h3"]
+    assert inbounds["relay-in-lh"]["ignore_client_bandwidth"] is False
+    assert "up_mbps" not in inbounds["relay-in-lh"]
+    assert "down_mbps" not in inbounds["relay-in-lh"]
+    assert inbounds["relay-in-la"]["tls"]["alpn"] == ["h2", "http/1.1"]
+    assert inbounds["relay-in-la"]["padding_scheme"]
+    assert inbounds["relay-in-lv"]["tls"]["reality"]["max_time_difference"] == "2m"
+
+    outbounds = {item["tag"]: item for item in cfg["outbounds"]}
+    assert "tcp_fast_open" not in outbounds["node-tuic-1"]
+    assert outbounds["node-tuic-1"]["tls"]["alpn"] == ["h3"]
+    assert outbounds["node-tuic-1"]["heartbeat"] == "10s"
+    assert "tcp_fast_open" not in outbounds["node-hy2-1"]
+    assert outbounds["node-hy2-1"]["tls"]["alpn"] == ["h3"]
+    assert "tcp_fast_open" not in outbounds["node-anytls-1"]
+    assert outbounds["node-anytls-1"]["min_idle_session"] == 3
+    assert outbounds["node-anytls-1"]["tls"]["alpn"] == ["h2", "http/1.1"]
+
+    # Pure relay routes must not stall behind sniff rules
+    assert not any(r.get("action") == "sniff" for r in cfg["route"]["rules"])
+    # DNS resolver + IPv4 preference always set; auto_detect_interface omitted on server
+    assert cfg["dns"]["strategy"] == "prefer_ipv4"
+    assert cfg["route"]["default_domain_resolver"] == "dns_direct"
+    assert "auto_detect_interface" not in cfg["route"]

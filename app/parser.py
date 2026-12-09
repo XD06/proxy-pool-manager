@@ -96,6 +96,20 @@ def _duration(value: object) -> str | None:
     return f"{text}s" if re.fullmatch(r"\d+(?:\.\d+)?", text) else text
 
 
+def _tuic_heartbeat_duration(value: object) -> str | None:
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return None
+    if re.fullmatch(r"\d+", text):
+        num = int(text)
+        # Mihomo/Clash YAML specifies heartbeat-interval in milliseconds (e.g. 10000 = 10s),
+        # while URI links typically specify seconds (e.g. 10 = 10s).
+        if num >= 1000:
+            return f"{num}ms"
+        return f"{num}s"
+    return _duration(text)
+
+
 def _nonnegative_int(value: object, field: str) -> int:
     number = int(value)
     if number < 0:
@@ -259,6 +273,11 @@ def parse_hysteria2(link: str) -> ProxyNode:
     insecure = params.get("insecure") or params.get("allowInsecure")
     if insecure in {"1", "true", "True"}:
         outbound["tls"]["insecure"] = True
+    alpn = params.get("alpn")
+    if alpn:
+        outbound["tls"]["alpn"] = [item for item in alpn.split(",") if item]
+    else:
+        outbound["tls"]["alpn"] = ["h3"]
     obfs = params.get("obfs")
     obfs_password = params.get("obfs-password") or params.get("obfs_password")
     if obfs:
@@ -309,23 +328,27 @@ def parse_tuic(link: str) -> ProxyNode:
             tls_alpn.extend(item for item in value.split(",") if item)
         if tls_alpn:
             outbound["tls"]["alpn"] = tls_alpn
-    if _truthy(params.get("allowInsecure") or params.get("insecure") or params.get("skip-cert-verify")):
+    if not outbound["tls"].get("alpn"):
+        outbound["tls"]["alpn"] = ["h3"]
+    if _truthy(params.get("allowInsecure") or params.get("insecure") or params.get("skip-cert-verify") or params.get("allow_insecure")):
         outbound["tls"]["insecure"] = True
-    congestion = params.get("congestion_control") or params.get("congestion-control")
-    if congestion:
-        outbound["congestion_control"] = congestion
+    congestion = params.get("congestion_control") or params.get("congestion-control") or "bbr"
+    outbound["congestion_control"] = congestion
     # sing-box rejects configs that set both fields; udp_over_stream wins.
     if _truthy(params.get("udp_over_stream") or params.get("udp-over-stream")):
         outbound["udp_over_stream"] = True
     else:
-        udp_relay_mode = params.get("udp_relay_mode") or params.get("udp-relay-mode")
-        if udp_relay_mode:
-            outbound["udp_relay_mode"] = udp_relay_mode
-    if _truthy(params.get("zero_rtt_handshake") or params.get("zero-rtt-handshake")):
+        udp_relay_mode = params.get("udp_relay_mode") or params.get("udp-relay-mode") or "native"
+        outbound["udp_relay_mode"] = udp_relay_mode
+    if _truthy(
+        params.get("zero_rtt_handshake")
+        or params.get("zero-rtt-handshake")
+        or params.get("reduce_rtt")
+        or params.get("reduce-rtt")
+    ):
         outbound["zero_rtt_handshake"] = True
     heartbeat = params.get("heartbeat") or params.get("heartbeat_interval") or params.get("heartbeat-interval")
-    if heartbeat:
-        outbound["heartbeat"] = _duration(heartbeat)
+    outbound["heartbeat"] = _tuic_heartbeat_duration(heartbeat) if heartbeat else "10s"
     return _build_node(_clean_name(parsed.fragment, parsed.hostname or "tuic"), "tuic", outbound)
 
 
@@ -363,6 +386,8 @@ def parse_anytls(link: str) -> ProxyNode:
         alpn = [item for value in alpn_values for item in value.split(",") if item]
         if alpn:
             outbound["tls"]["alpn"] = alpn
+    if not outbound["tls"].get("alpn"):
+        outbound["tls"]["alpn"] = ["h2", "http/1.1"]
 
     for target, aliases in {
         "idle_session_check_interval": ("idle_session_check_interval", "idle-session-check-interval"),
@@ -900,12 +925,18 @@ def parse_clash_yaml(text: str) -> tuple[list[ProxyNode], list[str]]:
                 tls = _clash_tls(proxy) or {"enabled": True, "server_name": proxy.get("sni") or proxy["server"]}
                 outbound["tls"] = tls
             elif ptype == "hysteria2":
+                hy2_tls = _clash_tls(proxy) or {"enabled": True, "server_name": proxy.get("sni") or proxy["server"]}
+                hy2_alpn = proxy.get("alpn")
+                if hy2_alpn:
+                    hy2_tls["alpn"] = list(hy2_alpn) if isinstance(hy2_alpn, list) else [item for item in str(hy2_alpn).split(",") if item]
+                elif not hy2_tls.get("alpn"):
+                    hy2_tls["alpn"] = ["h3"]
                 outbound = {
                     "type": "hysteria2",
                     "server": proxy["server"],
                     "server_port": int(proxy["port"]),
                     "password": str(proxy.get("password") or proxy.get("auth") or ""),
-                    "tls": _clash_tls(proxy) or {"enabled": True, "server_name": proxy.get("sni") or proxy["server"]},
+                    "tls": hy2_tls,
                 }
                 ports = proxy.get("ports") or proxy.get("mport")
                 if ports:
@@ -934,6 +965,8 @@ def parse_clash_yaml(text: str) -> tuple[list[ProxyNode], list[str]]:
                 alpn = proxy.get("alpn")
                 if alpn:
                     tls["alpn"] = list(alpn) if isinstance(alpn, list) else [item for item in str(alpn).split(",") if item]
+                else:
+                    tls["alpn"] = ["h3"]
                 outbound = {
                     "type": "tuic",
                     "server": proxy["server"],
@@ -942,21 +975,18 @@ def parse_clash_yaml(text: str) -> tuple[list[ProxyNode], list[str]]:
                     "password": password,
                     "tls": tls,
                 }
-                congestion = proxy.get("congestion-controller") or proxy.get("congestion-control")
-                if congestion:
-                    outbound["congestion_control"] = str(congestion)
+                congestion = proxy.get("congestion-controller") or proxy.get("congestion-control") or "bbr"
+                outbound["congestion_control"] = str(congestion)
                 # sing-box rejects configs that set both fields; udp_over_stream wins.
                 if proxy.get("udp-over-stream"):
                     outbound["udp_over_stream"] = True
                 else:
-                    udp_relay_mode = proxy.get("udp-relay-mode")
-                    if udp_relay_mode:
-                        outbound["udp_relay_mode"] = str(udp_relay_mode)
+                    udp_relay_mode = proxy.get("udp-relay-mode") or "native"
+                    outbound["udp_relay_mode"] = str(udp_relay_mode)
                 if proxy.get("reduce-rtt") or proxy.get("zero-rtt-handshake"):
                     outbound["zero_rtt_handshake"] = True
                 heartbeat = proxy.get("heartbeat-interval") or proxy.get("heartbeat")
-                if heartbeat:
-                    outbound["heartbeat"] = _duration(heartbeat)
+                outbound["heartbeat"] = _tuic_heartbeat_duration(heartbeat) if heartbeat else "10s"
             elif ptype == "anytls":
                 password = str(proxy.get("password") or "")
                 if not password:
@@ -973,6 +1003,8 @@ def parse_clash_yaml(text: str) -> tuple[list[ProxyNode], list[str]]:
                 alpn = proxy.get("alpn")
                 if alpn:
                     tls["alpn"] = list(alpn) if isinstance(alpn, list) else [item for item in str(alpn).split(",") if item]
+                else:
+                    tls["alpn"] = ["h2", "http/1.1"]
                 port = int(proxy["port"])
                 if not 1 <= port <= 65535:
                     raise ValueError("AnyTLS port must be between 1 and 65535")

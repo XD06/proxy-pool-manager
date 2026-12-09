@@ -288,9 +288,18 @@ async def validate_proxy_port(
             if len(test_urls) > 1 and not use_fallback:
                 # Explicit multi-target checks fetch concurrently; gather keeps
                 # the request order for the per-URL report.
-                target_results = list(
-                    await asyncio.gather(*(_fetch_one_test_url(client, url) for url in test_urls))
-                )
+                if include_exit_ip:
+                    target_results_raw, exit_pair = await asyncio.gather(
+                        asyncio.gather(*(_fetch_one_test_url(client, url) for url in test_urls)),
+                        _query_exit_ip_with_budget(client),
+                    )
+                    target_results = list(target_results_raw)
+                    exit_ip, exit_error = exit_pair
+                else:
+                    target_results = list(
+                        await asyncio.gather(*(_fetch_one_test_url(client, url) for url in test_urls))
+                    )
+                    exit_ip, exit_error = None, None
                 ok_results = [item for item in target_results if item["ok"]]
                 if not ok_results:
                     raise RuntimeError("; ".join(item.get("error") or f"{item['url']}: HTTP {item.get('status_code')}" for item in target_results))
@@ -302,12 +311,21 @@ async def validate_proxy_port(
                     "fallback_notice": None,
                     "target_results": target_results,
                 }
+            elif include_exit_ip:
+                # Run latency probe and exit-IP lookup in parallel so checking
+                # exit IP does not double total per-node probe time.
+                probe_task = asyncio.create_task(_fetch_first_test_url(client, test_urls))
+                exit_task = asyncio.create_task(_query_exit_ip_with_budget(client))
+                try:
+                    result = await probe_task
+                except Exception:
+                    exit_task.cancel()
+                    await asyncio.gather(exit_task, return_exceptions=True)
+                    raise
+                exit_ip, exit_error = await exit_task
             else:
                 result = await _fetch_first_test_url(client, test_urls)
-            exit_ip = None
-            exit_error = None
-            if include_exit_ip:
-                exit_ip, exit_error = await _query_exit_ip_with_budget(client)
+                exit_ip, exit_error = None, None
             return LatencyResult(
                 alive=True,
                 delay=result["elapsed_ms"],

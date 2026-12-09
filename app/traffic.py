@@ -33,6 +33,10 @@ class TrafficStore:
             connection = sqlite3.connect(self.path, timeout=5)
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA cache_size=-4000")
+            connection.execute("PRAGMA busy_timeout=5000")
             self._local.connection = connection
         return connection
 

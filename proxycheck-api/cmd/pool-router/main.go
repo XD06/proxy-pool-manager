@@ -224,6 +224,15 @@ func (l *listener) pick(exclude map[*backend]bool) *backend {
 }
 
 func (l *listener) pickFromSchedule(exclude map[*backend]bool) *backend {
+	// Zero-allocation fast path for fixed single-backend listeners (most ports).
+	if len(l.backends) == 1 {
+		b := l.backends[0]
+		if b.Enabled && !b.Draining && !exclude[b] {
+			l.cursor.Add(1)
+			return b
+		}
+		return nil
+	}
 	items := l.available()
 	schedule := make([]*backend, 0, len(items))
 	for _, item := range items {
@@ -271,7 +280,7 @@ func tuneTCPConn(conn net.Conn) {
 
 var copyBufPool = sync.Pool{
 	New: func() any {
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, 128*1024)
 		return &buf
 	},
 }

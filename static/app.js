@@ -4653,8 +4653,8 @@ function openListenerForm(listener = null, preset = null) {
   $("relayListenerWsPath").value = listener?.ws_path || "/ws";
   $("relayListenerWsHost").value = listener?.ws_host || "";
   $("relayListenerGrpcService").value = listener?.grpc_service_name || "grpc";
-  $("relayListenerUpMbps").value = String(listener?.up_mbps ?? 100);
-  $("relayListenerDownMbps").value = String(listener?.down_mbps ?? 200);
+  $("relayListenerUpMbps").value = String(listener?.up_mbps ?? 0);
+  $("relayListenerDownMbps").value = String(listener?.down_mbps ?? 0);
   $("relayListenerObfsType").value = listener?.obfs_type || "none";
   $("relayListenerObfsPass").value = listener?.obfs_password || "";
   $("relayListenerCongestion").value = listener?.congestion_control || "bbr";
@@ -6284,34 +6284,22 @@ $("relayCheckAllBtn")?.addEventListener("click", () => {
     const btn = $("relayCheckAllBtn");
     _relayBatchChecking = true;
     btn.disabled = true;
-    let done = 0;
-    let okCount = 0;
-    let failCount = 0;
-    const queue = [...targets];
-    const updateLabel = () => {
-      btn.textContent = `验真中 ${done}/${targets.length}…`;
-    };
-    updateLabel();
+    btn.textContent = `并发验真 ${targets.length} 项…`;
     try {
-      const worker = async () => {
-        while (queue.length) {
-          const route = queue.shift();
-          if (!route) break;
-          try {
-            const res = await request(`/api/relay/routes/${encodeURIComponent(route.id)}/check-exit`, { method: "POST", body: "{}" });
-            relayCheckResults[route.id] = res;
-            if (res.alive) okCount += 1;
-            else failCount += 1;
-          } catch (err) {
-            relayCheckResults[route.id] = { alive: false, error: err.message || "连接失败" };
-            failCount += 1;
-          }
-          done += 1;
-          updateLabel();
-          renderRelayRouteTable();
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(3, targets.length) }, () => worker()));
+      const res = await request("/api/relay/routes/check-batch", {
+        method: "POST",
+        body: JSON.stringify({ route_ids: targets.map((r) => r.id) }),
+      });
+      const results = res.results || {};
+      let okCount = 0;
+      let failCount = 0;
+      for (const route of targets) {
+        const item = results[route.id] || { alive: false, error: "未返回验真结果" };
+        relayCheckResults[route.id] = item;
+        if (item.alive) okCount += 1;
+        else failCount += 1;
+      }
+      renderRelayRouteTable();
       return `全部验真完成：通过 ${okCount}，失败 ${failCount}`;
     } finally {
       _relayBatchChecking = false;
@@ -6459,7 +6447,7 @@ $("relayWizardForm").addEventListener("submit", (event) => {
         } else {
           const createdTls = await request("/api/relay/tls-profiles", {
             method: "POST",
-            body: JSON.stringify({ name: "默认自签证书 (10年)", mode: "self_signed", domain: "localhost" })
+            body: JSON.stringify({ name: "默认自签证书 (10年)", mode: "self_signed", domain: "www.bing.com" })
           });
           tlsProfileId = createdTls.profile?.id || "";
         }

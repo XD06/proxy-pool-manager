@@ -162,8 +162,8 @@ class RelayListener(BaseModel):
     ws_path: str = "/ws"
     ws_host: str = ""
     grpc_service_name: str = "grpc"
-    up_mbps: int = Field(default=100, ge=0, le=100_000)
-    down_mbps: int = Field(default=200, ge=0, le=100_000)
+    up_mbps: int = Field(default=0, ge=0, le=100_000)
+    down_mbps: int = Field(default=0, ge=0, le=100_000)
     obfs_type: Literal["none", "salamander"] = "none"
     obfs_password: str = ""
     congestion_control: Literal["bbr", "cubic", "new_reno"] = "bbr"

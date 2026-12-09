@@ -350,6 +350,34 @@ def test_parse_tuic_normalizes_heartbeat_and_rejects_udp_mode_conflict():
     assert "udp_relay_mode" not in node.outbound
 
 
+def test_parse_tuic_defaults_alpn_bbr_heartbeat_and_ms_clash_interval():
+    uri_res = parse_text("tuic://00000000-0000-0000-0000-000000000000:secret@example.com:443?sni=www.bing.com&reduce_rtt=1#T")
+    assert uri_res.count == 1
+    ob = uri_res.nodes[0].outbound
+    assert ob["tls"]["alpn"] == ["h3"]
+    assert ob["congestion_control"] == "bbr"
+    assert ob["udp_relay_mode"] == "native"
+    assert ob["heartbeat"] == "10s"
+    assert ob["zero_rtt_handshake"] is True
+
+    clash_res = parse_text(
+        """
+proxies:
+  - name: TUIC-MS
+    type: tuic
+    server: example.com
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000000
+    password: secret
+    heartbeat-interval: 10000
+"""
+    )
+    assert clash_res.count == 1
+    cob = clash_res.nodes[0].outbound
+    assert cob["tls"]["alpn"] == ["h3"]
+    assert cob["heartbeat"] == "10000ms"
+
+
 def test_parse_anytls_link():
     link = (
         "anytls://test-password@node.example.com:13301"

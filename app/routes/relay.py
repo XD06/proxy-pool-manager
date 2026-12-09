@@ -24,6 +24,7 @@ from ..generator import ConfigError
 from ..models import AppState, ProxyNode, RelayListener, RelayRoute, TlsProfile, utc_now_iso
 from ..pool_router import PoolRouterError, PoolRouterManager
 from ..relay import (
+    DEFAULT_SELF_SIGNED_SNI,
     SUPPORTED_SS_METHODS,
     build_relay_clash_proxy,
     build_relay_share_uri,
@@ -46,6 +47,7 @@ from ..relay import (
     validate_listener_tls_mode,
 )
 from ..schemas import (
+    RelayBatchCheckRequest,
     RelayListenerUpsertRequest,
     RelayRouteUpsertRequest,
     RelaySwitchExitRequest,
@@ -441,7 +443,7 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
             binary = await ctx.engine_manager.ensure_binary()
             try:
                 cert_pem, key_pem, fingerprint = await asyncio.to_thread(
-                    generate_tls_keypair, binary, domain or "localhost", 120
+                    generate_tls_keypair, binary, domain or DEFAULT_SELF_SIGNED_SNI, 120
                 )
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"生成自签证书失败: {exc}") from exc
@@ -492,7 +494,7 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
             binary = await ctx.engine_manager.ensure_binary()
             try:
                 cert_pem, key_pem, fingerprint = await asyncio.to_thread(
-                    generate_tls_keypair, binary, domain or "localhost", 120
+                    generate_tls_keypair, binary, domain or DEFAULT_SELF_SIGNED_SNI, 120
                 )
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"生成自签证书失败: {exc}") from exc
@@ -528,7 +530,7 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
         binary = await ctx.engine_manager.ensure_binary()
         try:
             cert_pem, key_pem, fingerprint = await asyncio.to_thread(
-                generate_tls_keypair, binary, profile.domain or "localhost", 120
+                generate_tls_keypair, binary, profile.domain or DEFAULT_SELF_SIGNED_SNI, 120
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"重新签发自签证书失败: {exc}") from exc
@@ -1035,21 +1037,11 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
             "route": _enrich_route(route, state, request),
         }
 
-    @router.post("/api/relay/routes/{route_id}/check-exit")
-    async def check_relay_route_exit(route_id: str):
-        state = _state()
-        route = next((item for item in state.relay_routes if item.id == route_id), None)
-        if not route:
-            raise HTTPException(status_code=404, detail="Relay route not found")
-        listener = next((item for item in state.relay_listeners if item.id == route.listener_id), None)
-        if not listener:
-            raise HTTPException(status_code=404, detail="Relay listener not found")
-        if not ctx.engine_manager.status().running:
-            raise HTTPException(status_code=409, detail="请先应用并启动中转引擎，再执行端到端出口验真")
-        if ctx.node_test_running() or ctx.test_job_lock.locked():
-            raise HTTPException(status_code=409, detail="测速任务正在运行中，请稍后再执行端到端验真")
-
-        tls_by_id = {item.id: item for item in state.tls_profiles}
+    def _build_relay_probe_node(
+        route: RelayRoute,
+        listener: RelayListener,
+        tls_by_id: dict[str, TlsProfile],
+    ) -> ProxyNode:
         tls_profile = tls_by_id.get(listener.tls_profile_id)
         local_host = (
             listener.listen_host.strip()
@@ -1068,7 +1060,7 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
         if isinstance(client_outbound.get("tls"), dict) and listener.tls_mode == "tls":
             # Verify against local bound port safely regardless of external DNS / self-signed cert.
             client_outbound["tls"]["insecure"] = True
-        probe_node = ProxyNode(
+        return ProxyNode(
             tag=client_outbound["tag"],
             name=route.name,
             type=str(client_outbound["type"]),
@@ -1076,6 +1068,98 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
             server_port=listener.listen_port,
             outbound=client_outbound,
         )
+
+    @router.post("/api/relay/routes/check-batch")
+    async def check_relay_routes_batch(payload: RelayBatchCheckRequest | None = None):
+        state = _state()
+        if not ctx.engine_manager.status().running:
+            raise HTTPException(status_code=409, detail="请先应用并启动中转引擎，再执行端到端出口验真")
+        if ctx.node_test_running():
+            raise HTTPException(status_code=409, detail="测速任务正在运行中，请稍后再执行端到端验真")
+
+        listener_by_id = {item.id: item for item in state.relay_listeners}
+        tls_by_id = {item.id: item for item in state.tls_profiles}
+        requested = set(payload.route_ids) if (payload and payload.route_ids) else None
+
+        probe_pairs: list[tuple[RelayRoute, ProxyNode]] = []
+        for route in state.relay_routes:
+            if requested is not None:
+                if route.id not in requested:
+                    continue
+            elif not route.enabled:
+                continue
+            listener = listener_by_id.get(route.listener_id)
+            if not listener or not listener.enabled:
+                continue
+            probe_pairs.append((route, _build_relay_probe_node(route, listener, tls_by_id)))
+
+        if not probe_pairs:
+            return {"ok": True, "total": 0, "passed": 0, "failed": 0, "results": {}}
+
+        probe_nodes = [node for _, node in probe_pairs]
+        async with ctx.test_job_lock:
+            raw_results = await test_nodes_with_temporary_engine(
+                probe_nodes,
+                include_exit_ip=True,
+                concurrency=min(12, max(1, len(probe_nodes))),
+            )
+
+        unique_ips = sorted({res.exit_ip for res in raw_results.values() if res and res.exit_ip})
+        geoip_by_ip: dict[str, dict | None] = {}
+        if unique_ips:
+            enriched = await asyncio.gather(
+                *(ctx.enrich_geoip_now(ip) for ip in unique_ips),
+                return_exceptions=True,
+            )
+            for ip, val in zip(unique_ips, enriched):
+                geoip_by_ip[ip] = val if isinstance(val, dict) else None
+
+        out: dict[str, dict[str, Any]] = {}
+        passed = 0
+        failed = 0
+        for route, probe_node in probe_pairs:
+            res = raw_results.get(probe_node.tag)
+            if not res:
+                out[route.id] = {"ok": False, "alive": False, "error": "未获得端到端测试结果"}
+                failed += 1
+                continue
+            alive = bool(res.alive)
+            if alive:
+                passed += 1
+            else:
+                failed += 1
+            out[route.id] = {
+                "ok": alive,
+                "alive": alive,
+                "delay": res.delay,
+                "exit_ip": res.exit_ip,
+                "geoip": geoip_by_ip.get(res.exit_ip) if res.exit_ip else None,
+                "error": res.error,
+            }
+        return {
+            "ok": True,
+            "total": len(probe_pairs),
+            "passed": passed,
+            "failed": failed,
+            "results": out,
+        }
+
+    @router.post("/api/relay/routes/{route_id}/check-exit")
+    async def check_relay_route_exit(route_id: str):
+        state = _state()
+        route = next((item for item in state.relay_routes if item.id == route_id), None)
+        if not route:
+            raise HTTPException(status_code=404, detail="Relay route not found")
+        listener = next((item for item in state.relay_listeners if item.id == route.listener_id), None)
+        if not listener:
+            raise HTTPException(status_code=404, detail="Relay listener not found")
+        if not ctx.engine_manager.status().running:
+            raise HTTPException(status_code=409, detail="请先应用并启动中转引擎，再执行端到端出口验真")
+        if ctx.node_test_running():
+            raise HTTPException(status_code=409, detail="测速任务正在运行中，请稍后再执行端到端验真")
+
+        tls_by_id = {item.id: item for item in state.tls_profiles}
+        probe_node = _build_relay_probe_node(route, listener, tls_by_id)
         async with ctx.test_job_lock:
             results = await test_nodes_with_temporary_engine(
                 [probe_node],
