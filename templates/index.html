@@ -448,8 +448,7 @@
               <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="14" rx="2.5" stroke="currentColor" stroke-width="1.8"/><path d="M8 21h8M12 18v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
               <span>导出主机</span>
             </div>
-            <strong id="relayConnectHost" class="mono">-</strong>
-            <small class="muted">客户端连接地址（点击路由可复制）</small>
+            <button id="relayConnectHost" type="button" class="relay-host-copy mono" title="点击复制导出主机地址">-</button>
           </div>
           <div class="relay-bento-tile surface-card tile-sync">
             <div class="relay-tile-head">
@@ -462,7 +461,7 @@
           <div class="relay-bento-tile surface-card tile-tools">
             <div class="relay-tile-head">
               <span class="ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="5" cy="19" r="1.5" fill="currentColor"/></svg></span>
-              <span>客户端订阅与防火墙指引</span>
+              <span>订阅与指引</span>
             </div>
             <div class="relay-tile-actions">
               <button id="relayOpenSubBtn" type="button">聚合订阅</button>
@@ -484,89 +483,20 @@
           </ul>
         </aside>
 
-        <form id="relayWizardForm" class="relay-editor surface-card hidden">
-          <header>
-            <div>
-              <strong>一键搭建链式中转</strong>
-              <span class="muted">自动探测空闲端口并生成所需密钥或自签证书，保存即可生效</span>
-            </div>
-            <button id="relayWizardCancelBtn" type="button">取消</button>
-          </header>
-          <div class="relay-form-grid">
-            <label>接入协议
-              <select id="relayWizardProtocol">
-                <option value="vless">VLESS Reality（推荐 · 免证书最抗封锁）</option>
-                <option value="hysteria2">Hysteria2（UDP QUIC 高速）</option>
-                <option value="tuic">TUIC（QUIC BBR）</option>
-                <option value="anytls">AnyTLS（抗特征 TLS）</option>
-                <option value="shadowsocks">Shadowsocks 2022</option>
-                <option value="trojan">Trojan TLS</option>
-                <option value="vmess">VMess</option>
-              </select>
-            </label>
-            <label>VPS 监听端口（随机避开常用扫描端口）
-              <div class="input-row">
-                <input id="relayWizardPort" type="number" required min="1024" max="65535" placeholder="随机高端口">
-                <button id="relayWizardSuggestPortBtn" type="button">随机换端口</button>
-              </div>
-            </label>
-            <label>节点显示名称<input id="relayWizardName" maxlength="80" placeholder="留空自动生成，如 VLESS-直连"></label>
-            <label>出口去向
-              <select id="relayWizardTargetType">
-                <option value="direct">VPS 直连本机 IP (Direct)</option>
-                <option value="node">单节点出口（家宽或机场节点）</option>
-                <option value="selector">热切换出口组（不重启实时切换）</option>
-                <option value="pool">节点池轮换出口（Pool）</option>
-              </select>
-            </label>
-            <label id="relayWizardTlsProfileWrap" class="hidden">TLS 证书
-              <select id="relayWizardTlsProfile"></select>
-            </label>
-          </div>
-          <p id="relayWizardTlsHint" class="relay-form-note muted"></p>
-          <div id="relayWizardFirewallHint" class="relay-ufw-hint hidden"></div>
-          <div id="relayWizardNodeWrap" class="relay-exit-picker hidden">
-            <input id="relayWizardNodeTag" type="hidden">
-            <div class="relay-exit-picker-head">
-              <strong>选择出口节点</strong>
-              <span id="relayWizardNodeSelected" class="relay-exit-picker-current">未选择出口</span>
-            </div>
-            <div class="relay-exit-picker-bar">
-              <input id="relayWizardNodeSearch" type="search" placeholder="搜索节点名 / 出口 IP / 国家 / 原生 / 广播 / 家宽 / 协议…">
-              <select id="relayWizardNodeSort" aria-label="出口节点排序方式">
-                <option value="ip_quality">IP 质量优先（推荐）</option>
-                <option value="latency">延迟优先</option>
-              </select>
-            </div>
-            <div id="relayWizardNodeList" class="relay-exit-picker-list" role="listbox" aria-label="出口节点列表"></div>
-          </div>
-          <div id="relayWizardPoolWrap" class="relay-form-grid hidden">
-            <label class="wide">选择节点池<select id="relayWizardPoolId"></select></label>
-          </div>
-          <div id="relayWizardSelectorWrap" class="relay-selector-config hidden">
-            <div class="relay-selector-head">
-              <strong>热切换候选出口（勾选 1 项以上）</strong>
-              <label class="check-field"><input id="relayWizardSelectorIncludeDirect" type="checkbox" checked> 包含 VPS 直连 IP</label>
-            </div>
-            <input id="relayWizardSelectorSearch" class="relay-selector-search" type="search" placeholder="搜索候选出口（名称 / IP / 原生 / 家宽 / 国家）…">
-            <div id="relayWizardSelectorCandidates" class="relay-selector-candidates"></div>
-            <label>默认出口<select id="relayWizardSelectorDefault"></select></label>
-          </div>
-          <footer>
-            <label class="check-field"><input id="relayWizardApplyNow" type="checkbox" checked> 创建后立即应用并启动引擎</label>
-            <button id="relayWizardSaveBtn" type="submit" class="primary">创建并启动</button>
-          </footer>
-        </form>
-
         <section class="relay-section surface-card">
           <div class="relay-card-head">
             <div>
               <strong>中转节点列表（客户端连接条目）</strong>
-              <span class="muted">每行即客户端可导入的独立节点，可直接复制链接、扫码、热切出口或验真连通性</span>
+              <span class="muted">点击「编辑」即在右侧滑出面板内修改，支持搜索筛选、开关启停、一键验真与热切换出口</span>
             </div>
-            <div class="actions">
-              <button id="relayQuickVlessBtn" type="button">+ VLESS Reality</button>
-              <button id="relayQuickHy2Btn" type="button">+ Hysteria2</button>
+            <div id="relayRouteToolbar" class="relay-route-toolbar hidden">
+              <input id="relayRouteSearch" class="relay-route-search" type="search" placeholder="筛选名称 / 端口 / 协议 / 出口 / IP…" aria-label="筛选中转节点">
+              <div id="relayRouteFilterGroup" class="relay-export-tabs" role="group" aria-label="中转状态筛选">
+                <button type="button" class="relay-export-tab active" data-relay-route-filter="all">全部</button>
+                <button type="button" class="relay-export-tab" data-relay-route-filter="enabled">已启用</button>
+                <button type="button" class="relay-export-tab" data-relay-route-filter="disabled">已停用</button>
+              </div>
+              <button id="relayCheckAllBtn" type="button">验真全部</button>
             </div>
           </div>
           <div id="relayRouteTable" class="table-card"></div>
@@ -575,167 +505,23 @@
         <details id="relayInfraCollapse" class="relay-infra surface-card">
           <summary class="relay-card-summary">
             <div>
-              <strong>高级设置：接入入口（Listeners）、多用户路由与 TLS 证书</strong>
-              <span class="muted">如需自定义 Reality SNI / WS 路径、配置 Cloudflare ACME 泛域名证书或复用入口端口，在此管理</span>
+              <strong>高级设置：接入入口（Listeners）与 TLS 证书</strong>
+              <span class="muted">自定义 Reality SNI / WS 路径、复用同一入口端口挂载多用户，或配置 Cloudflare ACME 证书</span>
             </div>
           </summary>
           <div class="relay-infra-body">
-            <section id="relayRouteAdvancedWrap" class="relay-subblock">
-              <div class="relay-card-head">
-                <div>
-                  <strong>精细编排节点路由</strong>
-                  <span class="muted">绑定到已有接入入口，实现多用户复用同一监听端口</span>
-                </div>
-                <button id="relayCreateRouteBtn" type="button">新建独立路由</button>
-              </div>
-              <form id="relayRouteForm" class="relay-editor hidden">
-                <header>
-                  <strong id="relayRouteFormTitle">新建中转节点</strong>
-                  <button id="relayRouteCancelBtn" type="button">取消</button>
-                </header>
-                <input id="relayRouteId" type="hidden">
-                <div class="relay-form-grid">
-                  <label>节点显示名称<input id="relayRouteName" required maxlength="80" placeholder="例如：VPS-直连 或 US-家宽-01"></label>
-                  <label>接入入口<select id="relayRouteListener" required></select></label>
-                  <label>出口模式
-                    <select id="relayRouteTargetType">
-                      <option value="direct">VPS 直连本机 IP (Direct)</option>
-                      <option value="node">单节点出口（家宽 HTTP/SOCKS5 或机场节点）</option>
-                      <option value="selector">热切换出口组（不重启实时切换出口）</option>
-                      <option value="pool">节点池轮换出口（Pool）</option>
-                    </select>
-                  </label>
-                  <label class="check-field"><input id="relayRouteEnabled" type="checkbox" checked> 启用该节点</label>
-                </div>
-                <div id="relayRouteNodeWrap" class="relay-exit-picker hidden">
-                  <input id="relayRouteNodeTag" type="hidden">
-                  <div class="relay-exit-picker-head">
-                    <strong>选择出口节点</strong>
-                    <span id="relayRouteNodeSelected" class="relay-exit-picker-current">未选择出口</span>
-                  </div>
-                  <div class="relay-exit-picker-bar">
-                    <input id="relayRouteNodeSearch" type="search" placeholder="搜索节点名 / 出口 IP / 国家 / 原生 / 广播 / 家宽 / 协议…">
-                    <select id="relayRouteNodeSort" aria-label="出口节点排序方式">
-                      <option value="ip_quality">IP 质量优先（推荐）</option>
-                      <option value="latency">延迟优先</option>
-                    </select>
-                  </div>
-                  <div id="relayRouteNodeList" class="relay-exit-picker-list" role="listbox" aria-label="出口节点列表"></div>
-                </div>
-                <div id="relayRoutePoolWrap" class="relay-form-grid hidden">
-                  <label class="wide">选择节点池<select id="relayRoutePoolId"></select></label>
-                </div>
-                <div id="relayRouteSelectorWrap" class="relay-selector-config hidden">
-                  <div class="relay-selector-head">
-                    <strong>热切换候选出口（可多选）</strong>
-                    <label class="check-field"><input id="relayRouteSelectorIncludeDirect" type="checkbox"> 包含 VPS 直连 IP</label>
-                  </div>
-                  <input id="relayRouteSelectorSearch" class="relay-selector-search" type="search" placeholder="搜索候选出口（名称 / IP / 原生 / 家宽 / 国家）…">
-                  <div id="relayRouteSelectorCandidates" class="relay-selector-candidates"></div>
-                  <label>默认出口<select id="relayRouteSelectorDefault"></select></label>
-                </div>
-                <div class="relay-form-grid">
-                  <label class="wide">备注（可选）<input id="relayRouteRemark" placeholder="例如：AT&amp;T 美国家宽"></label>
-                </div>
-                <footer><button id="relayRouteSaveBtn" type="submit" class="primary">保存节点</button></footer>
-              </form>
-            </section>
-
             <section class="relay-subblock">
               <div class="relay-card-head">
                 <div>
                   <strong>协议接入入口（Listeners）</strong>
-                  <span class="muted">决定客户端连入 VPS 的底层加密协议；同一多用户入口可挂载多条路由</span>
+                  <span class="muted">决定客户端连入 VPS 的底层加密协议；多用户入口可挂载多条独立路由</span>
                 </div>
-                <button id="relayCreateListenerBtn" type="button">新建入口</button>
+                <div class="actions">
+                  <button id="relayCreateRouteBtn" type="button">+ 复用入口建路由</button>
+                  <button id="relayCreateListenerBtn" type="button">+ 新建入口</button>
+                </div>
               </div>
               <div id="relayListenerList" class="relay-listener-list"></div>
-              <form id="relayListenerForm" class="relay-editor hidden">
-                <header>
-                  <strong id="relayListenerFormTitle">新建协议入口</strong>
-                  <button id="relayListenerCancelBtn" type="button">取消</button>
-                </header>
-                <input id="relayListenerId" type="hidden">
-                <div class="relay-form-grid">
-                  <label>入口名称<input id="relayListenerName" required maxlength="80" placeholder="例如：HK-Reality-443"></label>
-                  <label>接入协议
-                    <select id="relayListenerProtocol">
-                      <option value="vless">VLESS（推荐 Reality / TLS）</option>
-                      <option value="hysteria2">Hysteria2（UDP 高速）</option>
-                      <option value="tuic">TUIC（QUIC BBR）</option>
-                      <option value="anytls">AnyTLS（抗特征 TLS）</option>
-                      <option value="shadowsocks">Shadowsocks（2022 / AEAD）</option>
-                      <option value="vmess">VMess（WS/TCP）</option>
-                      <option value="trojan">Trojan（TLS）</option>
-                    </select>
-                  </label>
-                  <label>VPS 监听端口<input id="relayListenerPort" type="number" required min="1024" max="65535" value="8443"></label>
-                  <label>TLS / 伪装模式
-                    <select id="relayListenerTlsMode">
-                      <option value="reality">Reality（免证书伪装）</option>
-                      <option value="tls">TLS 证书</option>
-                      <option value="none">无 TLS</option>
-                    </select>
-                  </label>
-                  <label id="relayListenerTlsProfileWrap">选择 TLS 证书<select id="relayListenerTlsProfile"></select></label>
-                  <label>绑定地址（留空沿用全局）<input id="relayListenerListenHost" placeholder="如 0.0.0.0"></label>
-                  <label>导出公网主机（可选覆盖）<input id="relayListenerPublicHost" placeholder="域名或 VPS IP；留空自动推断"></label>
-                  <label>导出公网端口（NAT 可选）<input id="relayListenerPublicPort" type="number" min="1" max="65535" placeholder="同监听端口则留空"></label>
-                  <label class="check-field"><input id="relayListenerEnabled" type="checkbox" checked> 启用此入口</label>
-                  <label class="check-field"><input id="relayListenerSingleUser" type="checkbox"> 独立单用户端口模式</label>
-                </div>
-                <div id="relayListenerRealityWrap" class="relay-form-grid">
-                  <label>Reality 伪装目标 (SNI)<input id="relayListenerRealitySni" value="www.microsoft.com" placeholder="www.microsoft.com"></label>
-                  <label>Handshake 端口<input id="relayListenerRealityPort" type="number" min="1" max="65535" value="443"></label>
-                  <label>Flow 流控<input id="relayListenerFlow" value="xtls-rprx-vision" placeholder="xtls-rprx-vision"></label>
-                </div>
-                <div id="relayListenerTransportWrap" class="relay-form-grid hidden">
-                  <label>传输层
-                    <select id="relayListenerTransport">
-                      <option value="tcp">TCP</option>
-                      <option value="ws">WebSocket (ws)</option>
-                      <option value="grpc">gRPC</option>
-                    </select>
-                  </label>
-                  <label id="relayListenerWsPathWrap" class="hidden">WS 路径<input id="relayListenerWsPath" value="/ws"></label>
-                  <label id="relayListenerWsHostWrap" class="hidden">WS Host<input id="relayListenerWsHost" placeholder="可选"></label>
-                  <label id="relayListenerGrpcWrap" class="hidden">gRPC ServiceName<input id="relayListenerGrpcService" value="grpc"></label>
-                </div>
-                <div id="relayListenerHy2Wrap" class="relay-form-grid hidden">
-                  <label>上行带宽 (Mbps)<input id="relayListenerUpMbps" type="number" min="0" max="100000" value="100"></label>
-                  <label>下行带宽 (Mbps)<input id="relayListenerDownMbps" type="number" min="0" max="100000" value="200"></label>
-                  <label>混淆模式
-                    <select id="relayListenerObfsType">
-                      <option value="none">关闭</option>
-                      <option value="salamander">Salamander</option>
-                    </select>
-                  </label>
-                  <label id="relayListenerObfsPassWrap" class="hidden">混淆密码<input id="relayListenerObfsPass" placeholder="输入混淆密码"></label>
-                </div>
-                <div id="relayListenerTuicWrap" class="relay-form-grid hidden">
-                  <label>拥塞控制
-                    <select id="relayListenerCongestion">
-                      <option value="bbr">BBR</option>
-                      <option value="cubic">Cubic</option>
-                      <option value="new_reno">New Reno</option>
-                    </select>
-                  </label>
-                  <label class="check-field"><input id="relayListenerZeroRtt" type="checkbox"> 开启 0-RTT 握手</label>
-                </div>
-                <div id="relayListenerSsWrap" class="relay-form-grid hidden">
-                  <label>加密方式（2022 支持单端口多用户）
-                    <select id="relayListenerSsMethod">
-                      <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm（多用户）</option>
-                      <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm（多用户）</option>
-                      <option value="2022-blake3-chacha20-poly1305">2022-blake3-chacha20-poly1305（多用户）</option>
-                      <option value="aes-256-gcm">aes-256-gcm（仅独立单端口）</option>
-                      <option value="aes-128-gcm">aes-128-gcm（仅独立单端口）</option>
-                      <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305（仅独立单端口）</option>
-                    </select>
-                  </label>
-                </div>
-                <footer><button id="relayListenerSaveBtn" type="submit" class="primary">保存接入入口</button></footer>
-              </form>
             </section>
 
             <details id="relayTlsSection" class="relay-tls-collapse">
@@ -748,36 +534,9 @@
               <div class="relay-card-body">
                 <div class="relay-tls-toolbar">
                   <span class="muted">支持一键 10 年自签、Cloudflare DNS-01 自动续签或自定义证书路径</span>
-                  <button id="relayCreateTlsBtn" type="button">新建证书</button>
+                  <button id="relayCreateTlsBtn" type="button">+ 新建证书</button>
                 </div>
                 <div id="relayTlsList" class="relay-tls-list"></div>
-                <form id="relayTlsForm" class="relay-editor hidden">
-                  <header>
-                    <strong id="relayTlsFormTitle">新建 TLS 证书</strong>
-                    <button id="relayTlsCancelBtn" type="button">取消</button>
-                  </header>
-                  <input id="relayTlsId" type="hidden">
-                  <div class="relay-form-grid">
-                    <label>证书名称<input id="relayTlsName" required maxlength="80" placeholder="例如：CF 主域名证书 或 10年自签"></label>
-                    <label>签发方式
-                      <select id="relayTlsMode">
-                        <option value="self_signed">一键自签（无需域名，客户端自动 insecure=1）</option>
-                        <option value="acme_cloudflare">Cloudflare DNS-01 自动续签（免 80 端口）</option>
-                        <option value="custom_files">服务器已有证书路径</option>
-                      </select>
-                    </label>
-                    <label id="relayTlsDomainWrap">域名 / SAN<input id="relayTlsDomain" placeholder="relay.example.com（自签可填 localhost）"></label>
-                  </div>
-                  <div id="relayTlsAcmeWrap" class="relay-form-grid hidden">
-                    <label>Cloudflare API Token<input id="relayTlsToken" type="password" autocomplete="off" placeholder="编辑留空表示保持原有 Token"></label>
-                    <label>ACME 联系邮箱（可选）<input id="relayTlsEmail" type="email" placeholder="admin@example.com"></label>
-                  </div>
-                  <div id="relayTlsFilesWrap" class="relay-form-grid hidden">
-                    <label>证书文件路径 (cert_path)<input id="relayTlsCertPath" placeholder="/etc/ssl/certs/fullchain.pem"></label>
-                    <label>私钥文件路径 (key_path)<input id="relayTlsKeyPath" placeholder="/etc/ssl/private/privkey.pem"></label>
-                  </div>
-                  <footer><button id="relayTlsSaveBtn" type="submit" class="primary">保存证书</button></footer>
-                </form>
               </div>
             </details>
           </div>
@@ -914,6 +673,304 @@
       </section>
     </section>
   </main>
+
+  <div id="relayDrawer" class="relay-drawer hidden" role="dialog" aria-modal="true" aria-label="中转配置编辑">
+    <div class="relay-drawer-backdrop" data-close-relay-drawer="1"></div>
+    <div class="relay-drawer-panel">
+      <form id="relayWizardForm" class="relay-editor relay-drawer-form hidden">
+        <header>
+          <div>
+            <strong>一键搭建链式中转</strong>
+            <span class="muted">自动探测空闲端口并生成所需密钥或自签证书，保存即可生效</span>
+          </div>
+          <button id="relayWizardCancelBtn" type="button">关闭</button>
+        </header>
+        <div class="relay-drawer-body">
+          <div class="relay-form-grid">
+            <label>接入协议
+              <select id="relayWizardProtocol">
+                <option value="vless">VLESS Reality（推荐 · 免证书最抗封锁）</option>
+                <option value="hysteria2">Hysteria2（UDP QUIC 高速）</option>
+                <option value="tuic">TUIC（QUIC BBR）</option>
+                <option value="anytls">AnyTLS（抗特征 TLS）</option>
+                <option value="shadowsocks">Shadowsocks 2022</option>
+                <option value="trojan">Trojan TLS</option>
+                <option value="vmess">VMess</option>
+              </select>
+            </label>
+            <label>VPS 监听端口（避开常用扫描端口）
+              <div class="input-row">
+                <input id="relayWizardPort" type="number" required min="1024" max="65535" placeholder="随机高端口">
+                <button id="relayWizardSuggestPortBtn" type="button">随机换端口</button>
+              </div>
+            </label>
+            <label>节点显示名称<input id="relayWizardName" maxlength="80" placeholder="留空自动生成，如 VLESS-直连"></label>
+            <label>出口去向
+              <select id="relayWizardTargetType">
+                <option value="direct">VPS 直连本机 IP (Direct)</option>
+                <option value="node">单节点出口（家宽或机场节点）</option>
+                <option value="selector">热切换出口组（不重启实时切换）</option>
+                <option value="pool">节点池轮换出口（Pool）</option>
+              </select>
+            </label>
+            <label id="relayWizardTlsProfileWrap" class="hidden">TLS 证书
+              <select id="relayWizardTlsProfile"></select>
+            </label>
+          </div>
+          <p id="relayWizardTlsHint" class="relay-form-note muted"></p>
+          <div id="relayWizardFirewallHint" class="relay-ufw-hint hidden"></div>
+          <div id="relayWizardNodeWrap" class="relay-exit-picker hidden">
+            <input id="relayWizardNodeTag" type="hidden">
+            <div class="relay-exit-picker-head">
+              <strong>选择出口节点</strong>
+              <span id="relayWizardNodeSelected" class="relay-exit-picker-current">未选择出口</span>
+            </div>
+            <div class="relay-exit-picker-bar">
+              <input id="relayWizardNodeSearch" type="search" placeholder="搜索节点名 / 出口 IP / 国家 / 原生 / 广播 / 家宽 / 协议…">
+              <select id="relayWizardNodeSort" aria-label="出口节点排序方式">
+                <option value="ip_quality">IP 质量优先（推荐）</option>
+                <option value="latency">延迟优先</option>
+              </select>
+            </div>
+            <div id="relayWizardNodeFilters" class="relay-exit-filter-chips" role="group" aria-label="快捷筛选出口节点">
+              <button type="button" class="relay-filter-chip active" data-picker-filter="all">全部</button>
+              <button type="button" class="relay-filter-chip" data-picker-filter="native">原生 IP</button>
+              <button type="button" class="relay-filter-chip" data-picker-filter="residential">家宽 / 移动</button>
+              <button type="button" class="relay-filter-chip" data-picker-filter="low_risk">低风险 &lt;35</button>
+              <button type="button" class="relay-filter-chip" data-picker-filter="alive">仅看可用</button>
+            </div>
+            <div id="relayWizardNodeList" class="relay-exit-picker-list" role="listbox" aria-label="出口节点列表"></div>
+          </div>
+          <div id="relayWizardPoolWrap" class="relay-form-grid hidden">
+            <label class="wide">选择节点池<select id="relayWizardPoolId"></select></label>
+          </div>
+          <div id="relayWizardSelectorWrap" class="relay-selector-config hidden">
+            <div class="relay-selector-head">
+              <strong>热切换候选出口（勾选 1 项以上）</strong>
+              <label class="check-field"><input id="relayWizardSelectorIncludeDirect" type="checkbox" checked> 包含 VPS 直连 IP</label>
+            </div>
+            <input id="relayWizardSelectorSearch" class="relay-selector-search" type="search" placeholder="搜索候选出口（名称 / IP / 原生 / 家宽 / 国家）…">
+            <div id="relayWizardSelectorCandidates" class="relay-selector-candidates"></div>
+            <label>默认出口<select id="relayWizardSelectorDefault"></select></label>
+          </div>
+        </div>
+        <footer>
+          <label class="check-field"><input id="relayWizardApplyNow" type="checkbox" checked> 创建后立即应用并启动引擎</label>
+          <div class="actions">
+            <button type="button" data-close-relay-drawer="1">取消</button>
+            <button id="relayWizardSaveBtn" type="submit" class="primary">创建并启动</button>
+          </div>
+        </footer>
+      </form>
+
+      <form id="relayRouteForm" class="relay-editor relay-drawer-form hidden">
+        <header>
+          <div>
+            <strong id="relayRouteFormTitle">编辑中转节点</strong>
+            <span class="muted">调整名称、接入入口或出口节点，勾选下方选项可保存后自动重载生效</span>
+          </div>
+          <button id="relayRouteCancelBtn" type="button">关闭</button>
+        </header>
+        <input id="relayRouteId" type="hidden">
+        <div class="relay-drawer-body">
+          <div class="relay-form-grid">
+            <label>节点显示名称<input id="relayRouteName" required maxlength="80" placeholder="例如：VPS-直连 或 US-家宽-01"></label>
+            <label>接入入口<select id="relayRouteListener" required></select></label>
+            <label>出口模式
+              <select id="relayRouteTargetType">
+                <option value="direct">VPS 直连本机 IP (Direct)</option>
+                <option value="node">单节点出口（家宽 HTTP/SOCKS5 或机场节点）</option>
+                <option value="selector">热切换出口组（不重启实时切换出口）</option>
+                <option value="pool">节点池轮换出口（Pool）</option>
+              </select>
+            </label>
+            <label class="check-field"><input id="relayRouteEnabled" type="checkbox" checked> 启用该节点</label>
+          </div>
+          <div id="relayRouteNodeWrap" class="relay-exit-picker hidden">
+            <input id="relayRouteNodeTag" type="hidden">
+            <div class="relay-exit-picker-head">
+              <strong>选择出口节点</strong>
+              <span id="relayRouteNodeSelected" class="relay-exit-picker-current">未选择出口</span>
+            </div>
+            <div class="relay-exit-picker-bar">
+              <input id="relayRouteNodeSearch" type="search" placeholder="搜索节点名 / 出口 IP / 国家 / 原生 / 广播 / 家宽 / 协议…">
+              <select id="relayRouteNodeSort" aria-label="出口节点排序方式">
+                <option value="ip_quality">IP 质量优先（推荐）</option>
+                <option value="latency">延迟优先</option>
+              </select>
+            </div>
+            <div id="relayRouteNodeFilters" class="relay-exit-filter-chips" role="group" aria-label="快捷筛选出口节点">
+              <button type="button" class="relay-filter-chip active" data-picker-filter="all">全部</button>
+              <button type="button" class="relay-filter-chip" data-picker-filter="native">原生 IP</button>
+              <button type="button" class="relay-filter-chip" data-picker-filter="residential">家宽 / 移动</button>
+              <button type="button" class="relay-filter-chip" data-picker-filter="low_risk">低风险 &lt;35</button>
+              <button type="button" class="relay-filter-chip" data-picker-filter="alive">仅看可用</button>
+            </div>
+            <div id="relayRouteNodeList" class="relay-exit-picker-list" role="listbox" aria-label="出口节点列表"></div>
+          </div>
+          <div id="relayRoutePoolWrap" class="relay-form-grid hidden">
+            <label class="wide">选择节点池<select id="relayRoutePoolId"></select></label>
+          </div>
+          <div id="relayRouteSelectorWrap" class="relay-selector-config hidden">
+            <div class="relay-selector-head">
+              <strong>热切换候选出口（可多选）</strong>
+              <label class="check-field"><input id="relayRouteSelectorIncludeDirect" type="checkbox"> 包含 VPS 直连 IP</label>
+            </div>
+            <input id="relayRouteSelectorSearch" class="relay-selector-search" type="search" placeholder="搜索候选出口（名称 / IP / 原生 / 家宽 / 国家）…">
+            <div id="relayRouteSelectorCandidates" class="relay-selector-candidates"></div>
+            <label>默认出口<select id="relayRouteSelectorDefault"></select></label>
+          </div>
+          <div class="relay-form-grid">
+            <label class="wide">备注（可选）<input id="relayRouteRemark" placeholder="例如：AT&amp;T 美国家宽"></label>
+          </div>
+        </div>
+        <footer>
+          <label class="check-field"><input id="relayRouteApplyNow" type="checkbox" checked> 保存后立即应用并重载</label>
+          <div class="actions">
+            <button type="button" data-close-relay-drawer="1">取消</button>
+            <button id="relayRouteSaveBtn" type="submit" class="primary">保存并生效</button>
+          </div>
+        </footer>
+      </form>
+
+      <form id="relayListenerForm" class="relay-editor relay-drawer-form hidden">
+        <header>
+          <div>
+            <strong id="relayListenerFormTitle">新建协议入口</strong>
+            <span class="muted">配置 VPS 监听端口、协议加密参数、Reality 伪装或传输层</span>
+          </div>
+          <button id="relayListenerCancelBtn" type="button">关闭</button>
+        </header>
+        <input id="relayListenerId" type="hidden">
+        <div class="relay-drawer-body">
+          <div class="relay-form-grid">
+            <label>入口名称<input id="relayListenerName" required maxlength="80" placeholder="例如：HK-Reality-443"></label>
+            <label>接入协议
+              <select id="relayListenerProtocol">
+                <option value="vless">VLESS（推荐 Reality / TLS）</option>
+                <option value="hysteria2">Hysteria2（UDP 高速）</option>
+                <option value="tuic">TUIC（QUIC BBR）</option>
+                <option value="anytls">AnyTLS（抗特征 TLS）</option>
+                <option value="shadowsocks">Shadowsocks（2022 / AEAD）</option>
+                <option value="vmess">VMess（WS/TCP）</option>
+                <option value="trojan">Trojan（TLS）</option>
+              </select>
+            </label>
+            <label>VPS 监听端口<input id="relayListenerPort" type="number" required min="1024" max="65535" value="8443"></label>
+            <label>TLS / 伪装模式
+              <select id="relayListenerTlsMode">
+                <option value="reality">Reality（免证书伪装）</option>
+                <option value="tls">TLS 证书</option>
+                <option value="none">无 TLS</option>
+              </select>
+            </label>
+            <label id="relayListenerTlsProfileWrap">选择 TLS 证书<select id="relayListenerTlsProfile"></select></label>
+            <label>绑定地址（留空沿用全局）<input id="relayListenerListenHost" placeholder="如 0.0.0.0"></label>
+            <label>导出公网主机（可选覆盖）<input id="relayListenerPublicHost" placeholder="域名或 VPS IP；留空自动推断"></label>
+            <label>导出公网端口（NAT 可选）<input id="relayListenerPublicPort" type="number" min="1" max="65535" placeholder="同监听端口则留空"></label>
+            <label class="check-field"><input id="relayListenerEnabled" type="checkbox" checked> 启用此入口</label>
+            <label class="check-field"><input id="relayListenerSingleUser" type="checkbox"> 独立单用户端口模式</label>
+          </div>
+          <div id="relayListenerRealityWrap" class="relay-form-grid">
+            <label>Reality 伪装目标 (SNI)<input id="relayListenerRealitySni" value="www.microsoft.com" placeholder="www.microsoft.com"></label>
+            <label>Handshake 端口<input id="relayListenerRealityPort" type="number" min="1" max="65535" value="443"></label>
+            <label>Flow 流控<input id="relayListenerFlow" value="xtls-rprx-vision" placeholder="xtls-rprx-vision"></label>
+          </div>
+          <div id="relayListenerTransportWrap" class="relay-form-grid hidden">
+            <label>传输层
+              <select id="relayListenerTransport">
+                <option value="tcp">TCP</option>
+                <option value="ws">WebSocket (ws)</option>
+                <option value="grpc">gRPC</option>
+              </select>
+            </label>
+            <label id="relayListenerWsPathWrap" class="hidden">WS 路径<input id="relayListenerWsPath" value="/ws"></label>
+            <label id="relayListenerWsHostWrap" class="hidden">WS Host<input id="relayListenerWsHost" placeholder="可选"></label>
+            <label id="relayListenerGrpcWrap" class="hidden">gRPC ServiceName<input id="relayListenerGrpcService" value="grpc"></label>
+          </div>
+          <div id="relayListenerHy2Wrap" class="relay-form-grid hidden">
+            <label>上行带宽 (Mbps)<input id="relayListenerUpMbps" type="number" min="0" max="100000" value="100"></label>
+            <label>下行带宽 (Mbps)<input id="relayListenerDownMbps" type="number" min="0" max="100000" value="200"></label>
+            <label>混淆模式
+              <select id="relayListenerObfsType">
+                <option value="none">关闭</option>
+                <option value="salamander">Salamander</option>
+              </select>
+            </label>
+            <label id="relayListenerObfsPassWrap" class="hidden">混淆密码<input id="relayListenerObfsPass" placeholder="输入混淆密码"></label>
+          </div>
+          <div id="relayListenerTuicWrap" class="relay-form-grid hidden">
+            <label>拥塞控制
+              <select id="relayListenerCongestion">
+                <option value="bbr">BBR</option>
+                <option value="cubic">Cubic</option>
+                <option value="new_reno">New Reno</option>
+              </select>
+            </label>
+            <label class="check-field"><input id="relayListenerZeroRtt" type="checkbox"> 开启 0-RTT 握手</label>
+          </div>
+          <div id="relayListenerSsWrap" class="relay-form-grid hidden">
+            <label>加密方式（2022 支持单端口多用户）
+              <select id="relayListenerSsMethod">
+                <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm（多用户）</option>
+                <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm（多用户）</option>
+                <option value="2022-blake3-chacha20-poly1305">2022-blake3-chacha20-poly1305（多用户）</option>
+                <option value="aes-256-gcm">aes-256-gcm（仅独立单端口）</option>
+                <option value="aes-128-gcm">aes-128-gcm（仅独立单端口）</option>
+                <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305（仅独立单端口）</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <footer>
+          <span class="muted" style="font-size:12px">修改入口后可在顶部点击「应用并重载」生效</span>
+          <div class="actions">
+            <button type="button" data-close-relay-drawer="1">取消</button>
+            <button id="relayListenerSaveBtn" type="submit" class="primary">保存接入入口</button>
+          </div>
+        </footer>
+      </form>
+
+      <form id="relayTlsForm" class="relay-editor relay-drawer-form hidden">
+        <header>
+          <div>
+            <strong id="relayTlsFormTitle">新建 TLS 证书</strong>
+            <span class="muted">支持一键 10 年自签、Cloudflare DNS-01 自动续签或本地证书路径</span>
+          </div>
+          <button id="relayTlsCancelBtn" type="button">关闭</button>
+        </header>
+        <input id="relayTlsId" type="hidden">
+        <div class="relay-drawer-body">
+          <div class="relay-form-grid">
+            <label>证书名称<input id="relayTlsName" required maxlength="80" placeholder="例如：CF 主域名证书 或 10年自签"></label>
+            <label>签发方式
+              <select id="relayTlsMode">
+                <option value="self_signed">一键自签（无需域名，客户端自动 insecure=1）</option>
+                <option value="acme_cloudflare">Cloudflare DNS-01 自动续签（免 80 端口）</option>
+                <option value="custom_files">服务器已有证书路径</option>
+              </select>
+            </label>
+            <label id="relayTlsDomainWrap">域名 / SAN<input id="relayTlsDomain" placeholder="relay.example.com（自签可填 localhost）"></label>
+          </div>
+          <div id="relayTlsAcmeWrap" class="relay-form-grid hidden">
+            <label>Cloudflare API Token<input id="relayTlsToken" type="password" autocomplete="off" placeholder="编辑留空表示保持原有 Token"></label>
+            <label>ACME 联系邮箱（可选）<input id="relayTlsEmail" type="email" placeholder="admin@example.com"></label>
+          </div>
+          <div id="relayTlsFilesWrap" class="relay-form-grid hidden">
+            <label>证书文件路径 (cert_path)<input id="relayTlsCertPath" placeholder="/etc/ssl/certs/fullchain.pem"></label>
+            <label>私钥文件路径 (key_path)<input id="relayTlsKeyPath" placeholder="/etc/ssl/private/privkey.pem"></label>
+          </div>
+        </div>
+        <footer>
+          <span class="muted" style="font-size:12px">供 Hysteria2 / TUIC / AnyTLS / Trojan 入口复用</span>
+          <div class="actions">
+            <button type="button" data-close-relay-drawer="1">取消</button>
+            <button id="relayTlsSaveBtn" type="submit" class="primary">保存证书</button>
+          </div>
+        </footer>
+      </form>
+    </div>
+  </div>
 
   <div id="relayModal" class="relay-modal hidden" role="dialog" aria-modal="true" aria-labelledby="relayModalTitle">
     <div class="relay-modal-card">

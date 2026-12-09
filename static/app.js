@@ -2893,6 +2893,11 @@ function wireExclusiveNodeActionMenus() {
       closeRelayModal();
       return;
     }
+    const drawer = $("relayDrawer");
+    if (drawer && !drawer.classList.contains("hidden")) {
+      closeRelayDrawer();
+      return;
+    }
     const openMenu = menus.find((menu) => menu.open);
     if (openMenu) {
       openMenu.open = false;
@@ -4319,7 +4324,7 @@ function renderRelayTlsList() {
 function renderRelayListeners() {
   const box = $("relayListenerList");
   if (!relayListeners.length) {
-    box.innerHTML = `<div class="empty"><strong>暂无接入入口</strong><span>可点右上方「+ VLESS Reality」或「+ Hysteria2」快速创建 VPS 公网接入入口。</span></div>`;
+    box.innerHTML = `<div class="empty"><strong>暂无接入入口</strong><span>点击页面顶部「+ 一键新建中转」或右侧「+ 新建入口」即可创建 VPS 公网接入入口。</span></div>`;
     return;
   }
   box.innerHTML = relayListeners.map((item) => {
@@ -4350,12 +4355,53 @@ function renderRelayListeners() {
 }
 
 let _flashRouteId = "";
+let _relayRouteFilter = "all";
+let _relayRouteQuery = "";
+let _relayBatchChecking = false;
+
+function relayRouteModeLabel(route) {
+  if (route.target_type === "direct") return "VPS 直连";
+  if (route.target_type === "selector") {
+    const count = (route.selector_candidates || []).length;
+    return count ? `热切换组 (${count})` : "热切换组";
+  }
+  if (route.target_type === "pool") return "节点池轮换";
+  return "单节点出站";
+}
+
+function getFilteredRelayRoutes() {
+  const kw = (_relayRouteQuery || "").trim().toLowerCase();
+  return relayRoutes.filter((route) => {
+    if (_relayRouteFilter === "enabled" && !route.enabled) return false;
+    if (_relayRouteFilter === "disabled" && route.enabled) return false;
+    if (!kw) return true;
+    const live = relayCheckResults[route.id];
+    const targetNode = route.target_type === "node" ? nodes.find((n) => n.tag === route.target_node_tag) : null;
+    const hay = [
+      route.name,
+      route.listener_protocol,
+      route.listener_port,
+      route.public_port,
+      route.public_host,
+      route.remark,
+      route.target_summary,
+      live?.exit_ip || route.exit_ip,
+      live?.geoip?.country || route.geoip?.country,
+      live?.geoip?.city || route.geoip?.city,
+      targetNode ? nodeRelaySearchText(targetNode) : "",
+    ].filter(Boolean).join(" ").toLowerCase();
+    return hay.includes(kw);
+  });
+}
 
 function renderRelayRouteTable() {
   const box = $("relayRouteTable");
+  const toolbar = $("relayRouteToolbar");
   const hasRoutes = relayRoutes.length > 0;
-  $("relayQuickVlessBtn")?.classList.toggle("hidden", !hasRoutes);
-  $("relayQuickHy2Btn")?.classList.toggle("hidden", !hasRoutes);
+  toolbar?.classList.toggle("hidden", !hasRoutes);
+  document.querySelectorAll("#relayRouteFilterGroup [data-relay-route-filter]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.relayRouteFilter === _relayRouteFilter);
+  });
   if (!hasRoutes) {
     box.innerHTML = `
       <div class="relay-empty-presets">
@@ -4392,8 +4438,15 @@ function renderRelayRouteTable() {
       </div>`;
     return;
   }
+
+  const visibleRoutes = getFilteredRelayRoutes();
+  if (!visibleRoutes.length) {
+    box.innerHTML = `<div class="empty"><strong>没有匹配的中转节点</strong><span>当前搜索或状态筛选条件下无匹配条目。</span><button type="button" data-reset-relay-filter="1">重置筛选</button></div>`;
+    return;
+  }
+
   box.innerHTML = `
-    <div class="relay-route-grid">${relayRoutes.map((route) => {
+    <div class="relay-route-grid">${visibleRoutes.map((route) => {
       const live = relayCheckResults[route.id];
       const targetNode = route.target_type === "node" ? nodes.find((n) => n.tag === route.target_node_tag) : null;
       const exitIp = live?.exit_ip || route.exit_ip || "";
@@ -4435,35 +4488,35 @@ function renderRelayRouteTable() {
         <div class="relay-route-head">
           <div class="relay-route-title">
             ${protocolChip(route.listener_protocol || "-")}
-            <strong>${escapeHtml(route.name)}</strong>
-            ${route.enabled ? "" : '<span class="badge idle">停用</span>'}
+            <strong title="${escapeHtml(route.name)}">${escapeHtml(route.name)}</strong>
             ${route.remark ? `<small class="muted">${escapeHtml(route.remark)}</small>` : ""}
           </div>
           <div class="relay-route-mini-actions">
+            <button type="button" class="relay-route-toggle" data-route-toggle="${escapeHtml(route.id)}" data-active="${route.enabled ? "true" : "false"}" title="${route.enabled ? "点击停用此中转" : "点击启用此中转"}">${route.enabled ? "已启用" : "已停用"}</button>
             <button type="button" data-route-edit="${escapeHtml(route.id)}">编辑</button>
             <button type="button" class="danger-soft" data-route-del="${escapeHtml(route.id)}">删除</button>
           </div>
         </div>
         <div class="relay-chain-well">
-          <div class="relay-hop">
+          <div class="relay-chain-row">
             <span class="relay-hop-label">接入</span>
             <button type="button" class="relay-hop-addr mono" data-route-copy="${escapeHtml(route.id)}" title="点击复制节点链接">${escapeHtml(hostPort)}</button>
             ${route.ufw_command ? `<button type="button" class="relay-ufw-chip" data-copy-ufw="${escapeHtml(route.ufw_command)}" title="点击复制放行命令：${escapeHtml(route.ufw_command)}">放行:${escapeHtml(String(route.listener_port || ""))}</button>` : ""}
           </div>
-          <span class="relay-chain-arrow" aria-hidden="true">→</span>
-          <div class="relay-hop relay-hop-exit">
+          <div class="relay-chain-row">
             <span class="relay-hop-label">出口</span>
             ${exitControlHtml}
             ${route.http_udp_protected ? `<span class="relay-quic-badge" title="已启用 sniff + hijack-dns + udp:443 reject">QUIC 保护</span>` : ""}
           </div>
         </div>
+        <div class="relay-route-telemetry">
+          ${liveHtml}
+          ${exitIp ? `<span class="mono">${escapeHtml(exitIp)}</span>` : ""}
+          ${geo ? geoChipHtml({ geoip: geo }) : ""}
+          ${targetNode?.ip_intel ? `<span class="node-card-intel">${nodeIpIntelChipsHtml(targetNode)}</span>` : ""}
+        </div>
         <div class="relay-route-foot">
-          <div class="relay-meta-line">
-            ${liveHtml}
-            ${exitIp ? `<span class="mono">${escapeHtml(exitIp)}</span>` : ""}
-            ${geo ? geoChipHtml({ geoip: geo }) : ""}
-            ${targetNode?.ip_intel ? `<span class="node-card-intel">${nodeIpIntelChipsHtml(targetNode)}</span>` : ""}
-          </div>
+          <span class="relay-route-foot-meta">${escapeHtml(relayRouteModeLabel(route))}</span>
           <div class="port-btn-group">
             <button type="button" data-route-check="${escapeHtml(route.id)}">验真</button>
             <button type="button" data-route-export="${escapeHtml(route.id)}">二维码</button>
@@ -4489,10 +4542,53 @@ function syncTlsFormVisibility() {
   $("relayTlsFilesWrap").classList.toggle("hidden", mode !== "custom_files");
 }
 
+const RELAY_DRAWER_FORM_IDS = ["relayWizardForm", "relayRouteForm", "relayListenerForm", "relayTlsForm"];
+let _lastDrawerTrigger = null;
+
+function syncOverlayInert() {
+  const modalOpen = !$("relayModal")?.classList.contains("hidden");
+  const drawerOpen = !$("relayDrawer")?.classList.contains("hidden");
+  const appShell = document.querySelector(".app-shell");
+  if (appShell && "inert" in appShell) appShell.inert = modalOpen || drawerOpen;
+}
+
+function openRelayDrawer(formId) {
+  const drawer = $("relayDrawer");
+  if (!drawer) return;
+  const wasHidden = drawer.classList.contains("hidden");
+  if (wasHidden && document.activeElement instanceof HTMLElement && !drawer.contains(document.activeElement)) {
+    _lastDrawerTrigger = document.activeElement;
+  }
+  RELAY_DRAWER_FORM_IDS.forEach((id) => {
+    $(id)?.classList.toggle("hidden", id !== formId);
+  });
+  drawer.classList.remove("hidden");
+  document.body.classList.add("drawer-open");
+  syncOverlayInert();
+  const form = $(formId);
+  const body = form?.querySelector(".relay-drawer-body");
+  if (body) body.scrollTop = 0;
+  requestAnimationFrame(() => {
+    const firstFocus = form?.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), button:not([disabled])');
+    firstFocus?.focus();
+  });
+}
+
+function closeRelayDrawer() {
+  _wizardPortReqSeq += 1;
+  const drawer = $("relayDrawer");
+  if (!drawer) return;
+  drawer.classList.add("hidden");
+  RELAY_DRAWER_FORM_IDS.forEach((id) => $(id)?.classList.add("hidden"));
+  document.body.classList.remove("drawer-open");
+  syncOverlayInert();
+  if (_lastDrawerTrigger && _lastDrawerTrigger.isConnected) {
+    _lastDrawerTrigger.focus();
+  }
+  _lastDrawerTrigger = null;
+}
+
 function openTlsForm(profile = null) {
-  $("relayInfraCollapse").open = true;
-  $("relayTlsSection").open = true;
-  $("relayTlsForm").classList.remove("hidden");
   $("relayTlsFormTitle").textContent = profile ? "编辑 TLS 证书" : "新建 TLS 证书";
   $("relayTlsId").value = profile?.id || "";
   $("relayTlsName").value = profile?.name || "";
@@ -4503,6 +4599,7 @@ function openTlsForm(profile = null) {
   $("relayTlsCertPath").value = profile?.cert_path || "";
   $("relayTlsKeyPath").value = profile?.key_path || "";
   syncTlsFormVisibility();
+  openRelayDrawer("relayTlsForm");
 }
 
 function syncListenerFormVisibility() {
@@ -4538,8 +4635,6 @@ function syncListenerFormVisibility() {
 }
 
 function openListenerForm(listener = null, preset = null) {
-  $("relayInfraCollapse").open = true;
-  $("relayListenerForm").classList.remove("hidden");
   $("relayListenerFormTitle").textContent = listener ? "编辑协议入口" : "新建协议入口";
   $("relayListenerId").value = listener?.id || "";
   $("relayListenerName").value = listener?.name || preset?.name || "";
@@ -4570,6 +4665,7 @@ function openListenerForm(listener = null, preset = null) {
   if (desiredTlsProfile && relayTlsProfiles.some((p) => p.id === desiredTlsProfile)) {
     $("relayListenerTlsProfile").value = desiredTlsProfile;
   }
+  openRelayDrawer("relayListenerForm");
 }
 
 const RELAY_WIZARD_PICKER_CFG = {
@@ -4577,7 +4673,9 @@ const RELAY_WIZARD_PICKER_CFG = {
   selectedId: "relayWizardNodeSelected",
   searchId: "relayWizardNodeSearch",
   sortId: "relayWizardNodeSort",
+  filtersId: "relayWizardNodeFilters",
   listId: "relayWizardNodeList",
+  activeFilter: "all",
 };
 
 const RELAY_ROUTE_PICKER_CFG = {
@@ -4585,14 +4683,32 @@ const RELAY_ROUTE_PICKER_CFG = {
   selectedId: "relayRouteNodeSelected",
   searchId: "relayRouteNodeSearch",
   sortId: "relayRouteNodeSort",
+  filtersId: "relayRouteNodeFilters",
   listId: "relayRouteNodeList",
+  activeFilter: "all",
 };
 
-function renderRelayExitPicker(cfg, { autoPickFirst = false } = {}) {
+function matchesRelayPickerFilter(node, filter) {
+  if (!filter || filter === "all") return true;
+  if (filter === "native") return node?.ip_intel?.is_broadcast === false;
+  if (filter === "residential") return ["residential", "mobile"].includes(String(node?.ip_intel?.ip_type || "").toLowerCase());
+  if (filter === "low_risk") return Boolean(node?.ip_intel) && Number(node.ip_intel.score) < 35;
+  if (filter === "alive") return Boolean(node?.latency?.alive);
+  return true;
+}
+
+function renderRelayExitPicker(cfg, { autoPickFirst = false, scrollSelected = false } = {}) {
   const hiddenEl = $(cfg.hiddenId);
   const listEl = $(cfg.listId);
   const selectedEl = $(cfg.selectedId);
   if (!hiddenEl || !listEl || !selectedEl) return;
+
+  const filterHost = $(cfg.filtersId);
+  if (filterHost) {
+    filterHost.querySelectorAll("[data-picker-filter]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.pickerFilter === (cfg.activeFilter || "all"));
+    });
+  }
 
   const sortMode = $(cfg.sortId)?.value || "ip_quality";
   const keyword = ($(cfg.searchId)?.value || "").trim().toLowerCase();
@@ -4612,9 +4728,12 @@ function renderRelayExitPicker(cfg, { autoPickFirst = false } = {}) {
     return;
   }
 
-  const filtered = keyword ? sorted.filter((n) => nodeRelaySearchText(n).includes(keyword)) : sorted;
+  const filtered = sorted.filter((n) => {
+    if (!matchesRelayPickerFilter(n, cfg.activeFilter)) return false;
+    return !keyword || nodeRelaySearchText(n).includes(keyword);
+  });
   if (!filtered.length) {
-    listEl.innerHTML = `<div class="muted" style="padding:10px 6px;font-size:12px">未找到匹配「${escapeHtml(keyword)}」的出口节点。</div>`;
+    listEl.innerHTML = `<div class="muted" style="padding:10px 6px;font-size:12px">未找到符合当前筛选条件的出口节点。</div>`;
     return;
   }
 
@@ -4638,11 +4757,23 @@ function renderRelayExitPicker(cfg, { autoPickFirst = false } = {}) {
         <span class="relay-exit-option-intel">${intelHtml}</span>
       </button>`;
   }).join("");
+
+  if (scrollSelected) {
+    requestAnimationFrame(() => {
+      listEl.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+    });
+  }
 }
 
 function wireRelayExitPicker(cfg) {
   $(cfg.searchId)?.addEventListener("input", () => renderRelayExitPicker(cfg, { autoPickFirst: false }));
   $(cfg.sortId)?.addEventListener("change", () => renderRelayExitPicker(cfg, { autoPickFirst: false }));
+  $(cfg.filtersId)?.addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-picker-filter]");
+    if (!chip) return;
+    cfg.activeFilter = chip.dataset.pickerFilter || "all";
+    renderRelayExitPicker(cfg, { autoPickFirst: false });
+  });
   $(cfg.listId)?.addEventListener("click", (event) => {
     const optionBtn = event.target.closest("[data-relay-pick-tag]");
     if (!optionBtn) return;
@@ -4732,9 +4863,7 @@ function openRouteForm(route = null) {
     showNotice("已为您打开一键向导，创建时将自动配套监听入口", "info");
     return;
   }
-  $("relayInfraCollapse").open = true;
-  $("relayRouteForm").classList.remove("hidden");
-  $("relayRouteFormTitle").textContent = route ? "编辑中转节点" : "新建中转节点";
+  $("relayRouteFormTitle").textContent = route ? `编辑中转节点 · ${route.name}` : "新建独立路由";
   $("relayRouteId").value = route?.id || "";
   $("relayRouteName").value = route?.name || "";
   $("relayRouteListener").innerHTML = relayListeners.map((l) => `<option value="${escapeHtml(l.id)}">${escapeHtml(l.name)} (:${l.listen_port} ${l.protocol})</option>`).join("");
@@ -4742,11 +4871,13 @@ function openRouteForm(route = null) {
   $("relayRouteTargetType").value = route?.target_type || "direct";
   $("relayRouteEnabled").checked = route ? Boolean(route.enabled) : true;
   $("relayRouteRemark").value = route?.remark || "";
+  $("relayRouteApplyNow").checked = true;
 
+  RELAY_ROUTE_PICKER_CFG.activeFilter = "all";
   $("relayRouteNodeSearch").value = "";
   $("relayRouteNodeSort").value = "ip_quality";
   $("relayRouteNodeTag").value = route?.target_node_tag || "";
-  renderRelayExitPicker(RELAY_ROUTE_PICKER_CFG, { autoPickFirst: true });
+  renderRelayExitPicker(RELAY_ROUTE_PICKER_CFG, { autoPickFirst: true, scrollSelected: true });
 
   $("relayRoutePoolId").innerHTML = pools.length
     ? pools.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (:${p.listen_port}${p.enabled ? "" : " · 未启用"})</option>`).join("")
@@ -4764,6 +4895,7 @@ function openRouteForm(route = null) {
   });
   syncRouteSelectorDefaultOptions(route?.selector_default_tag || "");
   syncRouteFormVisibility();
+  openRelayDrawer("relayRouteForm");
 }
 
 function openRelayModal(title, bodyHtml, { initialFocusSelector = "", wide = false } = {}) {
@@ -4782,8 +4914,7 @@ function openRelayModal(title, bodyHtml, { initialFocusSelector = "", wide = fal
   $("relayModalBody").innerHTML = bodyHtml;
   modal.classList.remove("hidden");
   document.body.classList.add("modal-open");
-  const appShell = document.querySelector(".app-shell");
-  if (appShell && "inert" in appShell) appShell.inert = true;
+  syncOverlayInert();
   requestAnimationFrame(() => {
     const target = (initialFocusSelector ? modal.querySelector(initialFocusSelector) : null)
       || modal.querySelector("#relayModalBody button, #relayModalBody input, #relayModalBody select, #relayModalBody textarea")
@@ -4805,8 +4936,7 @@ function closeRelayModal() {
   $("relayModal").querySelector(".relay-modal-card")?.classList.remove("is-wide");
   $("relayModalBody").innerHTML = "";
   document.body.classList.remove("modal-open");
-  const appShell = document.querySelector(".app-shell");
-  if (appShell && "inert" in appShell) appShell.inert = false;
+  syncOverlayInert();
   if (_lastModalTrigger && _lastModalTrigger.isConnected) {
     _lastModalTrigger.focus();
   }
@@ -4916,8 +5046,6 @@ function syncWizardVisibility() {
 
 async function openRelayWizard(preset = "vless") {
   const proto = preset === "custom" ? "vless" : preset;
-  const form = $("relayWizardForm");
-  form.classList.remove("hidden");
   $("relayWizardProtocol").value = proto;
   $("relayWizardName").value = "";
 
@@ -4929,10 +5057,11 @@ async function openRelayWizard(preset = "vless") {
   tlsSelect.value = relayTlsProfiles[0]?.id || "__auto__";
 
   const sortedNodes = sortRelayExitNodes(nodes, "ip_quality");
+  RELAY_WIZARD_PICKER_CFG.activeFilter = "all";
   $("relayWizardNodeSearch").value = "";
   $("relayWizardNodeSort").value = "ip_quality";
   $("relayWizardNodeTag").value = "";
-  renderRelayExitPicker(RELAY_WIZARD_PICKER_CFG, { autoPickFirst: true });
+  renderRelayExitPicker(RELAY_WIZARD_PICKER_CFG, { autoPickFirst: true, scrollSelected: true });
 
   $("relayWizardPoolId").innerHTML = pools.length
     ? pools.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (:${p.listen_port}${p.enabled ? "" : " · 未启用"})</option>`).join("")
@@ -4953,6 +5082,7 @@ async function openRelayWizard(preset = "vless") {
   syncWizardSelectorDefaultOptions("direct");
   syncWizardVisibility();
   renderWizardFirewallHint();
+  openRelayDrawer("relayWizardForm");
 
   _wizardPortTouched = false;
   await applyWizardSuggestedPort({ protocol: proto, startPort: null, force: true });
@@ -6126,6 +6256,71 @@ $("relayModal").addEventListener("click", (event) => {
   }
 });
 
+$("relayDrawer")?.addEventListener("click", (event) => {
+  if (event.target.closest("[data-close-relay-drawer]")) closeRelayDrawer();
+});
+$("relayConnectHost")?.addEventListener("click", () => {
+  const host = proxyConnectHost();
+  if (host) copyText(host, "导出主机地址", $("relayConnectHost"));
+});
+$("relayRouteSearch")?.addEventListener("input", () => {
+  _relayRouteQuery = $("relayRouteSearch").value || "";
+  renderRelayRouteTable();
+});
+$("relayRouteFilterGroup")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-relay-route-filter]");
+  if (!btn) return;
+  _relayRouteFilter = btn.dataset.relayRouteFilter || "all";
+  renderRelayRouteTable();
+});
+$("relayCheckAllBtn")?.addEventListener("click", () => {
+  if (_relayBatchChecking) return;
+  const targets = getFilteredRelayRoutes().filter((r) => r.enabled);
+  if (!targets.length) {
+    showNotice("当前没有已启用的中转节点可验真", "warn");
+    return;
+  }
+  runTask("批量验真中转出口", async () => {
+    const btn = $("relayCheckAllBtn");
+    _relayBatchChecking = true;
+    btn.disabled = true;
+    let done = 0;
+    let okCount = 0;
+    let failCount = 0;
+    const queue = [...targets];
+    const updateLabel = () => {
+      btn.textContent = `验真中 ${done}/${targets.length}…`;
+    };
+    updateLabel();
+    try {
+      const worker = async () => {
+        while (queue.length) {
+          const route = queue.shift();
+          if (!route) break;
+          try {
+            const res = await request(`/api/relay/routes/${encodeURIComponent(route.id)}/check-exit`, { method: "POST", body: "{}" });
+            relayCheckResults[route.id] = res;
+            if (res.alive) okCount += 1;
+            else failCount += 1;
+          } catch (err) {
+            relayCheckResults[route.id] = { alive: false, error: err.message || "连接失败" };
+            failCount += 1;
+          }
+          done += 1;
+          updateLabel();
+          renderRelayRouteTable();
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(3, targets.length) }, () => worker()));
+      return `全部验真完成：通过 ${okCount}，失败 ${failCount}`;
+    } finally {
+      _relayBatchChecking = false;
+      btn.disabled = false;
+      btn.textContent = "验真全部";
+    }
+  });
+});
+
 $("relayGuideBtn").addEventListener("click", () => $("relayGuideDrawer").classList.toggle("hidden"));
 $("relayGuideCloseBtn").addEventListener("click", () => $("relayGuideDrawer").classList.add("hidden"));
 
@@ -6143,7 +6338,7 @@ $("relayApplyBtn").addEventListener("click", () => runTask("应用并重载中�
 }));
 
 $("relayCreateTlsBtn").addEventListener("click", () => openTlsForm());
-$("relayTlsCancelBtn").addEventListener("click", () => $("relayTlsForm").classList.add("hidden"));
+$("relayTlsCancelBtn").addEventListener("click", () => closeRelayDrawer());
 $("relayTlsMode").addEventListener("change", syncTlsFormVisibility);
 $("relayTlsForm").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -6162,7 +6357,7 @@ $("relayTlsForm").addEventListener("submit", (event) => {
       method: id ? "PUT" : "POST",
       body: JSON.stringify(payload)
     });
-    $("relayTlsForm").classList.add("hidden");
+    closeRelayDrawer();
     await refresh();
     return "TLS 证书已保存";
   });
@@ -6190,10 +6385,7 @@ $("relayTlsList").addEventListener("click", (event) => {
 });
 
 $("relayQuickSetupBtn").addEventListener("click", () => openRelayWizard("vless"));
-$("relayWizardCancelBtn").addEventListener("click", () => {
-  _wizardPortReqSeq += 1;
-  $("relayWizardForm").classList.add("hidden");
-});
+$("relayWizardCancelBtn").addEventListener("click", () => closeRelayDrawer());
 $("relayWizardPort").addEventListener("input", () => {
   _wizardPortTouched = true;
   renderWizardFirewallHint();
@@ -6312,7 +6504,7 @@ $("relayWizardForm").addEventListener("submit", (event) => {
       if (snap.applyNow) {
         await request("/api/relay/apply", { method: "POST", body: "{}" });
       }
-      $("relayWizardForm").classList.add("hidden");
+      closeRelayDrawer();
       await refresh();
       return snap.applyNow
         ? `已创建「${routeName}」(:${snap.port}) 并启动生效`
@@ -6329,9 +6521,7 @@ $("relayCreateListenerBtn").addEventListener("click", async () => {
   const port = await fetchSuggestedRelayPort("vless", 8443);
   openListenerForm(null, { port });
 });
-$("relayQuickVlessBtn").addEventListener("click", () => openRelayWizard("vless"));
-$("relayQuickHy2Btn").addEventListener("click", () => openRelayWizard("hysteria2"));
-$("relayListenerCancelBtn").addEventListener("click", () => $("relayListenerForm").classList.add("hidden"));
+$("relayListenerCancelBtn").addEventListener("click", () => closeRelayDrawer());
 $("relayListenerProtocol").addEventListener("change", syncListenerFormVisibility);
 $("relayListenerTlsMode").addEventListener("change", syncListenerFormVisibility);
 $("relayListenerTransport").addEventListener("change", syncListenerFormVisibility);
@@ -6371,9 +6561,9 @@ $("relayListenerForm").addEventListener("submit", (event) => {
       method: id ? "PUT" : "POST",
       body: JSON.stringify(payload)
     });
-    $("relayListenerForm").classList.add("hidden");
+    closeRelayDrawer();
     await refresh();
-    return "协议接入入口已保存（请点击「应用并重载引擎」使新端口生效）";
+    return "协议接入入口已保存（请点击「应用并重载」使新端口生效）";
   });
 });
 
@@ -6407,7 +6597,7 @@ $("relayCreateRouteBtn").addEventListener("click", () => {
     showNotice(err.message, "bad");
   }
 });
-$("relayRouteCancelBtn").addEventListener("click", () => $("relayRouteForm").classList.add("hidden"));
+$("relayRouteCancelBtn").addEventListener("click", () => closeRelayDrawer());
 $("relayRouteTargetType").addEventListener("change", syncRouteFormVisibility);
 wireRelayExitPicker(RELAY_ROUTE_PICKER_CFG);
 $("relayRouteSelectorSearch")?.addEventListener("input", () => filterRelaySelectorCandidates("relayRouteSelectorCandidates", "relayRouteSelectorSearch"));
@@ -6417,6 +6607,7 @@ $("relayRouteForm").addEventListener("submit", (event) => {
   event.preventDefault();
   runTask("保存对外节点", async () => {
     const id = $("relayRouteId").value;
+    const applyNow = Boolean($("relayRouteApplyNow")?.checked);
     const selectorTags = Array.from(document.querySelectorAll("#relayRouteSelectorCandidates input[type='checkbox']:checked"))
       .map((box) => box.value);
     const payload = {
@@ -6431,13 +6622,19 @@ $("relayRouteForm").addEventListener("submit", (event) => {
       selector_default_tag: $("relayRouteSelectorDefault").value,
       remark: $("relayRouteRemark").value.trim()
     };
-    await request(id ? `/api/relay/routes/${encodeURIComponent(id)}` : "/api/relay/routes", {
+    const saved = await request(id ? `/api/relay/routes/${encodeURIComponent(id)}` : "/api/relay/routes", {
       method: id ? "PUT" : "POST",
       body: JSON.stringify(payload)
     });
-    $("relayRouteForm").classList.add("hidden");
+    _flashRouteId = saved.route?.id || id || "";
+    if (applyNow) {
+      await request("/api/relay/apply", { method: "POST", body: "{}" });
+    }
+    closeRelayDrawer();
     await refresh();
-    return "对外节点已保存（若调整了监听或直连/单节点绑定，请点击「应用并重载引擎」）";
+    return applyNow
+      ? `「${payload.name}」已保存并重载生效`
+      : `「${payload.name}」已保存（请点击顶部「应用并重载」生效）`;
   });
 });
 
@@ -6484,6 +6681,42 @@ $("relayRouteTable").addEventListener("click", (event) => {
   }
   const btn = event.target.closest("button");
   if (!btn) return;
+  if (btn.dataset.resetRelayFilter) {
+    _relayRouteFilter = "all";
+    _relayRouteQuery = "";
+    if ($("relayRouteSearch")) $("relayRouteSearch").value = "";
+    renderRelayRouteTable();
+    return;
+  }
+  if (btn.dataset.routeToggle) {
+    const route = relayRoutes.find((r) => r.id === btn.dataset.routeToggle);
+    if (!route) return;
+    const nextEnabled = !route.enabled;
+    runTask(nextEnabled ? "启用中转节点" : "停用中转节点", async () => {
+      await request(`/api/relay/routes/${encodeURIComponent(route.id)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          name: route.name,
+          enabled: nextEnabled,
+          listener_id: route.listener_id,
+          target_type: route.target_type,
+          target_node_tag: route.target_node_tag || "",
+          target_pool_id: route.target_pool_id || "",
+          selector_node_tags: route.selector_node_tags || [],
+          selector_include_direct: Boolean(route.selector_include_direct),
+          selector_default_tag: route.selector_default_tag || "",
+          remark: route.remark || ""
+        })
+      });
+      _flashRouteId = route.id;
+      if (statusSnapshot.running) {
+        await request("/api/relay/apply", { method: "POST", body: "{}" });
+      }
+      await refresh();
+      return nextEnabled ? `已启用「${route.name}」` : `已停用「${route.name}」`;
+    });
+    return;
+  }
   if (btn.dataset.copyUfw) {
     copyText(btn.dataset.copyUfw, "UFW 放行命令", btn);
     return;

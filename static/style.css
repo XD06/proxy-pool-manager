@@ -361,7 +361,8 @@ body.auth-locked .app-shell {
   display: none;
 }
 
-body.modal-open {
+body.modal-open,
+body.drawer-open {
   overflow: hidden;
 }
 
@@ -3785,9 +3786,9 @@ td.node-identity small {
 
 .relay-bento-tile {
   display: grid;
-  gap: 6px;
-  padding: 13px 15px;
-  align-content: start;
+  gap: 5px;
+  padding: 10px 14px;
+  align-content: center;
 }
 
 .relay-tile-head {
@@ -3817,10 +3818,24 @@ td.node-identity small {
   margin-left: auto;
 }
 
-.relay-bento-tile strong#relayConnectHost {
+.relay-host-copy {
+  justify-self: start;
+  min-height: 28px;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
   color: var(--ink);
   font-size: 15px;
   font-weight: 700;
+  cursor: copy;
+}
+
+.relay-host-copy:hover {
+  border-color: var(--line);
+  background: var(--soft);
+  color: var(--accent-text);
 }
 
 .relay-bento-tile small {
@@ -3831,20 +3846,34 @@ td.node-identity small {
 .relay-tile-summary {
   color: var(--muted);
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.4;
 }
 
 .relay-tile-actions {
   display: flex;
   flex-wrap: nowrap;
   gap: 6px;
-  margin-top: 2px;
 }
 
 .relay-tile-actions button {
-  min-height: 29px;
+  min-height: 28px;
   padding: 0 11px;
   font-size: 12px;
+}
+
+.relay-route-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.relay-route-search {
+  width: 210px;
+  max-width: 100%;
+  min-height: 32px !important;
+  font-size: 12.5px !important;
 }
 
 .relay-route-grid {
@@ -3855,13 +3884,19 @@ td.node-identity small {
 }
 
 .relay-route-card {
-  display: grid;
-  gap: 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 9px;
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--soft);
-  transition: border-color var(--t-ui) ease, box-shadow var(--t-ui) ease;
+  transition: border-color var(--t-ui) ease, box-shadow var(--t-ui) ease, opacity var(--t-ui) ease;
+}
+
+.relay-route-card[data-enabled="false"] {
+  opacity: 0.72;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -3883,6 +3918,7 @@ td.node-identity small {
   align-items: center;
   gap: 7px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .relay-route-title strong {
@@ -3894,6 +3930,7 @@ td.node-identity small {
 
 .relay-route-mini-actions {
   display: inline-flex;
+  align-items: center;
   gap: 5px;
   flex: 0 0 auto;
 }
@@ -3904,26 +3941,30 @@ td.node-identity small {
   font-size: 11px;
 }
 
+.relay-route-toggle[data-active="true"] {
+  border-color: var(--ok-border, var(--line));
+  color: var(--ok);
+}
+
 .relay-chain-well {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--panel);
 }
 
-.relay-hop {
+.relay-chain-row {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 7px;
   min-width: 0;
 }
 
 .relay-hop-label {
+  flex: 0 0 auto;
+  min-width: 32px;
   color: var(--faint);
   font-size: 10.5px;
   font-weight: 700;
@@ -3940,6 +3981,9 @@ td.node-identity small {
   font-size: 12px;
   font-weight: 600;
   cursor: copy;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .relay-hop-addr:hover {
@@ -3947,12 +3991,9 @@ td.node-identity small {
   color: var(--accent-text);
 }
 
-.relay-chain-arrow {
-  color: var(--faint);
-  font-weight: 700;
-}
-
 .relay-exit-pill {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3962,6 +4003,7 @@ td.node-identity small {
 }
 
 .relay-quic-badge {
+  flex: 0 0 auto;
   padding: 1px 6px;
   border-radius: 5px;
   background: var(--accent-soft);
@@ -3970,12 +4012,37 @@ td.node-identity small {
   font-weight: 600;
 }
 
-.relay-route-foot {
+.relay-route-telemetry {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.relay-route-foot {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.relay-route-foot-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relay-route-foot .port-btn-group {
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
 }
 
 button.primary-soft {
@@ -4091,10 +4158,19 @@ button.primary-soft:hover {
 
 .relay-form-grid label {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 5px;
+  min-width: 0;
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
+}
+
+.relay-form-grid input,
+.relay-form-grid select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .relay-form-grid label.wide {
@@ -4174,7 +4250,10 @@ button.primary-soft:hover {
 
 .relay-exit-picker {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -4212,20 +4291,26 @@ button.primary-soft:hover {
 }
 
 .relay-exit-picker-list {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 6px;
   max-height: 260px;
   overflow-y: auto;
+  overflow-x: hidden;
   padding-right: 2px;
 }
 
 .relay-exit-option {
+  flex: 0 0 auto;
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 38px;
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -4233,6 +4318,8 @@ button.primary-soft:hover {
   color: var(--ink);
   text-align: left;
   font-size: 12.5px;
+  line-height: 1.35;
+  white-space: normal;
   cursor: pointer;
   transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
 }
@@ -4251,18 +4338,20 @@ button.primary-soft:hover {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 5px 6px;
   min-width: 0;
-  flex: 1 1 260px;
+  flex: 1 1 220px;
 }
 
 .relay-exit-option-name {
+  flex: 1 1 120px;
+  min-width: 0;
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 280px;
+  max-width: 100%;
 }
 
 .relay-exit-option-meta {
@@ -4277,16 +4366,172 @@ button.primary-soft:hover {
   gap: 4px;
 }
 
+.relay-exit-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.relay-filter-chip {
+  min-height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.relay-filter-chip:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.relay-filter-chip.active {
+  border-color: var(--accent-border, var(--accent));
+  background: var(--accent-soft, var(--soft));
+  color: var(--accent-text, var(--accent));
+}
+
+/* ── Slide-Over Inspector Drawer for Relay Forms ─────────────────────────── */
+.relay-drawer {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.relay-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--backdrop);
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
+  animation: fadeIn 180ms var(--ease-in-out);
+}
+
+.relay-drawer-panel {
+  position: relative;
+  z-index: 1;
+  width: min(740px, 95vw);
+  height: 100dvh;
+  max-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px 14px;
+  background: var(--panel-elevated);
+  border-left: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-pop);
+  animation: relayDrawerSlideIn 210ms var(--ease-drawer);
+}
+
+.relay-drawer-form {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 0;
+  gap: 0;
+  animation: none;
+}
+
+.relay-drawer-form > header {
+  flex: 0 0 auto;
+  padding: 0 0 14px;
+  border-bottom: 1px solid var(--line);
+  align-items: center;
+}
+
+.relay-drawer-form > header strong {
+  font-size: 16px;
+}
+
+.relay-drawer-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px 2px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  align-content: start;
+}
+
+.relay-drawer-body > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.relay-drawer-body .relay-ufw-hint {
+  flex-wrap: wrap;
+  word-break: break-word;
+}
+
+.relay-drawer-form > footer {
+  flex: 0 0 auto;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--line);
+  background: var(--panel-elevated);
+}
+
+.relay-drawer .relay-exit-picker-list {
+  max-height: min(38vh, 340px);
+}
+
+@keyframes relayDrawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .relay-drawer-backdrop,
+  .relay-drawer-panel {
+    animation: none;
+  }
+}
+
 @media (max-width: 640px) {
   .relay-exit-picker-bar {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .relay-exit-picker-bar select {
+    min-width: 0;
+    width: 100%;
+  }
+  .relay-drawer-panel {
+    width: 100vw;
+    max-width: 100vw;
+    padding: 14px 14px 12px;
+    border-left: 0;
+  }
+  .relay-drawer-body .relay-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .relay-exit-option-main {
+    flex: 1 1 100%;
+  }
+  .relay-exit-option-name {
+    max-width: 100%;
+  }
+  .relay-route-search {
+    width: 100%;
   }
 }
 
 .relay-inline-select {
-  min-width: 165px;
-  max-width: 280px;
-  min-height: 30px !important;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 28px !important;
   font-size: 12px !important;
 }
 
