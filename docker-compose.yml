@@ -16,6 +16,8 @@ services:
       PPM_PROXY_LISTEN_HOST: "0.0.0.0"
       PPM_PROXY_PUBLIC_HOST: "${PPM_PROXY_PUBLIC_HOST:-}"
       PPM_CLASH_API_ADDR: "127.0.0.1:9090"
+      # Default empty -> ipv4_only (blocks IPv6 literals to prevent VPS IPv6 timeouts).
+      # Set to "prefer_ipv4" if you want IPv6 egress enabled.
       PPM_DOMAIN_RESOLVE_STRATEGY: ""
       PPM_ASSET_VERSION: "20260716-traffic-pools"
       # Set this before exposing 9100 publicly.

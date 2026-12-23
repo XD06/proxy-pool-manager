@@ -330,9 +330,15 @@ def generate_config(
     cert_providers: dict[str, dict[str, Any]] = {}
     proxy_listen_host = listen_host or current_proxy_listen_host()
     domain_resolve_strategy = current_domain_resolve_strategy()
+    effective_dns_strategy = domain_resolve_strategy or "ipv4_only"
     pools_list = pools or []
     listeners_list = relay_listeners or []
     routes_list = relay_routes or []
+
+    if effective_dns_strategy == "ipv4_only":
+        # Fail-fast on literal IPv6 destinations (e.g. Meta/WhatsApp hardcoded v6)
+        # so clients fall back to IPv4 immediately instead of stalling 10s+ on flaky VPS IPv6.
+        rules.append({"ip_cidr": ["::/0"], "action": "reject"})
 
     def _add_node_outbound(tag: str) -> ProxyNode:
         node = node_by_tag.get(tag)
@@ -545,7 +551,7 @@ def generate_config(
     servers: list[dict[str, Any]] = [{"tag": "dns_direct", "type": "local"}]
     dns_cfg: dict[str, Any] = {
         "servers": servers,
-        "strategy": domain_resolve_strategy or "prefer_ipv4",
+        "strategy": effective_dns_strategy,
     }
     if needs_relay_dns:
         servers.append({"tag": "dns_remote", "type": "udp", "server": "1.1.1.1"})

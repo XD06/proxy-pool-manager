@@ -32,10 +32,11 @@ def test_generate_config_binds_port_to_outbound():
     config = generate_config([node], {"8001": PortMapping(node_tag=node.tag)})
     assert config["inbounds"][0]["tag"] == "port-8001"
     assert config["inbounds"][0]["type"] == "mixed"
-    assert config["route"]["rules"][0]["inbound"] == ["port-8001"]
-    assert config["route"]["rules"][0]["action"] == "sniff"
-    assert config["route"]["rules"][1]["inbound"] == ["port-8001"]
-    assert config["route"]["rules"][1]["outbound"] == node.tag
+    assert config["route"]["rules"][0] == {"ip_cidr": ["::/0"], "action": "reject"}
+    port_rules = [r for r in config["route"]["rules"] if r.get("inbound") == ["port-8001"]]
+    assert port_rules[0]["action"] == "sniff"
+    assert port_rules[1]["outbound"] == node.tag
+    assert config["dns"]["strategy"] == "ipv4_only"
     assert {"type": "direct", "tag": "direct", "connect_timeout": "8s", "tcp_keep_alive": "30s", "tcp_keep_alive_interval": "10s"} in config["outbounds"]
 
 
@@ -49,10 +50,12 @@ def test_generate_config_uses_current_runtime_addresses(monkeypatch):
 
     assert config["inbounds"][0]["listen"] == "0.0.0.0"
     assert config["experimental"]["clash_api"]["external_controller"] == "127.0.0.1:10000"
-    assert config["route"]["rules"][0]["action"] == "sniff"
-    assert config["route"]["rules"][1]["action"] == "resolve"
-    assert config["route"]["rules"][1]["strategy"] == "ipv4_only"
-    assert config["route"]["rules"][2]["outbound"] == node.tag
+    assert config["route"]["rules"][0] == {"ip_cidr": ["::/0"], "action": "reject"}
+    port_rules = [r for r in config["route"]["rules"] if r.get("inbound") == ["port-8001"]]
+    assert port_rules[0]["action"] == "sniff"
+    assert port_rules[1]["action"] == "resolve"
+    assert port_rules[1]["strategy"] == "ipv4_only"
+    assert port_rules[2]["outbound"] == node.tag
 
 
 def test_generate_config_rejects_missing_node():
@@ -97,8 +100,8 @@ def test_generate_config_enables_sniffing():
     assert "sniff" not in inbound
     assert "sniff_override_destination" not in inbound
     assert "sniff_timeout" not in inbound
-    assert config["route"]["rules"][0]["inbound"] == ["port-8001"]
-    assert config["route"]["rules"][0]["action"] == "sniff"
+    port_rules = [r for r in config["route"]["rules"] if r.get("inbound") == ["port-8001"]]
+    assert port_rules[0]["action"] == "sniff"
 
 
 def test_generate_config_includes_dns_config(monkeypatch):
@@ -395,7 +398,16 @@ def test_relay_protocol_alpn_tuning_dns_and_no_udp_tfo():
 
     # Pure relay routes must not stall behind sniff rules
     assert not any(r.get("action") == "sniff" for r in cfg["route"]["rules"])
-    # DNS resolver + IPv4 preference always set; auto_detect_interface omitted on server
-    assert cfg["dns"]["strategy"] == "prefer_ipv4"
+    # Default IPv4-only: DNS ipv4_only + fast reject on ::/0 literals; auto_detect_interface omitted
+    assert cfg["dns"]["strategy"] == "ipv4_only"
+    assert cfg["route"]["rules"][0] == {"ip_cidr": ["::/0"], "action": "reject"}
     assert cfg["route"]["default_domain_resolver"] == "dns_direct"
     assert "auto_detect_interface" not in cfg["route"]
+
+
+def test_generate_config_allows_opting_back_into_ipv6_via_prefer_ipv4(monkeypatch):
+    monkeypatch.setattr("app.generator.current_domain_resolve_strategy", lambda: "prefer_ipv4")
+    node = make_node()
+    cfg = generate_config([node], {"8001": PortMapping(node_tag=node.tag)})
+    assert cfg["dns"]["strategy"] == "prefer_ipv4"
+    assert not any(r.get("ip_cidr") == ["::/0"] and r.get("action") == "reject" for r in cfg["route"]["rules"])
