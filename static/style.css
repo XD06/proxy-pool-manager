@@ -2930,10 +2930,39 @@ input[type="checkbox"] {
   white-space: nowrap;
 }
 
+.source-sync-summary {
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--soft);
+}
+
+.source-inline-config {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.source-inline-config .inline-field {
+  font-size: 12px;
+  gap: 5px;
+}
+
+.source-inline-config input,
+.source-inline-config select {
+  padding: 4px 8px;
+  font-size: 12px;
+  min-height: 30px;
+}
+
 .source-actions {
   display: flex;
   justify-content: flex-end;
   align-items: center;
+  gap: 6px;
 }
 
 /* ── High-Density Bento Local Port Assign Grid ──────────────────────────── */

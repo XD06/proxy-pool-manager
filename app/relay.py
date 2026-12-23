@@ -760,14 +760,20 @@ def render_relay_subscription(
             proxy_names.append(proxy_entry["name"])
 
         rule_norm = (clash_rule_mode or "cn_direct").strip().lower()
-        global_proxy = rule_norm in {"global", "global_proxy", "proxy_all"}
+        strict_global = rule_norm in {"strict_global", "global_mode", "flclash_global", "global_strict"}
+        global_proxy = strict_global or rule_norm in {"global", "global_proxy", "proxy_all"}
         select_name = "PROXY"
         auto_name = "AUTO"
+        global_name = "GLOBAL"
         clean_profile_comment = (profile_name or "").strip().replace("\r", " ").replace("\n", " ")[:48]
 
         proxy_groups: list[dict[str, Any]] = []
         if len(proxy_names) > 1:
-            proxy_groups.append({"name": select_name, "type": "select", "proxies": [auto_name, *proxy_names]})
+            if strict_global:
+                proxy_groups.append({"name": global_name, "type": "select", "proxies": [auto_name, *proxy_names, "DIRECT"]})
+                proxy_groups.append({"name": select_name, "type": "select", "proxies": [auto_name, *proxy_names]})
+            else:
+                proxy_groups.append({"name": select_name, "type": "select", "proxies": [auto_name, *proxy_names]})
             proxy_groups.append(
                 {
                     "name": auto_name,
@@ -779,26 +785,43 @@ def render_relay_subscription(
                     "proxies": proxy_names,
                 }
             )
+            if not strict_global:
+                proxy_groups.append(
+                    {
+                        "name": global_name,
+                        "type": "select",
+                        "proxies": [select_name, auto_name, *proxy_names, "DIRECT"],
+                    }
+                )
         elif proxy_names:
-            proxy_groups.append({"name": select_name, "type": "select", "proxies": [*proxy_names]})
+            if strict_global:
+                proxy_groups.append({"name": global_name, "type": "select", "proxies": [*proxy_names, "DIRECT"]})
+                proxy_groups.append({"name": select_name, "type": "select", "proxies": [*proxy_names]})
+            else:
+                proxy_groups.append({"name": select_name, "type": "select", "proxies": [*proxy_names]})
+                proxy_groups.append({"name": global_name, "type": "select", "proxies": [select_name, *proxy_names, "DIRECT"]})
         else:
             proxy_groups.append({"name": select_name, "type": "select", "proxies": ["DIRECT"]})
+            proxy_groups.append({"name": global_name, "type": "select", "proxies": ["DIRECT"]})
 
-        if global_proxy:
-            rules = [
-                "DOMAIN-SUFFIX,local,DIRECT",
-                "DOMAIN-SUFFIX,lan,DIRECT",
-                "DOMAIN-SUFFIX,localhost,DIRECT",
-                "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-                "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
-                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-                "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
-                "IP-CIDR6,::1/128,DIRECT,no-resolve",
-                "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
-                "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
-                f"MATCH,{select_name}",
-            ]
+        lan_direct_rules = [
+            "DOMAIN-SUFFIX,local,DIRECT",
+            "DOMAIN-SUFFIX,lan,DIRECT",
+            "DOMAIN-SUFFIX,localhost,DIRECT",
+            "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+            "IP-CIDR6,::1/128,DIRECT,no-resolve",
+            "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+            "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+        ]
+        if strict_global:
+            rules = [*lan_direct_rules, f"MATCH,{global_name}"]
+        elif global_proxy:
+            rules = [*lan_direct_rules, f"MATCH,{select_name}"]
         else:
             rules = [
                 "GEOSITE,private,DIRECT",
@@ -813,24 +836,35 @@ def render_relay_subscription(
                 f"MATCH,{select_name}",
             ]
 
+        base_fake_ip_filter = [
+            "+.lan",
+            "+.local",
+            "time.*.com",
+            "ntp.*.com",
+            "+.msftconnecttest.com",
+            "+.msftncsi.com",
+        ]
         dns_cfg: dict[str, Any] = {
             "enable": True,
             "ipv6": False,
+            "use-hosts": False,
+            "use-system-hosts": False,
             "cache-algorithm": "arc",
             "respect-rules": True,
             "enhanced-mode": "fake-ip",
             "fake-ip-range": "198.18.0.1/16",
+            "fake-ip-filter-mode": "blacklist",
             "fake-ip-filter": (
-                ["+.lan", "+.local"]
+                base_fake_ip_filter
                 if global_proxy
-                else ["+.lan", "+.local", "geosite:private", "geosite:cn"]
+                else [*base_fake_ip_filter, "geosite:private", "geosite:cn"]
             ),
             "default-nameserver": ["223.5.5.5", "119.29.29.29"],
             "proxy-server-nameserver": ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
+            "direct-nameserver": ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
             "nameserver": ["https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"],
         }
         if not global_proxy:
-            dns_cfg["direct-nameserver"] = ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
             dns_cfg["nameserver-policy"] = {
                 "geosite:cn,private,apple-cn,microsoft@cn,steam@cn": [
                     "https://dns.alidns.com/dns-query",
@@ -838,17 +872,18 @@ def render_relay_subscription(
                 ]
             }
 
+        # Mihomo 1.19+ / FlClash compatible top-level options (omits deprecated
+        # `global-client-fingerprint`, using per-node `client-fingerprint` instead).
         doc: dict[str, Any] = {
             "mixed-port": 7890,
             "allow-lan": False,
-            "mode": "rule",
+            "mode": "global" if strict_global else "rule",
             "log-level": "info",
             "ipv6": False,
             "unified-delay": True,
             "tcp-concurrent": True,
             "keep-alive-interval": 15,
             "keep-alive-idle": 600,
-            "global-client-fingerprint": "chrome",
             "profile": {
                 "store-selected": True,
                 "store-fake-ip": True,

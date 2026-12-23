@@ -740,6 +740,7 @@ function renderSubscription(subscription) {
   const data = subscription || statusSnapshot.subscription || {};
   const urlInput = $("urlInput");
   const intervalInput = $("subscriptionInterval");
+  const syncModeSelect = $("subscriptionSyncMode");
   const summary = $("subscriptionSummary");
   if (!summary) return;
   if (urlInput && document.activeElement !== urlInput) {
@@ -747,6 +748,9 @@ function renderSubscription(subscription) {
   }
   if (intervalInput && document.activeElement !== intervalInput) {
     intervalInput.value = Number(data.refresh_interval_minutes || 0);
+  }
+  if (syncModeSelect && document.activeElement !== syncModeSelect) {
+    syncModeSelect.value = data.sync_mode || "smart";
   }
   if (!data.url) {
     summary.textContent = "未配置";
@@ -764,7 +768,7 @@ function renderSubscription(subscription) {
   const nextText = data.next_refresh_in_seconds === null || data.next_refresh_in_seconds === undefined
     ? ""
     : `；下次 ${Math.ceil(Number(data.next_refresh_in_seconds || 0) / 60)} 分钟`;
-  const lastText = data.last_refresh_at ? `；上次 ${data.last_count || 0} 个` : "";
+  const lastText = data.last_refresh_at ? `；上次 ${data.last_count || 0} 个${data.last_sync_summary ? ` (${data.last_sync_summary})` : ""}` : "";
   summary.textContent = interval > 0 ? `每 ${interval} 分钟${lastText}${nextText}` : `已保存${lastText}`;
   summary.className = "local-check-result ok";
   summary.title = data.url;
@@ -950,19 +954,36 @@ function renderSubscriptionSources() {
     const next = source.next_refresh_in_seconds === null || source.next_refresh_in_seconds === undefined ? "手动刷新" : `${Math.ceil(source.next_refresh_in_seconds / 60)} 分钟后`;
     const status = source.last_error ? "失败" : source.last_refresh_at ? "正常" : "未刷新";
     const statusCls = source.last_error ? "bad" : source.last_refresh_at ? "ok" : "idle";
-    return `<article class="source-row">
+    const syncMode = source.sync_mode || "smart";
+    return `<article class="source-row" data-source-card="${escapeHtml(source.id)}">
       <header class="source-card-head">
         <div class="source-card-title">
           <span class="ico" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M10 14a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11 5.93M14 10a5 5 0 0 0-7.07 0L4.1 12.83a5 5 0 0 0 7.07 7.07L13 18.07" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
           <strong>${escapeHtml(source.name)}</strong>
         </div>
-        <span class="badge ${statusCls}">${status}</span>
+        <span class="badge ${statusCls}" title="${escapeHtml(source.last_error || source.last_sync_summary || "")}">${status}</span>
       </header>
       <div class="source-url-box mono" title="${escapeHtml(source.url)}">${escapeHtml(source.url)}</div>
       <div class="source-card-metrics">
         <div><b>${source.last_count || 0}</b><span>最新节点</span></div>
         <div><b>${source.refresh_interval_minutes ? `${source.refresh_interval_minutes}m` : "手动"}</b><span>刷新周期</span></div>
         <div><b>${escapeHtml(next)}</b><span>下次更新</span></div>
+      </div>
+      ${source.last_sync_summary ? `<div class="source-sync-summary mono">最近同步：${escapeHtml(source.last_sync_summary)}</div>` : ""}
+      <div class="source-inline-config">
+        <label class="inline-field">
+          <span>周期(分)</span>
+          <input type="number" min="0" max="10080" value="${Number(source.refresh_interval_minutes || 0)}" data-source-interval="${escapeHtml(source.id)}" style="width:76px">
+        </label>
+        <label class="inline-field">
+          <span>覆盖策略</span>
+          <select data-source-sync-mode="${escapeHtml(source.id)}">
+            <option value="smart" ${syncMode === "smart" ? "selected" : ""}>智能覆盖（保护+迁移）</option>
+            <option value="prune_failed" ${syncMode === "prune_failed" ? "selected" : ""}>仅清失效旧节点</option>
+            <option value="append" ${syncMode === "append" ? "selected" : ""}>增量保留旧节点</option>
+          </select>
+        </label>
+        <button type="button" data-source-save="${escapeHtml(source.id)}">保存策略</button>
       </div>
       <footer class="source-actions">
         <button type="button" data-source-refresh="${escapeHtml(source.id)}">刷新</button>
@@ -3247,10 +3268,12 @@ $("saveSubscriptionBtn").addEventListener("click", () => runTask("保存订阅",
     method: "PUT",
     body: JSON.stringify({
       url: $("urlInput").value,
-      refresh_interval_minutes: Number($("subscriptionInterval").value || 0)
+      refresh_interval_minutes: Number($("subscriptionInterval").value || 0),
+      sync_mode: $("subscriptionSyncMode")?.value || "smart"
     })
   });
   renderSubscription(result);
+  await refresh();
   return "订阅设置已保存";
 }));
 
@@ -3261,7 +3284,13 @@ $("refreshSubscriptionBtn").addEventListener("click", () => runTask("刷新订�
   });
   renderSubscription(result);
   await refresh();
-  return `订阅刷新完成：新增 ${result.added || 0}，更新 ${result.updated || 0}，总节点 ${result.total_nodes || 0}`;
+  const extra = [
+    result.removed ? `清理 ${result.removed}` : "",
+    result.migrated ? `自动迁移引用 ${result.migrated}` : "",
+    result.retained_in_use ? `保护在用 ${result.retained_in_use}` : "",
+    result.engine_reloaded ? "已自动重载引擎" : ""
+  ].filter(Boolean).join("，");
+  return `订阅刷新完成：新增 ${result.added || 0}，更新 ${result.updated || 0}${extra ? `，${extra}` : ""}，总节点 ${result.total_nodes || 0}`;
 }));
 
 $("importTextBtn").addEventListener("click", () => runTask("解析文本", async () => {
@@ -3490,8 +3519,9 @@ $("nodeGroupForm").addEventListener("submit", (event) => {
 });
 
 async function refreshSource(sourceId) {
-  await request(`/api/subscriptions/${encodeURIComponent(sourceId)}/refresh`, { method: "POST", body: "{}" });
+  const res = await request(`/api/subscriptions/${encodeURIComponent(sourceId)}/refresh`, { method: "POST", body: "{}" });
   await refresh();
+  return res;
 }
 
 $("nodeGroupList").addEventListener("click", (event) => {
@@ -3537,10 +3567,38 @@ $("nodeTable").addEventListener("click", (event) => {
     await request(`/api/groups/${encodeURIComponent(removeGroup.dataset.nodeGroupDelete)}`, { method: "DELETE", body: "{}" });
     await refresh();
   });
+  const saveSourceBtn = event.target.closest("[data-source-save]");
+  if (saveSourceBtn) {
+    const sourceId = saveSourceBtn.dataset.sourceSave;
+    const source = subscriptionSources.find((item) => item.id === sourceId);
+    if (!source) return;
+    const card = saveSourceBtn.closest("[data-source-card]");
+    const intervalVal = Math.max(0, Math.min(10080, Number(card?.querySelector(`[data-source-interval="${CSS.escape(sourceId)}"]`)?.value || 0)));
+    const syncModeVal = card?.querySelector(`[data-source-sync-mode="${CSS.escape(sourceId)}"]`)?.value || "smart";
+    return runTask("保存订阅策略", async () => {
+      await request(`/api/subscriptions/${encodeURIComponent(sourceId)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          name: source.name,
+          url: source.url,
+          refresh_interval_minutes: intervalVal,
+          sync_mode: syncModeVal,
+        })
+      });
+      await refresh();
+      return intervalVal > 0 ? `已保存：每 ${intervalVal} 分钟自动刷新` : "已保存（手动刷新）";
+    });
+  }
   const refreshButton = event.target.closest("[data-source-refresh]");
   if (refreshButton) return runTask("刷新订阅", async () => {
-    await refreshSource(refreshButton.dataset.sourceRefresh);
-    return "订阅已刷新";
+    const res = await refreshSource(refreshButton.dataset.sourceRefresh);
+    const extra = [
+      res?.removed ? `清理 ${res.removed}` : "",
+      res?.migrated ? `迁移 ${res.migrated}` : "",
+      res?.retained_in_use ? `保护在用 ${res.retained_in_use}` : "",
+      res?.engine_reloaded ? "已重载引擎" : ""
+    ].filter(Boolean).join("，");
+    return `订阅已刷新：+${res?.added || 0} / ~${res?.updated || 0}${extra ? `（${extra}）` : ""}`;
   });
   const openSource = event.target.closest("[data-source-open]");
   if (openSource) return openNodeGroup(openSource.dataset.sourceOpen);
@@ -5965,7 +6023,8 @@ function renderSubscriptionModalBody(info, { resetSelection = false } = {}) {
       </div>
       <div class="relay-export-tabs" data-sub-rule-wrap role="group" aria-label="Clash 分流规则">
         <button type="button" class="relay-export-tab active" data-sub-rule="cn_direct">CN 智能分流（推荐）</button>
-        <button type="button" class="relay-export-tab" data-sub-rule="global_proxy">全局代理</button>
+        <button type="button" class="relay-export-tab" data-sub-rule="global_proxy">全局代理（绕过局域网）</button>
+        <button type="button" class="relay-export-tab" data-sub-rule="strict_global">纯全局（FlClash Global）</button>
       </div>
     </div>
 
@@ -6022,7 +6081,8 @@ function renderRouteExportModalBody() {
       <div class="relay-sub-options">
         <div class="relay-export-tabs" role="group" aria-label="Clash 分流模式">
           <button type="button" class="relay-export-tab ${ruleMode === "cn_direct" ? "active" : ""}" data-export-rule="cn_direct">CN 智能分流（推荐）</button>
-          <button type="button" class="relay-export-tab ${ruleMode === "global_proxy" ? "active" : ""}" data-export-rule="global_proxy">全局代理（仅内网直连）</button>
+          <button type="button" class="relay-export-tab ${ruleMode === "global_proxy" ? "active" : ""}" data-export-rule="global_proxy">全局代理（绕过局域网）</button>
+          <button type="button" class="relay-export-tab ${ruleMode === "strict_global" ? "active" : ""}" data-export-rule="strict_global">纯全局（FlClash Global）</button>
         </div>
         <div class="relay-export-tabs" role="group" aria-label="扫码协议">
           <button type="button" class="relay-export-tab ${qrMode === "install" ? "active" : ""}" data-export-qrmode="install">clash:// 一键导入</button>
@@ -6204,7 +6264,8 @@ $("relayModal").addEventListener("click", (event) => {
       _routeExportState.ruleMode = expRule;
       _routeExportState.data = refreshed;
       renderRouteExportModalBody();
-      return expRule === "global_proxy" ? "已切换为全局代理（仅内网直连）" : "已切换为国内直连分流";
+      if (expRule === "strict_global") return "已切换为纯全局模式（FlClash Global）";
+      return expRule === "global_proxy" ? "已切换为全局代理（绕过局域网）" : "已切换为国内直连分流";
     });
     return;
   }

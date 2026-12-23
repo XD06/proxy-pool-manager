@@ -1951,6 +1951,133 @@ def test_api_subscription_refresh_requires_url(tmp_path):
     assert "Subscription URL is not configured" in response.json()["detail"]
 
 
+def test_subscription_smart_sync_migrates_bindings_protects_in_use_and_prunes_orphans(tmp_path, monkeypatch):
+    def _mk(tag: str, name: str, server: str, port: int = 443):
+        return ProxyNode(
+            tag=tag,
+            name=name,
+            type="vless",
+            server=server,
+            server_port=port,
+            outbound={"type": "vless", "tag": tag, "server": server, "server_port": port, "uuid": "u"},
+        )
+
+    feeds = [
+        # Initial import: 3 nodes
+        [
+            _mk("tag-hk-old", "HK 01", "1.1.1.1"),
+            _mk("tag-us-bound", "US Static", "2.2.2.2"),
+            _mk("tag-orphan", "JP Dead", "3.3.3.3"),
+        ],
+        # Second refresh: HK 01 rotated IP (new tag), US Static dropped, JP Dead dropped, SG New added
+        [
+            _mk("tag-hk-new", "HK 01", "1.1.1.9"),
+            _mk("tag-sg-new", "SG 01", "4.4.4.4"),
+        ],
+        # Third refresh: broken empty feed must NOT wipe anything
+        [],
+    ]
+
+    async def fake_import_nodes(url=None, text=None, raw_proxy_protocol="http"):
+        batch = feeds.pop(0)
+        return ImportResult(nodes=batch, count=len(batch), warnings=[])
+
+    monkeypatch.setattr(api_module, "import_nodes", fake_import_nodes)
+    store = StateStore(tmp_path / "assignments.json")
+    app = create_app(store=store, engine=StoppedEngine())
+    client = TestClient(app)
+
+    # 1. Import subscription
+    r1 = client.post("/api/import", json={"url": "https://sub.example.com/feed"})
+    assert r1.status_code == 200
+
+    # Customize HK node name, bind HK to port 8001 + relay route, bind US Static to port 8002
+    assert client.post("/api/nodes/rename", json={"tag": "tag-hk-old", "name": "我的香港专线"}).status_code == 200
+    assert client.put("/api/assign", json={"mappings": {"8001": "tag-hk-old", "8002": "tag-us-bound"}}).status_code == 200
+    listener = client.post(
+        "/api/relay/listeners",
+        json={"name": "R1", "protocol": "vless", "listen_port": 41299, "tls_mode": "tls", "tls_profile_id":
+              client.post("/api/relay/tls-profiles", json={"name": "T", "mode": "custom_files", "cert_path": "/c", "key_path": "/k"}).json()["profile"]["id"]},
+    ).json()["listener"]
+    route = client.post(
+        "/api/relay/routes",
+        json={"name": "HK-Relay", "listener_id": listener["id"], "target_type": "node", "target_node_tag": "tag-hk-old"},
+    ).json()["route"]
+
+    # 2. Smart refresh: HK migrated automatically, US protected, JP Dead pruned
+    ref = client.post("/api/subscription/refresh")
+    assert ref.status_code == 200
+    body = ref.json()
+    assert body["added"] == 2
+    assert body["migrated"] == 1
+    assert body["retained_in_use"] == 1
+    assert body["removed"] == 2  # tag-hk-old (after migrate) + tag-orphan
+
+    state = store.load()
+    tags = {n.tag: n for n in state.nodes}
+    assert "tag-hk-new" in tags and "tag-hk-old" not in tags
+    assert tags["tag-hk-new"].name == "我的香港专线" and tags["tag-hk-new"].custom_name is True
+    assert "tag-us-bound" in tags  # protected because bound to 8002 with no replacement
+    assert "tag-orphan" not in tags  # unreferenced orphan pruned
+    assert state.port_mappings["8001"].node_tag == "tag-hk-new"
+    assert state.port_mappings["8002"].node_tag == "tag-us-bound"
+    updated_route = next(r for r in state.relay_routes if r.id == route["id"])
+    assert updated_route.target_node_tag == "tag-hk-new"
+
+    # 3. Empty feed guard preserves state and records error
+    bad_ref = client.post("/api/subscription/refresh")
+    assert bad_ref.status_code == 400
+    state_after_empty = store.load()
+    assert len(state_after_empty.nodes) == 3
+    assert state_after_empty.subscription_last_error
+
+
+def test_subscription_prune_failed_and_append_modes(tmp_path, monkeypatch):
+    def _mk(tag: str, name: str, server: str):
+        return ProxyNode(
+            tag=tag, name=name, type="vless", server=server, server_port=443,
+            outbound={"type": "vless", "tag": tag, "server": server, "server_port": 443, "uuid": "u"},
+        )
+
+    feeds = [
+        [_mk("n-alive", "Alive", "1.1.1.1"), _mk("n-dead", "Dead", "2.2.2.2")],
+        [_mk("n-new", "New", "3.3.3.3")],
+        [_mk("n-new2", "New2", "4.4.4.4")],
+    ]
+
+    async def fake_import_nodes(url=None, text=None, raw_proxy_protocol="http"):
+        batch = feeds.pop(0)
+        return ImportResult(nodes=batch, count=len(batch), warnings=[])
+
+    monkeypatch.setattr(api_module, "import_nodes", fake_import_nodes)
+    store = StateStore(tmp_path / "assignments.json")
+    app = create_app(store=store, engine=StoppedEngine())
+    client = TestClient(app)
+
+    assert client.post("/api/import", json={"url": "https://sub.example.com/m"}).status_code == 200
+    # Seed latency cache: n-alive is alive, n-dead failed
+    st = store.load()
+    st.latency_cache["n-alive"] = LatencyResult(alive=True, delay=50)
+    st.latency_cache["n-dead"] = LatencyResult(alive=False, delay=None, error="timeout")
+    store.save(st)
+
+    # Switch to prune_failed: keeps n-alive, drops n-dead
+    assert client.put("/api/subscription", json={"url": "https://sub.example.com/m", "refresh_interval_minutes": 60, "sync_mode": "prune_failed"}).status_code == 200
+    r_pf = client.post("/api/subscription/refresh")
+    assert r_pf.status_code == 200
+    assert r_pf.json()["removed"] == 1
+    assert r_pf.json()["retained_alive"] == 1
+    tags_pf = {n.tag for n in store.load().nodes}
+    assert tags_pf == {"n-alive", "n-new"}
+
+    # Switch to append: keeps everything
+    assert client.put("/api/subscription", json={"url": "https://sub.example.com/m", "refresh_interval_minutes": 60, "sync_mode": "append"}).status_code == 200
+    r_ap = client.post("/api/subscription/refresh")
+    assert r_ap.status_code == 200
+    assert r_ap.json()["removed"] == 0
+    assert {n.tag for n in store.load().nodes} == {"n-alive", "n-new", "n-new2"}
+
+
 def test_run_doctor_script_parses_failed_output(monkeypatch):
     class FakeCompleted:
         returncode = 1

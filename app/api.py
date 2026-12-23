@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
@@ -471,18 +472,22 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             return {
                 "url": source.url,
                 "refresh_interval_minutes": source.refresh_interval_minutes,
+                "sync_mode": source.sync_mode,
                 "last_refresh_at": source.last_refresh_at,
                 "last_error": source.last_error,
                 "last_count": source.last_count,
+                "last_sync_summary": source.last_sync_summary,
                 "next_refresh_in_seconds": payload["next_refresh_in_seconds"],
             }
         next_at = next_subscription_refresh_at["value"]
         return {
             "url": app_state.subscription_url or "",
             "refresh_interval_minutes": app_state.subscription_refresh_interval_minutes,
+            "sync_mode": "smart",
             "last_refresh_at": app_state.subscription_last_refresh_at,
             "last_error": app_state.subscription_last_error,
             "last_count": app_state.subscription_last_count,
+            "last_sync_summary": None,
             "next_refresh_in_seconds": max(0, int(next_at - time.time())) if next_at else None,
         }
 
@@ -531,36 +536,251 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             )
         return incoming
 
+    def _norm_node_match_name(value: str | None) -> str:
+        return re.sub(r"\s+", " ", (value or "").strip()).lower()
+
+    def _active_bound_node_tags() -> set[str]:
+        bound: set[str] = {m.node_tag for m in app_state.port_mappings.values()}
+        for pool in app_state.pools:
+            for member in pool.members:
+                bound.add(member.node_tag)
+        for route in app_state.relay_routes:
+            if route.target_node_tag:
+                bound.add(route.target_node_tag)
+            if route.selector_default_tag and route.selector_default_tag != "direct":
+                bound.add(route.selector_default_tag)
+            for tag in route.selector_node_tags:
+                if tag and tag != "direct":
+                    bound.add(tag)
+        return bound
+
+    def _rebind_node_references(old_tag: str, new_tag: str) -> int:
+        changes = 0
+        for mapping in app_state.port_mappings.values():
+            if mapping.node_tag == old_tag:
+                mapping.node_tag = new_tag
+                changes += 1
+        for pool in app_state.pools:
+            seen_tags: set[str] = set()
+            deduped_members: list[PoolMember] = []
+            for member in pool.members:
+                if member.node_tag == old_tag:
+                    member.node_tag = new_tag
+                    changes += 1
+                if member.node_tag not in seen_tags:
+                    seen_tags.add(member.node_tag)
+                    deduped_members.append(member)
+            pool.members = deduped_members
+        for route in app_state.relay_routes:
+            if route.target_node_tag == old_tag:
+                route.target_node_tag = new_tag
+                changes += 1
+            if route.selector_default_tag == old_tag:
+                route.selector_default_tag = new_tag
+                changes += 1
+            if old_tag in route.selector_node_tags:
+                updated_sel: list[str] = []
+                for tag in route.selector_node_tags:
+                    replaced = new_tag if tag == old_tag else tag
+                    if replaced not in updated_sel:
+                        updated_sel.append(replaced)
+                route.selector_node_tags = updated_sel
+                changes += 1
+        return changes
+
+    def _sync_subscription_nodes(source: SubscriptionSource, incoming_nodes: list[ProxyNode]) -> dict:
+        """Apply incoming subscription nodes using the source's sync_mode.
+
+        Modes:
+        - smart (default): update matching tags, auto-migrate active port/pool/relay
+          bindings to uniquely matched same-name replacement nodes when an airport
+          rotates IP/port/credentials, protect unmigratable in-use nodes, and prune
+          unreferenced nodes dropped by this subscription.
+        - prune_failed: protect in-use & last-known-alive old nodes; prune only failed
+          or untested unreferenced nodes dropped by this subscription.
+        - append: keep all existing nodes, only add/update incoming nodes.
+        """
+        if not incoming_nodes:
+            raise ValueError("Subscription returned 0 valid nodes; kept existing nodes unchanged")
+
+        sync_mode = source.sync_mode or "smart"
+        group = ensure_subscription_group(source)
+        old_group_tags = list(group.node_tags)
+        existing = node_by_tag()
+        active_bound = _active_bound_node_tags()
+
+        added = 0
+        updated = 0
+        added_nodes: list[ProxyNode] = []
+        bound_outbound_changed = False
+
+        for node in incoming_nodes:
+            prev = existing.get(node.tag)
+            if prev is not None:
+                updated += 1
+                if prev.tag in active_bound and prev.outbound != node.outbound:
+                    bound_outbound_changed = True
+                if prev.server != node.server or prev.server_port != node.server_port:
+                    app_state.latency_cache.pop(node.tag, None)
+            else:
+                added += 1
+                added_nodes.append(node)
+            existing[node.tag] = _preserve_custom_name(prev, node)
+
+        new_tag_set = {node.tag for node in incoming_nodes}
+        other_group_tags: set[str] = set()
+        for other_group in app_state.node_groups:
+            if other_group.id != group.id:
+                other_group_tags.update(other_group.node_tags)
+
+        # Build lookup tables for unambiguous same-name replacement matching
+        # (used in smart mode when an airport rotates server/port/UUID of a bound node).
+        added_by_name_proto: dict[tuple[str, str], list[ProxyNode]] = {}
+        added_by_name: dict[str, list[ProxyNode]] = {}
+        for cand in added_nodes:
+            norm_name = _norm_node_match_name(cand.original_name or cand.name)
+            if not norm_name:
+                continue
+            added_by_name_proto.setdefault((norm_name, cand.type), []).append(cand)
+            added_by_name.setdefault(norm_name, []).append(cand)
+
+        removed_tags: list[str] = []
+        migrated_pairs: list[tuple[str, str, str]] = []
+        retained_in_use: list[str] = []
+        retained_alive = 0
+        claimed_new_tags: set[str] = set()
+        bindings_changed = False
+
+        for old_tag in old_group_tags:
+            if old_tag in new_tag_set or old_tag not in existing:
+                continue
+            old_node = existing[old_tag]
+            in_active_binding = old_tag in active_bound
+            in_other_group = old_tag in other_group_tags
+
+            if in_active_binding:
+                replacement: ProxyNode | None = None
+                if sync_mode == "smart":
+                    old_key = _norm_node_match_name(old_node.original_name or old_node.name)
+                    if old_key:
+                        same_proto = [
+                            item
+                            for item in added_by_name_proto.get((old_key, old_node.type), [])
+                            if item.tag not in claimed_new_tags
+                        ]
+                        if len(same_proto) == 1:
+                            replacement = same_proto[0]
+                        else:
+                            same_name = [
+                                item
+                                for item in added_by_name.get(old_key, [])
+                                if item.tag not in claimed_new_tags
+                            ]
+                            if len(same_name) == 1:
+                                replacement = same_name[0]
+                if replacement is not None:
+                    claimed_new_tags.add(replacement.tag)
+                    if old_node.custom_name:
+                        existing[replacement.tag] = existing[replacement.tag].model_copy(
+                            update={
+                                "original_name": replacement.name,
+                                "name": old_node.name,
+                                "custom_name": True,
+                            }
+                        )
+                    if _rebind_node_references(old_tag, replacement.tag) > 0:
+                        bindings_changed = True
+                    migrated_pairs.append((old_tag, replacement.tag, old_node.name))
+                    if not in_other_group:
+                        existing.pop(old_tag, None)
+                        app_state.latency_cache.pop(old_tag, None)
+                        app_state.ip_recon_summaries.pop(old_tag, None)
+                        removed_tags.append(old_tag)
+                else:
+                    retained_in_use.append(old_tag)
+                continue
+
+            if in_other_group or sync_mode == "append":
+                continue
+
+            if sync_mode == "prune_failed":
+                lat = app_state.latency_cache.get(old_tag)
+                if lat and lat.alive:
+                    retained_alive += 1
+                    continue
+
+            existing.pop(old_tag, None)
+            app_state.latency_cache.pop(old_tag, None)
+            app_state.ip_recon_summaries.pop(old_tag, None)
+            removed_tags.append(old_tag)
+
+        app_state.nodes = list(existing.values())
+        group.name = source.name
+        group.node_tags = [node.tag for node in incoming_nodes]
+        group.updated_at = utc_now_iso()
+
+        summary_parts = [f"+{added}", f"~{updated}"]
+        if removed_tags:
+            summary_parts.append(f"-{len(removed_tags)}")
+        if migrated_pairs:
+            summary_parts.append(f"↻{len(migrated_pairs)}")
+        if retained_in_use:
+            summary_parts.append(f"保{len(retained_in_use)}")
+        source.last_sync_summary = " ".join(summary_parts)
+
+        for old_tag, new_tag, node_name in migrated_pairs:
+            traffic_store.event(
+                "subscription_migrate",
+                f"订阅「{source.name}」自动迁移引用节点 {node_name} ({old_tag} -> {new_tag})",
+                entity_type="node",
+                entity_id=new_tag,
+            )
+
+        return {
+            "group": group,
+            "added": added,
+            "updated": updated,
+            "removed": len(removed_tags),
+            "migrated": len(migrated_pairs),
+            "retained_in_use": len(retained_in_use),
+            "retained_alive": retained_alive,
+            "needs_reload": bindings_changed or bound_outbound_changed,
+        }
+
     async def refresh_subscription_source(source: SubscriptionSource) -> dict:
         async with subscription_refresh_lock:
             try:
                 result = await import_nodes(url=source.url)
-                existing = node_by_tag()
-                added = 0
-                updated = 0
-                for node in result.nodes:
-                    prev = existing.get(node.tag)
-                    if prev is not None:
-                        updated += 1
-                    else:
-                        added += 1
-                    existing[node.tag] = _preserve_custom_name(prev, node)
-                app_state.nodes = list(existing.values())
-                group = ensure_subscription_group(source)
-                group.name = source.name
-                group.node_tags = [node.tag for node in result.nodes]
-                group.updated_at = utc_now_iso()
+                sync_stats = _sync_subscription_nodes(source, result.nodes)
                 source.last_refresh_at = utc_now_iso()
                 source.last_error = None
                 source.last_count = result.count
                 source.updated_at = utc_now_iso()
                 sync_legacy_subscription()
                 await save_async()
+
+                engine_reloaded = False
+                if (
+                    sync_stats["needs_reload"]
+                    and engine_manager.status().running
+                    and not node_test_running()
+                ):
+                    try:
+                        await restart_runtime()
+                        engine_reloaded = True
+                    except Exception:
+                        logger.warning("Engine auto-reload after subscription refresh failed", exc_info=True)
+
                 return {
                     **source_payload(source),
                     "imported": result.count,
-                    "added": added,
-                    "updated": updated,
+                    "added": sync_stats["added"],
+                    "updated": sync_stats["updated"],
+                    "removed": sync_stats["removed"],
+                    "migrated": sync_stats["migrated"],
+                    "retained_in_use": sync_stats["retained_in_use"],
+                    "retained_alive": sync_stats["retained_alive"],
+                    "engine_reloaded": engine_reloaded,
                     "total_nodes": len(app_state.nodes),
                     "warnings": result.warnings,
                 }
@@ -587,6 +807,19 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 logger.exception("Subscription refresh loop iteration failed")
             await asyncio.sleep(15)
 
+    def _initial_subscription_due_at(source: SubscriptionSource, now: float, interval_minutes: int) -> float:
+        if source.last_refresh_at:
+            try:
+                parsed = datetime.fromisoformat(source.last_refresh_at.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                target = parsed.timestamp() + interval_minutes * 60
+                # If already overdue after a process restart, stagger slightly so startup settles.
+                return max(now + 15.0, target)
+            except ValueError:
+                pass
+        return now + interval_minutes * 60
+
     async def _subscription_refresh_tick() -> None:
         refresh_state_from_disk()
         active_ids = {source.id for source in app_state.subscription_sources}
@@ -599,7 +832,9 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             if interval <= 0:
                 subscription_next_refresh_at.pop(source.id, None)
                 continue
-            due_at = subscription_next_refresh_at.setdefault(source.id, now + interval * 60)
+            if source.id not in subscription_next_refresh_at:
+                subscription_next_refresh_at[source.id] = _initial_subscription_due_at(source, now, interval)
+            due_at = subscription_next_refresh_at[source.id]
             if due_at > now:
                 continue
             try:
@@ -2054,6 +2289,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
     @app.put("/api/subscription")
     async def save_subscription(payload: SubscriptionConfigRequest):
+        refresh_state_from_disk()
         url = (payload.url or "").strip()
         interval = max(0, min(int(payload.refresh_interval_minutes or 0), 10080))
         source = primary_subscription()
@@ -2071,6 +2307,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             ensure_subscription_group(source)
         source.url = url
         source.refresh_interval_minutes = interval
+        source.sync_mode = payload.sync_mode
         source.last_error = None
         source.updated_at = utc_now_iso()
         if interval > 0:
@@ -2102,6 +2339,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             name=payload.name.strip(),
             url=url,
             refresh_interval_minutes=payload.refresh_interval_minutes,
+            sync_mode=payload.sync_mode,
         )
         app_state.subscription_sources.append(source)
         ensure_subscription_group(source)
@@ -2122,6 +2360,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         source.name = payload.name.strip()
         source.url = url
         source.refresh_interval_minutes = payload.refresh_interval_minutes
+        source.sync_mode = payload.sync_mode
         source.updated_at = utc_now_iso()
         group = ensure_subscription_group(source)
         group.name = source.name
@@ -2167,30 +2406,51 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             if result.warnings:
                 detail += ": " + "; ".join(result.warnings)
             raise HTTPException(status_code=400, detail=detail)
-        existing = node_by_tag()
-        for node in result.nodes:
-            existing[node.tag] = _preserve_custom_name(existing.get(node.tag), node)
-        app_state.nodes = list(existing.values())
         if payload.url:
             source = next((item for item in app_state.subscription_sources if item.url == payload.url), None)
             if source is None:
                 source = SubscriptionSource(name=source_display_name(payload.url), url=payload.url)
                 app_state.subscription_sources.append(source)
-            group = ensure_subscription_group(source)
-            group.node_tags = [node.tag for node in result.nodes]
-            group.updated_at = utc_now_iso()
+            sync_stats = _sync_subscription_nodes(source, result.nodes)
+            group = sync_stats["group"]
             source.last_refresh_at = utc_now_iso()
             source.last_error = None
             source.last_count = result.count
             source.updated_at = utc_now_iso()
             sync_legacy_subscription()
-        else:
-            group = NodeGroup(
-                name=f"粘贴导入 {time.strftime('%m/%d %H:%M')}",
-                kind="import_batch",
-                node_tags=[node.tag for node in result.nodes],
-            )
-            app_state.node_groups.append(group)
+            await save_async()
+            engine_reloaded = False
+            if (
+                sync_stats["needs_reload"]
+                and engine_manager.status().running
+                and not node_test_running()
+            ):
+                try:
+                    await restart_runtime()
+                    engine_reloaded = True
+                except Exception:
+                    logger.warning("Engine auto-reload after subscription import failed", exc_info=True)
+            return {
+                "ok": True,
+                "group_id": group.id,
+                "added": sync_stats["added"],
+                "updated": sync_stats["updated"],
+                "removed": sync_stats["removed"],
+                "migrated": sync_stats["migrated"],
+                "retained_in_use": sync_stats["retained_in_use"],
+                "engine_reloaded": engine_reloaded,
+                **result.model_dump(),
+            }
+        existing = node_by_tag()
+        for node in result.nodes:
+            existing[node.tag] = _preserve_custom_name(existing.get(node.tag), node)
+        app_state.nodes = list(existing.values())
+        group = NodeGroup(
+            name=f"粘贴导入 {time.strftime('%m/%d %H:%M')}",
+            kind="import_batch",
+            node_tags=[node.tag for node in result.nodes],
+        )
+        app_state.node_groups.append(group)
         await save_async()
         return {"ok": True, "group_id": group.id, **result.model_dump()}
 

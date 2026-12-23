@@ -27,12 +27,14 @@ class LoginRequest(BaseModel):
 class SubscriptionConfigRequest(BaseModel):
     url: str | None = None
     refresh_interval_minutes: int = 0
+    sync_mode: Literal["smart", "prune_failed", "append"] = "smart"
 
 
 class SubscriptionSourceRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     url: str = Field(min_length=1)
     refresh_interval_minutes: int = Field(default=0, ge=0, le=10_080)
+    sync_mode: Literal["smart", "prune_failed", "append"] = "smart"
 
 
 class NodeGroupRequest(BaseModel):

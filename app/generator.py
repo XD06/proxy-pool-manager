@@ -195,8 +195,10 @@ _ANYTLS_DEFAULT_PADDING_SCHEME = [
 ]
 
 
-def _tls_with_alpn(tls_block: dict[str, Any] | None, alpn: list[str]) -> dict[str, Any]:
+def _tls_with_alpn(tls_block: dict[str, Any] | None, alpn: list[str], *, enforce_tls13: bool = True) -> dict[str, Any]:
     tls = dict(tls_block) if tls_block else {"enabled": True}
+    if enforce_tls13 and not tls.get("reality"):
+        tls.setdefault("min_version", "1.3")
     if alpn and not tls.get("alpn"):
         tls["alpn"] = list(alpn)
     return tls
@@ -234,7 +236,10 @@ def _build_relay_inbound(
             for route in active_routes
         ]
         if tls_block:
-            inbound["tls"] = dict(tls_block)
+            tls_copy = dict(tls_block)
+            if not tls_copy.get("reality"):
+                tls_copy.setdefault("min_version", "1.3")
+            inbound["tls"] = tls_copy
         transport = _build_relay_transport(listener)
         if transport:
             inbound["transport"] = transport
@@ -286,12 +291,15 @@ def _build_relay_inbound(
         if transport:
             inbound["transport"] = transport
         if tls_block:
-            inbound["tls"] = dict(tls_block)
+            tls_copy = dict(tls_block)
+            if not tls_copy.get("reality"):
+                tls_copy.setdefault("min_version", "1.3")
+            inbound["tls"] = tls_copy
         return inbound
 
     if proto == "trojan":
         inbound["users"] = [{"name": route.auth_user, "password": route.password} for route in active_routes]
-        inbound["tls"] = dict(tls_block) if tls_block else {"enabled": True}
+        inbound["tls"] = _tls_with_alpn(tls_block, [])
         transport = _build_relay_transport(listener)
         if transport:
             inbound["transport"] = transport
@@ -506,7 +514,15 @@ def generate_config(
             rules.append({"inbound": [inbound_tag], "action": "resolve", "strategy": domain_resolve_strategy})
         rules.extend(listener_rules)
 
-    outbounds.append({"type": "direct", "tag": "direct"})
+    outbounds.append(
+        {
+            "type": "direct",
+            "tag": "direct",
+            "connect_timeout": "8s",
+            "tcp_keep_alive": "30s",
+            "tcp_keep_alive_interval": "10s",
+        }
+    )
 
     config: dict[str, Any] = {
         "log": {

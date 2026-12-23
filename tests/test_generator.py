@@ -36,7 +36,7 @@ def test_generate_config_binds_port_to_outbound():
     assert config["route"]["rules"][0]["action"] == "sniff"
     assert config["route"]["rules"][1]["inbound"] == ["port-8001"]
     assert config["route"]["rules"][1]["outbound"] == node.tag
-    assert {"type": "direct", "tag": "direct"} in config["outbounds"]
+    assert {"type": "direct", "tag": "direct", "connect_timeout": "8s", "tcp_keep_alive": "30s", "tcp_keep_alive_interval": "10s"} in config["outbounds"]
 
 
 def test_generate_config_uses_current_runtime_addresses(monkeypatch):
@@ -369,15 +369,19 @@ def test_relay_protocol_alpn_tuning_dns_and_no_udp_tfo():
     )
     inbounds = {item["tag"]: item for item in cfg["inbounds"]}
     assert inbounds["relay-in-lt"]["tls"]["alpn"] == ["h3"]
+    assert inbounds["relay-in-lt"]["tls"]["min_version"] == "1.3"
     assert inbounds["relay-in-lt"]["auth_timeout"] == "5s"
     assert inbounds["relay-in-lt"]["heartbeat"] == "10s"
     assert inbounds["relay-in-lh"]["tls"]["alpn"] == ["h3"]
+    assert inbounds["relay-in-lh"]["tls"]["min_version"] == "1.3"
     assert inbounds["relay-in-lh"]["ignore_client_bandwidth"] is False
     assert "up_mbps" not in inbounds["relay-in-lh"]
     assert "down_mbps" not in inbounds["relay-in-lh"]
     assert inbounds["relay-in-la"]["tls"]["alpn"] == ["h2", "http/1.1"]
+    assert inbounds["relay-in-la"]["tls"]["min_version"] == "1.3"
     assert inbounds["relay-in-la"]["padding_scheme"]
     assert inbounds["relay-in-lv"]["tls"]["reality"]["max_time_difference"] == "2m"
+    assert "min_version" not in inbounds["relay-in-lv"]["tls"]
 
     outbounds = {item["tag"]: item for item in cfg["outbounds"]}
     assert "tcp_fast_open" not in outbounds["node-tuic-1"]

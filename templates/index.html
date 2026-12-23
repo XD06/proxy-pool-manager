@@ -281,6 +281,14 @@
                         自动刷新（分钟，0 为手动）
                         <input id="subscriptionInterval" type="number" min="0" max="10080" value="0" style="max-width:86px">
                       </label>
+                      <label class="inline-field">
+                        更新覆盖策略
+                        <select id="subscriptionSyncMode" title="智能同步：自动清理失效旧节点并迁移已绑定中转/端口引用">
+                          <option value="smart" selected>智能覆盖（保护引用 + 自动迁移）</option>
+                          <option value="prune_failed">仅清理失效/未测旧节点</option>
+                          <option value="append">仅增量保留全部旧节点</option>
+                        </select>
+                      </label>
                       <div class="import-sub-actions">
                         <button id="saveSubscriptionBtn" type="button">保存设置</button>
                         <button id="refreshSubscriptionBtn" type="button">立即刷新</button>

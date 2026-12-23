@@ -1206,7 +1206,13 @@ def create_relay_router(ctx: RelayContext) -> APIRouter:
         connect_host = ctx.proxy_connect_host(request)
         base = _subscription_base_url(request, token)
         profile_title = (route.name or route.auth_user or route.id).strip() or route.id
-        normalized_rule = "global_proxy" if (rule_mode or "").strip().lower() in {"global", "global_proxy", "proxy_all"} else "cn_direct"
+        raw_rule = (rule_mode or "").strip().lower()
+        if raw_rule in {"strict_global", "global_mode", "flclash_global", "global_strict"}:
+            normalized_rule = "strict_global"
+        elif raw_rule in {"global", "global_proxy", "proxy_all"}:
+            normalized_rule = "global_proxy"
+        else:
+            normalized_rule = "cn_direct"
         clash_sub_url = f"{base}?format=clash&routes={quote(route.id, safe='')}&rule_mode={normalized_rule}"
         singbox_sub_url = f"{base}?format=singbox&routes={quote(route.id, safe='')}"
         clash_install_uri = f"clash://install-config?url={quote(clash_sub_url, safe='')}&name={quote(profile_title, safe='')}"

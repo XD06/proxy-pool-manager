@@ -114,9 +114,11 @@ class SubscriptionSource(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     url: str
     refresh_interval_minutes: int = Field(default=0, ge=0, le=10_080)
+    sync_mode: Literal["smart", "prune_failed", "append"] = "smart"
     last_refresh_at: str | None = None
     last_error: str | None = None
     last_count: int = 0
+    last_sync_summary: str | None = None
     group_id: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)

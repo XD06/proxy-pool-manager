@@ -653,7 +653,10 @@ def test_relay_clash_full_profile_export_and_selective_subscription(tmp_path):
     assert len(single_doc["proxies"]) == 1
     assert single_doc["proxies"][0]["name"] == "JP-Reality"
     assert single_doc["proxies"][0]["udp"] is True
-    assert [g["name"] for g in single_doc["proxy-groups"]] == ["PROXY"]
+    assert [g["name"] for g in single_doc["proxy-groups"]] == ["PROXY", "GLOBAL"]
+    assert single_doc["proxy-groups"][1]["proxies"] == ["PROXY", "JP-Reality", "DIRECT"]
+    assert "global-client-fingerprint" not in single_doc
+    assert single_doc["dns"]["fake-ip-filter-mode"] == "blacklist"
     assert single_doc["rules"] == [
         "GEOSITE,private,DIRECT",
         "GEOIP,private,DIRECT,no-resolve",
@@ -670,11 +673,22 @@ def test_relay_clash_full_profile_export_and_selective_subscription(tmp_path):
     # Single-route global_proxy mode removes GeoIP/GeoSite dependency cleanly
     exp_global = client.get(f"/api/relay/routes/{r1['id']}/export", params={"rule_mode": "global_proxy"}).json()
     global_doc = yaml.safe_load(exp_global["clash_profile"])
+    assert global_doc["mode"] == "rule"
     assert "geodata-mode" not in global_doc
     assert global_doc["dns"]["respect-rules"] is True
+    assert global_doc["dns"]["fake-ip-filter-mode"] == "blacklist"
     assert all("GEOIP," not in rule and "GEOSITE," not in rule for rule in global_doc["rules"])
     assert "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve" in global_doc["rules"]
     assert global_doc["rules"][-1] == "MATCH,PROXY"
+
+    # Single-route strict_global mode uses FlClash/Mihomo mode: global + GLOBAL primary group
+    exp_strict = client.get(f"/api/relay/routes/{r1['id']}/export", params={"rule_mode": "strict_global"}).json()
+    strict_doc = yaml.safe_load(exp_strict["clash_profile"])
+    assert strict_doc["mode"] == "global"
+    assert "global-client-fingerprint" not in strict_doc
+    assert [g["name"] for g in strict_doc["proxy-groups"]] == ["GLOBAL", "PROXY"]
+    assert strict_doc["proxy-groups"][0]["proxies"] == ["JP-Reality", "DIRECT"]
+    assert strict_doc["rules"][-1] == "MATCH,GLOBAL"
 
     # 2. Multi-node subscription filtering across Clash, Base64, sing-box
     sub_info = client.get("/api/relay/subscription-info").json()
@@ -687,10 +701,20 @@ def test_relay_clash_full_profile_export_and_selective_subscription(tmp_path):
     clash_all_doc = yaml.safe_load(clash_all.text)
     assert [p["name"] for p in clash_all_doc["proxies"]] == ["JP-Reality", "US-Hy2"]
     assert clash_all_doc["proxies"][1]["alpn"] == ["h3"]
-    assert [g["name"] for g in clash_all_doc["proxy-groups"]] == ["PROXY", "AUTO"]
+    assert [g["name"] for g in clash_all_doc["proxy-groups"]] == ["PROXY", "AUTO", "GLOBAL"]
     assert clash_all_doc["proxy-groups"][0]["proxies"][0] == "AUTO"
     assert clash_all_doc["proxy-groups"][1]["type"] == "url-test"
     assert clash_all_doc["proxy-groups"][1]["url"] == "http://www.gstatic.com/generate_204"
+    assert clash_all_doc["proxy-groups"][2]["proxies"] == ["PROXY", "AUTO", "JP-Reality", "US-Hy2", "DIRECT"]
+
+    # Multi-node FlClash strict_global subscription
+    clash_strict_all = anon.get(f"/api/relay/subscribe/{token}", params={"format": "clash", "rule_mode": "strict_global"})
+    assert clash_strict_all.status_code == 200
+    strict_all_doc = yaml.safe_load(clash_strict_all.text)
+    assert strict_all_doc["mode"] == "global"
+    assert [g["name"] for g in strict_all_doc["proxy-groups"]] == ["GLOBAL", "PROXY", "AUTO"]
+    assert strict_all_doc["proxy-groups"][0]["proxies"] == ["AUTO", "JP-Reality", "US-Hy2", "DIRECT"]
+    assert strict_all_doc["rules"][-1] == "MATCH,GLOBAL"
 
     clash_only_r2 = anon.get(
         f"/api/relay/subscribe/{token}",
@@ -852,10 +876,12 @@ def test_relay_protocol_exports_sni_disguise_keepalive_and_batch_check(tmp_path,
     clash_doc = yaml.safe_load(client.get(f"/api/relay/subscribe/{sub_token}?format=clash").text)
     assert clash_doc["keep-alive-interval"] == 15
     assert clash_doc["keep-alive-idle"] == 600
-    assert clash_doc["global-client-fingerprint"] == "chrome"
+    assert "global-client-fingerprint" not in clash_doc
     assert clash_doc["profile"]["store-selected"] is True
     assert clash_doc["dns"]["cache-algorithm"] == "arc"
+    assert clash_doc["dns"]["fake-ip-filter-mode"] == "blacklist"
     assert clash_doc["proxy-groups"][1]["lazy"] is True
+    assert clash_doc["proxy-groups"][2]["name"] == "GLOBAL"
 
     by_name = {p["name"]: p for p in clash_doc["proxies"]}
     assert by_name["TUIC-Direct"]["sni"] == "www.bing.com"
