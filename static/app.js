@@ -916,7 +916,7 @@ function renderNodePagination() {
   }
   const start = (nodePagination.page - 1) * nodePagination.page_size + 1;
   const end = Math.min(nodePagination.total, nodePagination.page * nodePagination.page_size);
-  target.innerHTML = `<span>${start}–${end} / ${nodePagination.total}</span><div><button data-node-page="${nodePagination.page - 1}" ${nodePagination.page <= 1 ? "disabled" : ""} aria-label="上一页">上一页</button><strong>${nodePagination.page} / ${nodePagination.total_pages}</strong><button data-node-page="${nodePagination.page + 1}" ${nodePagination.page >= nodePagination.total_pages ? "disabled" : ""} aria-label="下一页">下一页</button></div>`;
+  target.innerHTML = `<span>${start}–${end} / ${nodePagination.total}</span><div><button type="button" data-node-page="${nodePagination.page - 1}" ${nodePagination.page <= 1 ? "disabled" : ""} aria-label="上一页">上一页</button><strong>${nodePagination.page} / ${nodePagination.total_pages}</strong><button type="button" data-node-page="${nodePagination.page + 1}" ${nodePagination.page >= nodePagination.total_pages ? "disabled" : ""} aria-label="下一页">下一页</button></div>`;
 }
 
 function renderGroupManager() {
@@ -3607,12 +3607,20 @@ $("nodeTable").addEventListener("click", (event) => {
     await request(`/api/subscriptions/${encodeURIComponent(deleteSource.dataset.sourceDelete)}`, { method: "DELETE", body: "{}" });
     await refresh();
   });
+});
+
+$("nodePagination").addEventListener("click", (event) => {
   const pageButton = event.target.closest("[data-node-page]");
-  if (pageButton && !pageButton.disabled) {
-    nodePagination.page = Number(pageButton.dataset.nodePage);
-    selectedNodePageTags.clear();
-    return refreshNodeWorkspace().catch((error) => showNotice(error.message, "bad"));
-  }
+  if (!pageButton || pageButton.disabled) return;
+  const targetPage = Math.max(1, Math.min(Number(nodePagination.total_pages || 1), Number(pageButton.dataset.nodePage) || 1));
+  if (targetPage === nodePagination.page) return;
+  nodePagination.page = targetPage;
+  selectedNodePageTags.clear();
+  refreshNodeWorkspace()
+    .then(() => {
+      $("nodeTable")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    })
+    .catch((error) => showNotice(error.message, "bad"));
 });
 
 // Event delegation for node table — avoids re-attaching listeners on every render

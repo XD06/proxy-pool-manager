@@ -316,3 +316,12 @@ def test_status_header_and_tabs_share_a_transparent_sticky_group():
     assert "backdrop-filter: blur(14px)" in css
     assert "position: relative;" in css
     assert "overflow-x: clip;" in css
+
+
+def test_node_pagination_click_listener_is_attached_to_pagination_container():
+    html = _read(INDEX)
+    js = _read(APP_JS)
+
+    assert 'id="nodePagination"' in html
+    assert '$("nodePagination").addEventListener("click"' in js
+    assert 'event.target.closest("[data-node-page]")' in js
