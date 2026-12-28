@@ -24,7 +24,7 @@ import httpx
 
 from .httpclient import shared_ssl_context
 from .models import EngineStatus
-from .settings import BIN_DIR, SING_BOX_CONFIG_PATH
+from .settings import BIN_DIR, SING_BOX_CONFIG_PATH, go_subprocess_env
 
 logger = logging.getLogger(__name__)
 
@@ -486,6 +486,7 @@ class EngineManager:
                     stdout=subprocess.DEVNULL,
                     stderr=stderr_file,
                     cwd=str(config_path.parent.parent),
+                    env=go_subprocess_env(),
                     creationflags=subprocess.CREATE_NO_WINDOW if platform.system().lower() == "windows" else 0,
                 )
             self.process = proc

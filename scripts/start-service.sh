@@ -71,8 +71,6 @@ fi
 
 rm -f tmp/server.pid
 
-PYTHON_BIN="$(ppm_runtime_python)"
-
 if [ -n "$CLI_HOST" ]; then
   export PPM_HOST="$HOST"
 fi
@@ -83,7 +81,15 @@ if [ -n "$CLI_PROXY_LISTEN_HOST" ]; then
   export PPM_PROXY_LISTEN_HOST="$PROXY_LISTEN_HOST"
 fi
 
-nohup "$PYTHON_BIN" "$ROOT/main.py" > tmp/server.out.log 2> tmp/server.err.log &
+# Raise soft open-file limit when permitted (prevents FD exhaustion on low-spec VPS)
+ulimit -n 65535 2>/dev/null || ulimit -n 8192 2>/dev/null || true
+
+if STANDALONE_BIN="$(ppm_standalone_bin)"; then
+  nohup "$STANDALONE_BIN" > tmp/server.out.log 2> tmp/server.err.log &
+else
+  PYTHON_BIN="$(ppm_runtime_python)"
+  nohup "$PYTHON_BIN" "$ROOT/main.py" > tmp/server.out.log 2> tmp/server.err.log &
+fi
 PID=$!
 printf '%s\n' "$PID" > tmp/server.pid
 

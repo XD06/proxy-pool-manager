@@ -1,6 +1,27 @@
 #!/usr/bin/env bash
 # Shared helpers for Proxy Pool Manager Linux service scripts.
 
+ppm_standalone_bin() {
+  if [ -n "${ROOT:-}" ] && [ -x "$ROOT/proxy-pool-manager" ] && [ ! -d "$ROOT/proxy-pool-manager" ]; then
+    printf '%s\n' "$ROOT/proxy-pool-manager"
+    return 0
+  fi
+  return 1
+}
+
+ppm_find_project_binary() {
+  local name="$1"
+  if [ -x "$ROOT/bin/$name" ]; then
+    printf '%s\n' "$ROOT/bin/$name"
+    return 0
+  fi
+  if [ -x "$ROOT/proxycheck-api/$name" ]; then
+    printf '%s\n' "$ROOT/proxycheck-api/$name"
+    return 0
+  fi
+  return 1
+}
+
 ppm_any_python() {
   if [ -n "${ROOT:-}" ] && [ -x "$ROOT/.venv/bin/python" ]; then
     printf '%s\n' "$ROOT/.venv/bin/python"
@@ -48,7 +69,7 @@ ppm_runtime_python() {
   if [ -n "$first_runnable" ]; then
     echo "Python found at '$first_runnable', but required dependencies (fastapi, uvicorn) are missing. Run ./scripts/install-linux.sh or pip install -r requirements.txt." >&2
   else
-    echo "No working Python 3.10+ installation found. Install Python 3.12+ or run ./scripts/install-linux.sh." >&2
+    echo "No working Python 3.10+ installation found. Install Python 3.12+ or use the standalone Linux release archive." >&2
   fi
   return 1
 }
@@ -57,11 +78,8 @@ ppm_read_config() {
   local key="$1"
   local default_value="$2"
   local py
-  if ! py="$(ppm_any_python)"; then
-    printf '%s\n' "$default_value"
-    return 0
-  fi
-  "$py" - "$ROOT/config/app.json" "$key" "$default_value" <<'PY'
+  if py="$(ppm_any_python)"; then
+    "$py" - "$ROOT/config/app.json" "$key" "$default_value" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -78,6 +96,18 @@ except Exception:
 value = data.get(key) if isinstance(data, dict) else None
 print(default if value in (None, "") else value)
 PY
+    return 0
+  fi
+  # Zero-Python fallback for standalone release packages on minimal VPS
+  if [ -f "$ROOT/config/app.json" ]; then
+    local val
+    val="$(grep -E "\"${key}\"[[:space:]]*:" "$ROOT/config/app.json" | head -n 1 | sed -E 's/^[^:]*:[[:space:]]*"?([^",}]*)"?.*$/\1/' | tr -d '\r' || true)"
+    if [ -n "$val" ] && [ "$val" != "null" ]; then
+      printf '%s\n' "$val"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$default_value"
 }
 
 ppm_probe_host() {
@@ -99,10 +129,8 @@ ppm_port_listening() {
   local host="$1"
   local port="$2"
   local py
-  if ! py="$(ppm_any_python)"; then
-    return 1
-  fi
-  "$py" - "$host" "$port" <<'PY'
+  if py="$(ppm_any_python)"; then
+    "$py" - "$host" "$port" <<'PY'
 import socket
 import sys
 
@@ -116,6 +144,13 @@ try:
 except OSError:
     raise SystemExit(1)
 PY
+    return $?
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    curl --noproxy '*' -sS -o /dev/null --connect-timeout 1 --max-time 2 "http://${host}:${port}/api/auth/status" >/dev/null 2>&1
+    return $?
+  fi
+  return 1
 }
 
 ppm_is_web_pid() {
@@ -125,7 +160,7 @@ ppm_is_web_pid() {
   local args
   args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
   case "$args" in
-    *python*main.py*|*python*main:app*|*uvicorn*main:app*) return 0 ;;
+    *python*main.py*|*python*main:app*|*uvicorn*main:app*|*"$ROOT/proxy-pool-manager"*|*./proxy-pool-manager*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -140,20 +175,23 @@ ppm_find_web_pids() {
     fi
   fi
   if command -v pgrep >/dev/null 2>&1; then
-    while IFS= read -r pid; do
-      [ -n "$pid" ] || continue
-      [ "$pid" = "$$" ] && continue
-      if ppm_is_web_pid "$pid"; then
-        local seen=0 existing
-        for existing in "${pids[@]:-}"; do
-          if [ "$existing" = "$pid" ]; then
-            seen=1
-            break
-          fi
-        done
-        [ "$seen" -eq 0 ] && pids+=("$pid")
-      fi
-    done < <(pgrep -f "$ROOT/main.py" || true)
+    local pattern
+    for pattern in "$ROOT/main.py" "$ROOT/proxy-pool-manager"; do
+      while IFS= read -r pid; do
+        [ -n "$pid" ] || continue
+        [ "$pid" = "$$" ] && continue
+        if ppm_is_web_pid "$pid"; then
+          local seen=0 existing
+          for existing in "${pids[@]:-}"; do
+            if [ "$existing" = "$pid" ]; then
+              seen=1
+              break
+            fi
+          done
+          [ "$seen" -eq 0 ] && pids+=("$pid")
+        fi
+      done < <(pgrep -f "$pattern" || true)
+    done
   fi
   if [ "${#pids[@]}" -gt 0 ]; then
     printf '%s\n' "${pids[@]}"
@@ -164,10 +202,8 @@ ppm_probe_web() {
   local probe_host="$1"
   local port="$2"
   local py
-  if ! py="$(ppm_any_python)"; then
-    return 1
-  fi
-  "$py" - "$probe_host" "$port" <<'PY'
+  if py="$(ppm_any_python)"; then
+    "$py" - "$probe_host" "$port" <<'PY'
 import json
 import sys
 import urllib.error
@@ -214,6 +250,32 @@ if code == 401:
             pass
 raise SystemExit(1)
 PY
+    return $?
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    local base="http://${probe_host}:${port}"
+    local tmp_body
+    tmp_body="$(mktemp)"
+    local code
+    code="$(curl --noproxy '*' -sS -o "$tmp_body" -w '%{http_code}' --connect-timeout 2 --max-time 3 "$base/api/status" 2>/dev/null || echo 000)"
+    if [ "$code" = "200" ] && grep -q '"expected_ports"' "$tmp_body" 2>/dev/null; then
+      printf 'READY\n'
+      cat "$tmp_body"
+      rm -f "$tmp_body"
+      return 0
+    fi
+    if [ "$code" = "401" ]; then
+      code="$(curl --noproxy '*' -sS -o "$tmp_body" -w '%{http_code}' --connect-timeout 2 --max-time 3 "$base/api/auth/status" 2>/dev/null || echo 000)"
+      if [ "$code" = "200" ] && grep -q '"enabled"' "$tmp_body" 2>/dev/null; then
+        printf 'AUTH\n'
+        cat "$tmp_body"
+        rm -f "$tmp_body"
+        return 0
+      fi
+    fi
+    rm -f "$tmp_body"
+  fi
+  return 1
 }
 
 ppm_stop_pids_gracefully() {

@@ -164,11 +164,30 @@ function Get-PpmProcessInfo {
   }
 }
 
+function Get-PpmStandaloneExePath {
+  param([string]$Root)
+  return (Join-Path $Root "ProxyPoolManager.exe")
+}
+
+function Find-PpmProjectBinary {
+  param(
+    [string]$Root,
+    [string]$FileName
+  )
+  foreach ($rel in @("bin\$FileName", "proxycheck-api\$FileName")) {
+    $candidate = Join-Path $Root $rel
+    if (Test-Path -LiteralPath $candidate) {
+      return $candidate
+    }
+  }
+  return $null
+}
+
 function Test-PpmPythonProcess {
   param($ProcInfo)
   if ($null -eq $ProcInfo) { return $false }
   $name = [string]$ProcInfo.Name
-  return ($name -imatch '^python(\d+(\.\d+)*)?\.exe$')
+  return ($name -imatch '^python(\d+(\.\d+)*)?\.exe$' -or $name -ieq 'ProxyPoolManager.exe')
 }
 
 function Test-PpmProjectWebProcess {
@@ -179,8 +198,19 @@ function Test-PpmProjectWebProcess {
   if (-not (Test-PpmPythonProcess -ProcInfo $ProcInfo)) {
     return $false
   }
-  $cmd = Normalize-PpmPath ([string]$ProcInfo.CommandLine)
   $rootNorm = (Normalize-PpmPath $Root).TrimEnd('\')
+  $exeNorm = Normalize-PpmPath ([string]$ProcInfo.ExecutablePath)
+  $cmd = Normalize-PpmPath ([string]$ProcInfo.CommandLine)
+  if ([string]$ProcInfo.Name -ieq 'ProxyPoolManager.exe') {
+    $expectedExe = "$rootNorm\ProxyPoolManager.exe"
+    if ($exeNorm -and $exeNorm.Equals($expectedExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+      return $true
+    }
+    if ($cmd.IndexOf($expectedExe, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+      return $true
+    }
+    return $false
+  }
   $mainPyNorm = "$rootNorm\main.py"
   if ($cmd.IndexOf($mainPyNorm, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
     return $true
@@ -224,10 +254,9 @@ function Get-PpmProjectWebPids {
   }
 
   try {
-    $pyProcs = Get-CimInstance Win32_Process -Filter "name like 'python%.exe'" -ErrorAction SilentlyContinue
+    $pyProcs = Get-CimInstance Win32_Process -Filter "name like 'python%.exe' or name = 'ProxyPoolManager.exe'" -ErrorAction SilentlyContinue
     foreach ($proc in $pyProcs) {
-      $cmd = Normalize-PpmPath ([string]$proc.CommandLine)
-      if ($cmd.IndexOf($mainPyNorm, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+      if (Test-PpmProjectWebProcess -ProcInfo $proc -Root $Root) {
         $procId = [int]$proc.ProcessId
         if ($procId -gt 0 -and $found -notcontains $procId) {
           $found += $procId

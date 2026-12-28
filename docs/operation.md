@@ -1,20 +1,24 @@
-# Proxy Pool Manager 运行说明
+# Proxy Pool Manager 运行、部署与打包手册
 
-## 配置在哪里
+本文档覆盖 **Windows 本地与服务器运行**、**极低配置 Linux VPS 非 Docker 部署**、**非 Docker 跨平台绿色打包**、**Docker VPS 部署** 以及 **日常运维排障**。
 
-主要配置和运行文件：
+---
 
-- `config/app.json`：Web 服务端口、监听地址、代理端口监听地址、复制链接使用的公开地址。
-- `config/assignments.json`：节点、测速结果、端口分配。Web UI 保存的数据都在这里。
-- `config/sing-box.json`：点击“启动引擎”时自动生成的 sing-box 正式配置。
-- `config/sing-box-test.json`：节点测速时临时生成的 sing-box 测试配置。
-- `config/sing-box.log`：sing-box 日志。
-- `bin/sing-box.exe`：项目使用的 sing-box 核心。
-- `tmp/server.out.log` / `tmp/server.err.log`：Web 服务日志。
+## 一、配置文件与目录布局
 
-不要手改 `config/sing-box.json`，它会被程序重新生成。要改节点和端口，用 Web UI。
+主要文件位置（均在项目根目录，或由环境变量 `PPM_DATA_DIR` 指定）：
 
-`config/app.json` 示例：
+- `config/app.json`：Web 端口、监听地址、代理监听/公开地址、性能档位（`normal`/`low`/`ultra_low`）、管理密钥 `admin_key`。
+- `config/assignments.json`：导入节点、分组、订阅来源、测速/IP 体检缓存、端口映射、节点池与链式中转配置（由 Web UI 自动维护）。
+- `config/sing-box.json` / `config/pool-router.json`：引擎启动时自动生成，**禁止手改**。
+- `config/traffic.db` / `config/ip-recon-cache.db`：SQLite 流量聚合与 IP 体检缓存（不记录请求内容）。
+- `bin/`：运行所需的原生二进制（`sing-box`、`pool-router`、`proxycheck`；源码开发模式下也兼容读取 `proxycheck-api/` 下的 Go 二进制）。
+- `.env`（可选）：存放 `PPM_*` 或 IP 体检第三方 API Key（参考 `.env.example`，不要提交到 Git）。
+- `tmp/server.out.log` / `tmp/server.err.log` / `tmp/server.pid`：非 Docker 服务日志与 PID 文件。
+
+配置优先级永远为：**环境变量 (`PPM_*`) > `config/app.json` > 代码默认值**。
+
+`config/app.json` 常用字段说明：
 
 ```json
 {
@@ -23,238 +27,179 @@
   "proxy_listen_host": "127.0.0.1",
   "proxy_public_host": "",
   "clash_api_addr": "127.0.0.1:9090",
-  "domain_resolve_strategy": ""
+  "pool_router_control_addr": "127.0.0.1:9091",
+  "domain_resolve_strategy": "ipv4_only",
+  "performance_profile": "normal",
+  "admin_key": ""
 }
 ```
 
-字段说明：
+- `host` / `port`：Web 控制台监听地址与端口（修改后需重启 Web 服务）。
+- `proxy_listen_host`：代理端口监听网卡。本机填 `127.0.0.1`，供局域网/外网连接填 `0.0.0.0`。
+- `proxy_public_host`：复制链接、聚合订阅、二维码和 curl 命令中显示的连接地址（公网 IP 或域名；留空时自动从访问控制台的 Host 推断）。
+- `domain_resolve_strategy`：默认 `ipv4_only`（避免海外 VPS 劣质 IPv6 导致超时/重置；留空则交给 sing-box 默认策略）。
+- `performance_profile`：`normal` / `low` / `ultra_low`（低配 VPS 推荐 `ultra_low`）。
+- `go_memlimit` / `go_gc`（可选）：手动覆盖传给 `sing-box` 与 `pool-router` 的 `GOMEMLIMIT` / `GOGC`。
+- `admin_key`：控制台登录密钥；留空为无鉴权（仅限本机 `127.0.0.1`），对外开放时必须设置强密钥。
 
-- `host`：Web 管理界面监听地址。
-- `port`：Web 管理界面端口。
-- `proxy_listen_host`：sing-box 代理端口监听地址。本机用 `127.0.0.1`；给其他机器连用 `0.0.0.0`。
-- `proxy_public_host`：复制链接、导出、curl 命令里使用的连接地址。留空时自动使用访问 Web 界面的 hostname；也可以固定写服务器公网 IP 或域名。
-- `clash_api_addr`：sing-box Clash API 地址。
-- `domain_resolve_strategy`：可选域名解析策略。默认留空；VPS 上访问 Google reset 时可试 `ipv4_only`。
+---
 
-## Windows 启动
+## 二、Windows 运行与部署（非 Docker）
 
-首次安装：
+### 方式 1：使用独立免安装绿色版（推荐普通用户，零环境依赖）
+
+从 Releases 下载 `proxy-pool-manager-*-windows-amd64-standalone.zip` 解压至不含特殊字符的目录（如 `D:\ProxyPoolManager`）：
+
+- 无需安装 Python、Go 或 Docker，包内已包含 `ProxyPoolManager.exe` 与 `bin\sing-box.exe`、`bin\pool-router.exe`、`bin\proxycheck.exe`。
+- 双击根目录 `start.bat` 即可后台启动并自动打开浏览器 `http://127.0.0.1:9000`。
+- 双击 `status.bat` 查看状态，双击 `stop.bat` 停止全部进程，双击 `doctor.bat` 一键自检。
+
+### 方式 2：源码 / 便携版安装
+
+首次安装（自动跳过损坏的 Microsoft Store `WindowsApps\python.exe` 占位符，创建 `.venv`，下载对应 `amd64`/`arm64` 的 `sing-box.exe`，并在安装有 Go 时自动把 `pool-router.exe` 与 `proxycheck.exe` 编译到 `bin\`）：
 
 ```powershell
+# PowerShell 安装
 powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
+
+# 或直接双击批处理（无需手动处理 ExecutionPolicy）
+.\scripts\install-windows.bat
 ```
 
-如果已经下载了 Windows 版 sing-box 压缩包：
+如果已手动下载 `sing-box` Windows 压缩包：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZip "C:\Users\dsk\Downloads\sing-box-1.14.8-windows-amd64.zip"
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZip "C:\Downloads\sing-box-1.14.8-windows-amd64.zip"
 ```
 
-安装脚本会创建 `.venv`、安装 `requirements.txt`、复制 `bin\sing-box.exe`、缺失时生成 `config\app.json`。如果项目 sing-box 正在运行，安装脚本会要求先停止服务，避免替换内核失败。
-
-本机使用（可直接双击 `.bat`，或在 CMD / PowerShell 中执行）：
+### 日常启停、状态与更新
 
 ```bat
-.\scripts\start-service.bat
+.\scripts\start-service.bat          :: 后台启动（双击可用）
+.\scripts\status-service.bat         :: 查看 Web / sing-box / pool-router 状态
+.\scripts\stop-service.bat           :: 停止 Web 与全部代理引擎
+.\scripts\doctor.bat                 :: 环境、依赖、二进制与 API 连通自检
 ```
 
-或使用 PowerShell 脚本：
+PowerShell 进阶用法：
 
 ```powershell
-.\scripts\start-service.ps1
+.\scripts\start-service.ps1 -Open                           # 启动后自动打开浏览器
+.\scripts\start-service.ps1 -ProxyListenHost 0.0.0.0        # 允许局域网其他设备连接代理端口
+.\scripts\stop-service.ps1 -KeepEngine                      # 仅重启/关闭 Web，不中断正在转发的 sing-box 与 pool-router
+.\scripts\update-windows.ps1                                # 一键 git pull + 更新依赖 + 重启服务
 ```
 
-打开：
+### Windows 开机自启（任务计划程序）
 
-```text
-http://127.0.0.1:9000
-```
-
-如果 PowerShell 拦截脚本执行，可以直接运行 `.bat`，或使用：
+无需安装 NSSM 等第三方服务工具，直接利用系统自带任务计划程序静默后台自启：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start-service.ps1
+# 当前用户登录时静默启动（无需管理员权限）
+.\scripts\install-windows-task.ps1
+
+# 或开机未登录即以 SYSTEM 启动（需管理员 PowerShell）
+.\scripts\install-windows-task.ps1 -AtStartup
+
+# 随时取消开机自启
+.\scripts\uninstall-windows-task.ps1
 ```
 
-## Windows 关闭
+也可以在首次安装时加 `-AutoStart` 一步完成：`.\scripts\install-windows.ps1 -AutoStart`。
 
-关闭 Web 服务和本项目 sing-box / pool-router：
+### Windows 防火墙放行（仅需给局域网/外部设备连接时）
 
-```bat
-.\scripts\stop-service.bat
-```
-
-只关闭 Web 服务，保留运行中的代理引擎（sing-box / pool-router）：
+在管理员 PowerShell 中按需放行对应代理端口（例如 `8001-8020`）：
 
 ```powershell
-.\scripts\stop-service.bat -KeepEngine
-.\scripts\stop-service.ps1 -KeepEngine
+New-NetFirewallRule -DisplayName "ProxyPoolManager Proxies" -Direction Inbound -Protocol TCP -LocalPort 8001-8020 -Action Allow
 ```
 
-## 查看状态
+---
 
-```bat
-.\scripts\status-service.bat
-```
+## 三、极低配置 Linux VPS 部署（非 Docker，256MB–512MB RAM）
 
-或：
+在 256MB / 512MB RAM、1 vCPU、小硬盘（5–10GB）的廉价 VPS 上，Docker 守护进程本身会吃掉 200MB+ 内存与 1GB+ 磁盘，而在 VPS 上编译 Go 二进制也极易触发 OOM。**强烈推荐使用非 Docker 预构建绿色包 + `ultra_low` 档位**：
 
-```powershell
-.\scripts\status-service.ps1
-```
+### 内存与磁盘占用对比
 
-状态里重点看：
+- **Docker 方案**：Dockerd + 容器 + 镜像构建缓存 ≈ 220–350 MB RAM，1.5–2.5 GB 磁盘。
+- **非 Docker 绿色包 + `ultra_low`**：Python 管理台（~32 MB）+ `sing-box`（`GOMEMLIMIT=96MiB`，日常 ~22–45 MB）+ 按需 `pool-router`（~8 MB）≈ **55–85 MB 总内存**，**< 120 MB 总磁盘**！
 
-- `running`：sing-box 进程是否运行。
-- `ready`：分配的端口是否都已经监听。
-- `expected_ports`：应该监听的端口。
-- `listening_ports`：实际已经监听的端口。
-
-只有 `running=true` 且 `ready=true`，再复制 curl 去 CMD 验证。
-
-## Linux 安装和启动
-
-Linux 版 sing-box 内核和 Windows 不一样，不能直接复用 `sing-box.exe`。安装脚本会根据 CPU 架构自动下载：
-
-- `x86_64/amd64`：`sing-box-版本-linux-amd64.tar.gz`
-- `aarch64/arm64`：`sing-box-版本-linux-arm64.tar.gz`
-
-首次安装：
+### 1. 准备 Swap（强烈建议 256MB/512MB VPS 先加 512MB–1GB Swap）
 
 ```bash
-chmod +x scripts/*.sh
-sudo bash scripts/install-linux.sh --systemd --start
+if [ ! -f /swapfile ]; then
+  fallocate -l 1G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=1024
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
 ```
 
-指定 sing-box 版本：
+### 2. 上传并解压绿色包（无需 Go、无需 Docker）
+
+- **便携版**（~18MB，适合已有 `python3` + `python3-venv` 的 Debian/Ubuntu）：`proxy-pool-manager-*-linux-amd64-portable.tar.gz`（ARM64 选 `linux-arm64`）
+- **零依赖独立版**（连 `python3` / `pip` 都不需要）：`proxy-pool-manager-*-linux-amd64-standalone.tar.gz`
 
 ```bash
-sudo bash scripts/install-linux.sh --systemd --start 1.14.8
+mkdir -p /opt/proxy-pool-manager
+tar -xzf proxy-pool-manager-*-linux-amd64-portable.tar.gz -C /opt/proxy-pool-manager --strip-components=1
+cd /opt/proxy-pool-manager
 ```
 
-日常更新：
+### 3. 一键注册 systemd 服务并启动
 
 ```bash
-bash scripts/update-linux.sh
+# --profile auto 会自动检测总内存：<=768MB 启用 ultra_low，<=1536MB 启用 low
+# --generate-admin-key 会自动生成 32 位随机强密钥并打印出来
+sudo bash install.sh \
+  --systemd \
+  --start \
+  --profile auto \
+  --proxy-public 你的VPS公网IP或域名 \
+  --generate-admin-key
 ```
 
-这会执行 `git pull --ff-only`、同步依赖，并重启 `proxy-pool-manager` systemd 服务。
+`install-linux.sh` 在极低配 VPS 上会自动完成以下优化：
+1. 检测到 `bin/sing-box`、`bin/pool-router`、`bin/proxycheck` 已存在时**跳过下载与 Go 编译**；
+2. 检测到独立二进制 `./proxy-pool-manager` 时**跳过 `.venv` 与 `pip`**；
+3. `pip install` 启用 `--no-cache-dir`，避免下载缓存撑爆小磁盘/tmpfs；
+4. 自动写入 systemd 单元：
+   - `LimitNOFILE=65535`（解决默认 1024 FD 导致的并发连接失败）；
+   - `EnvironmentFile=-/opt/proxy-pool-manager/.env`（自动加载可选 IP 体检 API 密钥）；
+   - `ultra_low` 档位下注入 `GOMEMLIMIT=96MiB`、`GOGC=50`、`MemoryHigh=220M`、`MemoryMax=320M`，防止瞬时流量尖峰导致整机卡死。
 
-启动、状态、关闭：
+### 4. 日常运维与无 systemd 兜底
 
 ```bash
-sudo systemctl start proxy-pool-manager
 sudo systemctl status proxy-pool-manager
-sudo systemctl stop proxy-pool-manager
-journalctl -u proxy-pool-manager -f
+sudo systemctl restart proxy-pool-manager
+journalctl -u proxy-pool-manager -n 100 -f
+bash scripts/doctor.sh
 ```
 
-环境自检：
+在无 systemd 环境（如精简容器 / OpenVZ）下：
 
 ```bash
-./scripts/doctor.sh
+./start.sh
+./status.sh
+./stop.sh
+./doctor.sh
 ```
 
-Windows 自检：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\doctor.ps1
-```
-
-Linux 脚本同样使用 `.venv`，sing-box 放在 `bin/sing-box`。没有 systemd 的环境可以继续使用 `./scripts/start-service.sh`、`./scripts/status-service.sh`、`./scripts/stop-service.sh` 手动运行。
-
-本地 proxycheck 检测使用平台二进制：
-
-- Windows：`proxycheck-api/proxycheck.exe`
-- Linux：`proxycheck-api/proxycheck`
-
-`scripts/install-linux.sh` 会在服务器已安装 Go 时自动构建 Linux 二进制。如果提示 Go 不存在，先安装 Go，然后执行：
+离线环境指定本地 `sing-box` 压缩包：
 
 ```bash
-cd proxycheck-api
-go build -o proxycheck ./cmd/proxycheck
+sudo bash scripts/install-linux.sh --systemd --start --sing-box-archive /tmp/sing-box-1.14.8-linux-amd64.tar.gz
 ```
 
-也可以通过环境变量指定已有二进制：
+### 5. 反代 HTTPS 访问控制台（推荐）
 
-```bash
-export PROXYCHECK_BIN=/path/to/proxycheck
-```
+`install-linux.sh` 默认把 Web 控制台安全绑定在 `127.0.0.1:9100`。配合 Caddy 或 Nginx 反代即可 HTTPS 访问：
 
-## Docker 部署到 VPS
-
-Docker 适合外网 VPS。默认 compose 会把 Web 控制台只绑定到宿主机本地地址，交给 Nginx/Caddy 做 HTTPS 反代：
-
-```bash
-cp config/app.docker.example.json config/app.json
-sed -i 's/change-this-admin-key/你的强管理密钥/' config/app.json
-docker compose up -d --build
-```
-
-默认端口：
-
-```text
-Web 控制台: 127.0.0.1:9100 -> 容器 9100
-代理端口: 默认不公开，需要时在 docker-compose.yml 里打开
-```
-
-`config/app.json` 推荐写法：
-
-```json
-{
-  "host": "0.0.0.0",
-  "port": 9100,
-  "proxy_listen_host": "0.0.0.0",
-  "proxy_public_host": "你的域名或VPS公网IP",
-  "clash_api_addr": "127.0.0.1:9090",
-  "domain_resolve_strategy": ""
-}
-```
-
-如果只是公开 Web 控制台，不给外部用户连接代理端口，不需要打开 `8001-8062`。如果要把分配的代理端口也给外部使用，在 `docker-compose.yml` 里取消对应端口范围注释：
-
-```yaml
-ports:
-  - "127.0.0.1:9100:9100"
-  - "8001-8062:8001-8062"
-```
-
-如果决定直接暴露控制台端口：
-
-```yaml
-ports:
-  - "9100:9100"
-  - "8001-8062:8001-8062"
-```
-
-必须设置管理密钥：
-
-```json
-{
-  "admin_key": "一段足够长的随机密钥"
-}
-```
-
-也可以用环境变量：
-
-```bash
-PPM_ADMIN_KEY='一段足够长的随机密钥' docker compose up -d
-```
-
-如果控制台只通过 HTTPS 域名访问，可以同时设置：
-
-```bash
-PPM_COOKIE_SECURE=1 docker compose up -d
-```
-
-更新容器：
-
-```bash
-git pull --ff-only
-docker compose up -d --build
-```
-
-Caddy 反代示例：
+Caddy 示例：
 
 ```text
 proxy.example.com {
@@ -262,7 +207,7 @@ proxy.example.com {
 }
 ```
 
-Nginx 反代示例：
+Nginx 示例：
 
 ```nginx
 server {
@@ -275,137 +220,113 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
     }
 }
 ```
 
-## 部署到服务器给别人用
+若启用 HTTPS 反代，可在 `.env` 中写入 `PPM_COOKIE_SECURE=1` 与 `PPM_TRUST_PROXY=1`。
 
-默认只允许本机使用：
+---
 
-```text
-Web: 127.0.0.1:9000
-Proxy: 127.0.0.1:8001...
-```
+## 四、非 Docker 跨平台打包与自动发布
 
-如果要让其他机器连接代理端口，启动时把代理监听地址改成 `0.0.0.0`：
+### 本地打包（`scripts/package-release.py`）
 
-```powershell
-.\scripts\start-service.ps1 -ProxyListenHost 0.0.0.0
-```
-
-Linux：
-
-```bash
-sudo bash scripts/install-linux.sh --systemd --start --proxy-listen 0.0.0.0
-```
-
-也可以直接修改 `config/app.json`：
-
-```json
-{
-  "host": "127.0.0.1",
-  "port": 9000,
-  "proxy_listen_host": "0.0.0.0",
-  "proxy_public_host": "服务器IP或域名",
-  "clash_api_addr": "127.0.0.1:9090",
-  "domain_resolve_strategy": ""
-}
-```
-
-注意：`0.0.0.0` 只表示“服务监听所有网卡”，不能作为客户端连接地址。别人连接时必须使用服务器 IP 或域名。
-
-如果 Web 管理界面也要远程访问：
+在任何装有 Python 3.12+ 与 Go 1.21+ 的开发机（Windows 或 Linux）上即可跨平台生成所有目标包：
 
 ```powershell
-.\scripts\start-service.ps1 -HostName 0.0.0.0 -ProxyListenHost 0.0.0.0
+# 同时打包 Windows amd64 + Linux amd64 + Linux arm64 全部便携包
+python scripts/package-release.py --target all --mode portable
+
+# 指定版本号与 sing-box 版本，并复用本地已下载的 sing-box
+python scripts/package-release.py --target windows-amd64 --target linux-amd64 --mode portable --version v1.5.0 --sing-box-version 1.14.8 --use-local-sing-box
+
+# 打包当前系统零 Python 独立版（先 pip install pyinstaller）
+python scripts/package-release.py --mode standalone --version v1.5.0
 ```
 
-Linux：
+脚本保证：
+- 使用 `CGO_ENABLED=0 -trimpath -ldflags="-s -w"` 静态编译精简 Go 二进制；
+- 即使在 Windows 上打 Linux `.tar.gz`，也会自动转换 `.sh` 为 LF 换行并赋予 `0755` 执行权限；
+- 自动产出 `dist/SHA256SUMS.txt` 校验文件；
+- 绝不会把本机 `config/app.json`、`config/assignments.json`、`.env`、`*.db`、`AGENTS.md` 打进发布包。
+
+### GitHub Actions 自动构建发布
+
+工作流位于 `.github/workflows/release.yml`：
+- 推送 `v*` 标签（如 `git tag v1.5.0 && git push origin v1.5.0`）自动在 `windows-latest` 与 `ubuntu-latest` 上并行打包：
+  - `proxy-pool-manager-v*-windows-amd64-standalone.zip`
+  - `proxy-pool-manager-v*-windows-amd64-portable.zip`
+  - `proxy-pool-manager-v*-linux-amd64-standalone.tar.gz`
+  - `proxy-pool-manager-v*-linux-amd64-portable.tar.gz`
+  - `proxy-pool-manager-v*-linux-arm64-portable.tar.gz`
+  - `SHA256SUMS.txt`
+- 也可在 GitHub Actions 页面点击 **Run workflow** 手动触发预构建测试。
+
+---
+
+## 五、Docker 部署到 VPS（1GB+ RAM）
 
 ```bash
-sudo bash scripts/install-linux.sh --systemd --start --host 0.0.0.0 --proxy-listen 0.0.0.0
+cp config/app.docker.example.json config/app.json
+sed -i 's/change-this-admin-key/你的强管理密钥/' config/app.json
+docker compose up -d --build
 ```
 
-给别人用的标准代理链接：
+- 默认仅暴露 `127.0.0.1:9100` 给本机 Nginx / Caddy 反代。
+- 若需开启 VPS 链式中转（尤其是 Hysteria2 / TUIC UDP 端口），推荐创建 `docker-compose.override.yml` 使用 `network_mode: host` + `ulimits.nofile: 65535` 并通过宿主机 UFW 放行对应端口：
 
-```text
-http://服务器IP:8001
-socks5://服务器IP:8001
+```yaml
+services:
+  proxy-pool-manager:
+    network_mode: host
+    ports: !reset []
+    environment:
+      PPM_HOST: "127.0.0.1"
+      PPM_PORT: "9100"
+      PPM_PROXY_LISTEN_HOST: "0.0.0.0"
+      PPM_PROXY_PUBLIC_HOST: "你的VPS公网IP或域名"
+      PPM_CLASH_API_ADDR: "127.0.0.1:19090"
+      PPM_POOL_ROUTER_CONTROL_ADDR: "127.0.0.1:19091"
+      PPM_COOKIE_SECURE: "1"
+      PPM_TRUST_PROXY: "1"
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
 ```
 
-`socks5h://` 只适合 curl/libcurl 手动验证，不是通用客户端标准。
+- 务必持久化 `./config:/app/config`（保留 Reality 私钥、节点映射、ACME 证书与流量库）。
 
-## VPS 上 IP 查询成功但 Google reset
+---
 
-如果出现：
+## 六、VPS 链式中转与 Cloudflare 证书要点
 
-```text
-curl --proxy "http://服务器IP:9517/" https://ipv4.webshare.io/
--> 正常返回出口 IP
+1. **VLESS Reality**：免域名、免证书，自动生成密钥对与高位随机端口，最抗封锁。
+2. **Hysteria2 / TUIC / AnyTLS / Trojan**：可选择**一键 10 年自签**（客户端自动携带 `insecure=1`）或 **Cloudflare DNS-01 ACME**（无需 80 端口，需提供具备 `Zone:DNS:Edit` 权限的 API Token）。
+3. **Cloudflare DNS 必须使用「灰色云朵（仅 DNS）」**：橙色代理云朵会拦截非标准 TCP/UDP 端口。
+4. **防火墙放行**：VLESS / AnyTLS / Trojan / VMess 放行 TCP；Hysteria2 / TUIC 放行 UDP；Shadowsocks 同时放行 TCP + UDP。面板内每条中转卡片可直接一键复制对应 `ufw allow` 命令。
 
-curl --proxy "http://服务器IP:9517/" https://google.com
--> Recv failure: Connection was reset
-```
+---
 
-这说明公网代理端口基本可连，问题更可能发生在“通过节点访问目标网站”阶段，不是端口没开放。
+## 七、常见排障速查
 
-先在 VPS 本机测试：
+### 1. VPS 上 IP 查询成功，但访问 Google/AI 出现 `Connection reset` 或超时
+- 确认 `config/app.json` 中 `"domain_resolve_strategy": "ipv4_only"` 已启用（新版本默认开启，自动快速拒绝 `::/0` 避免劣质 IPv6 卡死 10 秒以上）。
+- 用本机 `curl -v --proxy "http://127.0.0.1:端口/" https://www.google.com/generate_204 --max-time 15` 区分是上游出口节点问题还是客户端到 VPS 链路问题。
 
-```bash
-curl -v --proxy "http://127.0.0.1:9517/" https://ipv4.webshare.io/ --max-time 15
-curl -v --proxy "http://127.0.0.1:9517/" https://www.google.com/generate_204 --max-time 15
-curl -v --proxy "http://127.0.0.1:9517/" https://www.gstatic.com/generate_204 --max-time 15
-curl -v --proxy "http://127.0.0.1:9517/" https://www.cloudflare.com/cdn-cgi/trace --max-time 15
-```
+### 2. 低配 VPS 出现 `too many open files` 或内存飙升
+- 运行 `bash scripts/doctor.sh` 检查 `ulimit_n` 与 `ram`/`swap`。
+- 确认使用 `systemd` 启动（已设 `LimitNOFILE=65535`），并在 `config/app.json` 设置 `"performance_profile": "ultra_low"` 与 `"go_memlimit": "96MiB"`，再重启服务。
 
-再从你的电脑测试公网地址：
+### 3. Windows 双击 `start-service.bat` 提示找不到 Python
+- 若你使用源码/便携版且系统只装了微软商店的 `python.exe` 空壳，请从 [python.org](https://www.python.org/downloads/windows/) 安装 Python 3.12+（勾选 `Add python.exe to PATH`），或直接改用**零依赖 Windows 独立版**（`*-windows-amd64-standalone.zip`）。
 
-```powershell
-curl.exe -v --proxy "http://服务器IP:9517/" https://www.google.com/generate_204 --max-time 15
-curl.exe -v --proxy "http://服务器IP:9517/" https://www.gstatic.com/generate_204 --max-time 15
-curl.exe -v --proxy "http://服务器IP:9517/" https://www.cloudflare.com/cdn-cgi/trace --max-time 15
-```
+### 4. 修改了前端页面后浏览器仍是旧界面
+- 检查响应 HTML 中 `/static/app.js?v=...` 的版本参数，或按 `Ctrl+F5` 强制刷新；Docker 部署时可更新 `PPM_ASSET_VERSION`。
 
-判断：
+## 安全提醒
 
-- VPS 本机 `127.0.0.1:端口` 也访问 Google 失败：问题在 VPS 到节点或节点到目标网站。
-- VPS 本机成功，但公网 `服务器IP:端口` 失败：问题在公网访问 VPS 这段、防火墙、运营商或安全组。
-- `ipv4.webshare.io` 成功但 Google/gstatic 失败：说明不是简单端口问题，而是特定目标、DNS/IPv6、节点策略或链路重置。
-
-可尝试强制目标域名解析为 IPv4。修改 `config/app.json`：
-
-```json
-{
-  "domain_resolve_strategy": "ipv4_only"
-}
-```
-
-然后在 Web UI 重新点击“启动引擎”，让程序重新生成 `config/sing-box.json`。如果要恢复默认行为，把它改回空字符串：
-
-```json
-{
-  "domain_resolve_strategy": ""
-}
-```
-
-## 安全注意
-
-当前代理端口没有用户名密码认证。不要把 `0.0.0.0:8001...` 直接暴露到公网。
-
-如果要给别人长期使用，至少做其中一种限制：
-
-- 只开放给固定 IP。
-- 用云服务器安全组限制来源。
-- 放在 VPN / 内网 / SSH 隧道后面。
-- 后续给本项目增加代理认证。
-
-## VPS 链式中转部署与 Cloudflare 证书要点
-
-1. **导入家宽出口节点**：在「节点 → 导入 → 粘贴配置文本」支持直接粘贴 `http://user:pass@ip:port`、`socks5://user:pass@ip:port` 或裸文本 `ip:port:user:pass`，并可切换裸行默认协议为 HTTP 或 SOCKS5；建议先执行「测速」确认出口 IP 与地区。
-2. **在「分配 → VPS 链式中转」编排入口与节点**：
-   - 使用 `VLESS Reality` 无需域名和证书；
-   - 使用 `Hysteria2` / `TUIC` / `AnyTLS` / `Trojan` 可选择 **一键自签**（客户端自动携带 `insecure=1`）或 **Cloudflare DNS-01 ACME**（填域名与具备 `Zone:DNS:Edit` 权限的 API Token，`sing-box 1.14+` 自动生成共享 `certificate_providers` 并缓存于 `config/acme/`）。
-   - Cloudflare 解析中转域名时务必使用 **灰色云朵（仅 DNS / DNS Only）**，切勿开启橙色代理云朵。
-   - **Docker 与防火墙端口放行**：`Hysteria2` / `TUIC` 走 **UDP**，若使用 Docker bridge 模式，需在 `docker-compose.yml` 同时映射 `/tcp` 与 `/udp`；在 Linux VPS 生产环境推荐使用 `network_mode: host` 配合宿主机防火墙（UFW）放行对应 TCP/UDP 端口。
-   - **必须持久化 `./config:/app/config`**：确保 `assignments.json`（Reality 私钥、路由凭据）与 `config/acme/` 证书缓存跨重启保留。
+- **本地代理端口无认证**：将 `proxy_listen_host` 设为 `0.0.0.0` 时，必须通过防火墙 / 安全组限制来源 IP，切勿裸露公网。
+- **管理控制台鉴权**：公网可访问的控制台必须配置强 `admin_key`（`config/app.json` 或 `PPM_ADMIN_KEY`）。

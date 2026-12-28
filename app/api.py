@@ -139,8 +139,11 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     engine_manager = engine or EngineManager(SING_BOX_CONFIG_PATH)
     pool_router = PoolRouterManager(POOL_ROUTER_CONFIG_PATH)
     traffic_store = TrafficStore(TRAFFIC_DB_PATH)
-    ip_intel_service = IpIntelService(lambda: IP_RECON_CACHE_DB_PATH)
     performance = current_performance_settings()
+    ip_intel_service = IpIntelService(
+        lambda: IP_RECON_CACHE_DB_PATH,
+        warmup_tor=(performance.profile != "ultra_low"),
+    )
     test_mgr = JobManager()
     test_jobs = test_mgr.jobs
     test_job_lock = test_mgr.lock
@@ -2010,7 +2013,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
     async def router_runtime_loop() -> None:
         while True:
-            await asyncio.sleep(5)
+            await asyncio.sleep(performance.runtime_poll_interval_seconds)
             try:
                 await router_runtime_tick()
             except Exception:
@@ -2024,7 +2027,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             except Exception:
                 # Keep the loop alive; a single probe failure must not stop status updates.
                 logger.warning("Engine runtime probe failed", exc_info=True)
-            await asyncio.sleep(5)
+            await asyncio.sleep(performance.runtime_poll_interval_seconds)
 
     async def traffic_sampling_loop() -> None:
         last_prune = {"at": 0.0}
@@ -2043,7 +2046,9 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                         logger.info("Pruned %d expired traffic buckets", removed)
                 except Exception:
                     logger.warning("Traffic prune failed", exc_info=True)
-            interval = 3 if (engine_manager.status().running or pool_router.payload()["running"]) else 10
+            active_interval = max(1, performance.traffic_sample_interval_seconds)
+            idle_interval = max(10, active_interval * 2)
+            interval = active_interval if (engine_manager.status().running or pool_router.payload()["running"]) else idle_interval
             await asyncio.sleep(interval)
 
     def assigned_tags_for_ports(ports: list[int] | None = None) -> list[tuple[str, int]]:

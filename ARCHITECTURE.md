@@ -1,6 +1,6 @@
 # 系统架构全景 (Architecture Overview)
 
-> 真理源：`requirements.txt` / `Dockerfile` / `app/` / `proxycheck-api/go.mod` / `config/app.json`（2026-09-05 核验）。
+> 真理源：`requirements.txt` / `Dockerfile` / `app/` / `proxycheck-api/go.mod` / `scripts/package-release.py` / `config/app.example.json`（2026-12-28 核验）。
 > 历史设计（2026-06-04）与审计（2026-07-21）已移入 `docs/archive/`（本地专用），与本文冲突时以本文 + 代码为准。
 
 ## 1. 系统全景
@@ -27,9 +27,9 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 
 ## 2. 模块划分与依赖边界
 
-- **`main.py`**：唯一入口。`create_app()` + `uvicorn.run`，默认单 worker。禁止加 `--workers`（状态/Job/会话/进程句柄全在进程内）。
-- **`app/api.py`**（组合根）：装配 `create_app()`（含 `GZipMiddleware` 与 `?v=` 静态资源不可变缓存）、全部 REST 路由（含单次往返聚合首屏接口 `GET /api/bootstrap`）、并发停机（`pool-router` + `sing-box` `asyncio.gather`）、后台循环（订阅刷新 / 定时清理 / 流量采样 / 引擎与路由自愈）、防抖落盘。路由只读 `app_state` + 调模块函数，禁止在路由里拼 sing-box JSON。
-- **`app/settings.py`**：唯一配置源。路径常量（`config/` / `bin/` / `templates/` / `static/`）+ 读取优先级 `环境变量 > config/app.json > 代码默认`。`host/port` 需重启 Web 生效；`proxy_listen_host` / `clash_api_addr` / `domain_resolve_strategy` 在下次生成配置时生效（运行时读取函数）。
+- **`main.py`**：唯一入口。自动加载根目录 `.env`、`create_app()` + `uvicorn.run(app, ...)`，支持 `--host`/`--port`/`--open`/`--info`，同时兼容源码运行与 PyInstaller 独立可执行文件，默认单 worker，禁止加 `--workers`（状态/Job/会话/进程句柄全在进程内）。
+- **`app/api.py`**（组合根）：装配 `create_app()`（含 `GZipMiddleware` 与 `?v=` 静态资源不可变缓存）、全部 REST 路由（含单次往返聚合首屏接口 `GET /api/bootstrap`）、并发停机（`pool-router` + `sing-box` `asyncio.gather`）、后台循环（订阅刷新 / 定时清理 / 流量采样 / 引擎与路由自愈，周期随 `performance_profile` 自适应）、防抖落盘。路由只读 `app_state` + 调模块函数，禁止在路由里拼 sing-box JSON。
+- **`app/settings.py`**：唯一配置源。区分只读资源 `BUNDLE_DIR`（`templates/` / `static/`）与可写数据根目录 `ROOT_DIR`（支持 `PPM_DATA_DIR` 与 PyInstaller 冻结目录，`config/` / `bin/`）+ 读取优先级 `环境变量 > config/app.json > 代码默认` + `normal`/`low`/`ultra_low` 三档性能与 `go_subprocess_env()`（`GOMEMLIMIT`/`GOGC`）。`host/port` 需重启 Web 生效；`proxy_listen_host` / `clash_api_addr` / `domain_resolve_strategy` 在下次生成配置时生效。
 - **`app/parser.py`**：订阅/文本 → sing-box outbound 列表。支持 Clash YAML（含 `http`/`socks5`）/ Base64 订阅 / 协议链接（含 `http://`/`https://`/`socks5://`/`socks5h://`/`socks4://`/`socks://`）及六种常见单行代理（`ip:port:user:pass` / `user:pass:ip:port` / `user:pass@ip:port` / `ip:port@user:pass` / `ip:port`）。坏行跳过 + warnings，订阅下载流式限长 32MB 并拦截重定向私有地址。
 - **`app/generator.py`**：纯函数，`AppState` → `sing-box.json` / `pool-router.json`。同时负责本地 `mixed` 端口、节点池 `18000+` 内部端口，以及 VPS 中转多协议入站（`vless`/`hysteria2`/`tuic`/`anytls`/`shadowsocks`/`vmess`/`trojan`，按协议注入正确 ALPN `h3`/`h2,http/1.1`、TLS 1.3 `min_version`、TUIC `auth_timeout`/`heartbeat`、Hysteria2 BBR 默认、AnyTLS `padding_scheme` 与生产出站会话池、Reality `max_time_difference: 2m`、TCP/`direct` 出站 `connect_timeout`/`tcp_keep_alive` 且禁止对 UDP/AnyTLS 加 `tcp_fast_open`）、默认 `ipv4_only` DNS + 目的 `::/0` 快速 `reject`（防止 VPS IPv6 路由故障导致 10s 卡死，设 `PPM_DOMAIN_RESOLVE_STRATEGY=prefer_ipv4` 可按需重新放行 IPv6）与 `default_domain_resolver`（纯中转路由跳过无意义 `sniff` 降低首包延迟）、`sing-box 1.14+` 共享 `certificate_providers`（`<1.14` 回退内联 `tls.acme`）、`selector`/`pool` 桥接与 HTTP/Pool 出口 `hijack-dns` + `udp:443 reject` 兼容规则。
 - **`app/engine.py` / `app/pool_router.py`**：唯一能 spawn/kill 子进程的模块。启动前必 `sing-box check`，启动后以 40ms 快速端口/控制口探测就绪。Windows 下通过 Win32 `CreateToolhelp32Snapshot` 零开销筛选 `sing-box.exe`/`pool-router.exe` PID 并对命令行做短时 TTL 缓存；复用环回 `httpx.AsyncClient` 连接；进程归属严格按命令行配置文件路径判定，禁止按二进制路径粗暴匹配。
@@ -45,7 +45,7 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - **`app/routes/auth.py`**：`admin_key`（`config/app.json` 或 `PPM_ADMIN_KEY`）为空即无鉴权；会话 8 小时 TTL，5 次失败锁定 60 秒。
 - **`app/relay.py` / `app/routes/relay.py`**：VPS 中转控制面与客户端导出（Reality/自签证书密钥生成且自签默认伪装 SNI `www.bing.com`、随机非常用高端口探测 `/api/relay/suggest-port`（受 `PPM_RELAY_PORT_RANGE` 约束，默认 `20000-59999`）、UFW 放行命令生成、敏感凭据脱敏、Clash API 热切换、单引擎并发批量出口验真 `POST /api/relay/routes/check-batch`、删除路由/入口/节点后立即重载引擎并 `wait_for_ports_released` 等待 TCP/UDP 端口释放、批量 `inspect_tcp_ports`/`inspect_udp_ports` 检测与 `X-Forwarded-Proto` 识别、单节点完整 Clash Meta YAML（含 `keep-alive`、`cache-algorithm: arc`、VLESS `xudp`/禁 `smux`、TUIC/AnyTLS 会话保活）+ `clash://install-config` 扫码导出 `/api/relay/routes/{id}/export`，以及支持 `?routes=` 多节点子集与 `?rule_mode=` 的 Token 订阅 `/api/relay/subscribe/{token}`）。
 - **前端（`templates/index.html` + `static/`，无构建）**：统一 54px 单行顶栏 + 4 Tab（`test` / `assign` / `dashboard` / `monitor`，`import` 已并入 `test`，`assign` 包含一键 VPS 链式中转向导），支持 Vitals Bento 5 预设主题色盘（跟随系统 / 浅色 / 纸张 / 深色 / 终端）与 `prefers-reduced-motion`。默认采用 `GET /api/bootstrap` 单请求加载、非活动 Tab 懒渲染、Clash 风格紧凑节点卡片网格（支持网格/列表切换与 `content-visibility: auto`）、500ms 测速流式就地 DOM 补丁、单帧合并滑块及乐观状态切换。`app.js` 引用的 DOM id / `data-tab` / `/api/*` 路径由 `tests/test_frontend_contract.py` 锁定，改 UI 必先跑它。
-- **Go（`proxycheck-api/`）**：`proxycheck`（质量检测）与 `pool-router`（公网入口：普通/加权轮询、排空、拨号失败跳过，转发使用 128KB `sync.Pool` 缓冲、单后端零分配快路径与 `TCP_NODELAY`/KeepAlive 调优）。`Dockerfile` 用 `golang:1.22` 构建，`go.mod` 声明 `go 1.21`。
+- **Go（`proxycheck-api/` → 打包/安装后位于 `bin/`）**：`proxycheck`（质量检测）与 `pool-router`（公网入口：普通/加权/固定时间窗轮询、排空、拨号失败跳过，转发使用 128KB `sync.Pool` 缓冲、单后端零分配快路径与 `TCP_NODELAY`/KeepAlive 调优）。运行时优先查找 `bin/`，兼容回退到 `proxycheck-api/`；低内存档位（`low`/`ultra_low`）启动 `sing-box` 与 `pool-router` 时自动注入 `GOMEMLIMIT` 与 `GOGC`。`Dockerfile` 用 `golang:1.22` 构建，`go.mod` 声明 `go 1.21`；`scripts/package-release.py` 支持跨平台静态编译非 Docker 发布版。
 - **`proxy-port-api/`**：独立 Node TS 辅助，仅 `scan` 脚本，非运行时依赖，不要把它的依赖并入 Python 运行时。
 
 依赖方向只允许：`Web → API →（parser/generator/engine/tester/traffic/store）→ 二进制/文件`。禁止反向：前端直读 `config/`、generator 启动进程、tester 写正式配置。
@@ -75,13 +75,12 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 - GeoIP 五源：`geojs → ipwho → freeipapi → ipinfo → ip-api`，失败项 1 小时后重试。
 - IP 深度体检（`app/iprecon/`）：免 Key 直连源（ip-api / ipwho.is / ipinfo / rdap / ripestat / ipok / tor-exitlist / dnsbl 等）与可选 `.env` 免费 Key 源（proxycheck / ipapi.is / ipregistry / abuseipdb / scamalytics / ip2location / Cloudflare Radar）。
 - 出口/验证目标：`ipv4.webshare.io` / `api.ipify.org` / `google/gstatic generate_204` / `cloudflare trace`，均可被自定义 URL 替代（单 URL 模式不混入默认目标）。
-- 部署：`Dockerfile`（`python:3.12-slim` + Go 构建 + sing-box 下载）与 `docker-compose.yml`（控制台 `127.0.0.1:9100`，代理段 `8001-8300` 按需公开，反代示例见 `docs/operation.md`）。
+- **部署与低配档位**：`Dockerfile`（`python:3.12-slim` + Go 构建 + sing-box 下载）与 `docker-compose.yml`（控制台 `127.0.0.1:9100`，反代示例见 `docs/operation.md`）；非 Docker 部署支持 Windows 独立版/便携版（含任务计划程序自启）与 Linux 预构建绿色包（`scripts/package-release.py` + `scripts/install-linux.sh --systemd --profile auto` + `.github/workflows/release.yml`）；`app/settings.py` 区分只读资源 `BUNDLE_DIR` 与可写数据 `ROOT_DIR`/`PPM_DATA_DIR`，提供 `normal`/`low`/`ultra_low` 三档性能配置（`ultra_low` 下自动收紧并发、10s 采样、跳过 Tor 启动预热并向 Go 子进程注入 `GOMEMLIMIT=96MiB` / `GOGC=50`）。
 
 ## 6. 技术债务与已知取舍
 
-- 2026-09-05 实测 1 项失败：`test_engine_start_stop_is_one_accessible_switch`（JS 已演进为 `needsRecovery || !running`，测试字符串未同步）。功能契约（单开关/`role=switch`）仍成立，判为测试过时而非功能回归，修测试不断言 exact 字符串即可（但本次只整理文档，不改代码）。
 - 代理端口无认证的开放代理：`mixed` inbound 无 `users`，`0.0.0.0` 监听时必须靠防火墙/安全组/IP 白名单限制，禁止直接裸露公网。
-- 本地 `config/app.json` 当前无 `admin_key` 且 `host=127.0.0.1`：本机安全，任何向局域网/公网暴露控制台的行为必须先设强 `admin_key`（或 `PPM_ADMIN_KEY`）。
-- 任何映射/池变更全量重启：实现简单但掐断所有活动连接，与“稳定出口”目标冲突，热加载待评估。
+- 本地 `config/app.json` 默认无 `admin_key` 且 `host=127.0.0.1`：本机安全，任何向局域网/公网暴露控制台的行为必须先设强 `admin_key`（或 `PPM_ADMIN_KEY` / `--generate-admin-key`）。
+- 任何映射/池变更全量重启：实现简单但会短暂中断活动连接（前端节点池保存已增加代理断连自动重连确认与服务端失败原子回滚）；`selector` 链式中转出口已支持经 Clash API 零重启热切换。
 - sing-box 严格 JSON 解码：未知字段即整份配置失败。历史教训（Reality `spider_x`、TUIC `heartbeat` 裸数字）已在解析层清洗，新增协议字段必须先过 `sing-box check` 实测。
 - 端口可用性检测有 TOCTOU（检测→关闭→启动窗口），启动前等待 + 明确报错为当前缓解，非根治。

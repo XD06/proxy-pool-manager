@@ -1,0 +1,13 @@
+{
+  "host": "127.0.0.1",
+  "port": 9100,
+  "proxy_listen_host": "0.0.0.0",
+  "proxy_public_host": "your-vps-domain-or-ip",
+  "clash_api_addr": "127.0.0.1:9090",
+  "pool_router_control_addr": "127.0.0.1:9091",
+  "domain_resolve_strategy": "ipv4_only",
+  "performance_profile": "ultra_low",
+  "go_memlimit": "96MiB",
+  "go_gc": 50,
+  "admin_key": "change-this-admin-key"
+}

@@ -9,7 +9,9 @@ import sys
 from pathlib import Path
 
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from .settings import BIN_DIR, ROOT_DIR
+
+PROJECT_ROOT = ROOT_DIR
 PROXYCHECK_DIR = PROJECT_ROOT / "proxycheck-api"
 
 
@@ -22,9 +24,14 @@ def proxycheck_binary_path() -> Path:
         raise FileNotFoundError(f"PROXYCHECK_BIN does not exist: {path}")
 
     if sys.platform.startswith("win"):
-        candidates = [PROXYCHECK_DIR / "proxycheck.exe", PROXYCHECK_DIR / "proxycheck"]
+        candidates = [
+            BIN_DIR / "proxycheck.exe",
+            PROXYCHECK_DIR / "proxycheck.exe",
+            BIN_DIR / "proxycheck",
+            PROXYCHECK_DIR / "proxycheck",
+        ]
     else:
-        candidates = [PROXYCHECK_DIR / "proxycheck"]
+        candidates = [BIN_DIR / "proxycheck", PROXYCHECK_DIR / "proxycheck"]
 
     for path in candidates:
         if path.exists():

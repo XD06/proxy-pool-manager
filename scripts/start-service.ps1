@@ -1,7 +1,8 @@
 param(
   [string]$HostName,
   [int]$Port = 0,
-  [string]$ProxyListenHost
+  [string]$ProxyListenHost,
+  [switch]$Open
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,6 +51,9 @@ try {
         Write-PpmPidFile -Root $Root -ProcessId $listeningPids[0]
       }
       Write-Output "Proxy Pool Manager is already listening on http://$ProbeHost`:$EffectivePort (pid $($listeningPids -join ', '))."
+      if ($Open) {
+        Start-Process "http://$ProbeHost`:$EffectivePort"
+      }
       return
     }
     $ownerDescs = foreach ($listenerPid in $listeningPids) {
@@ -69,10 +73,15 @@ try {
 
   Remove-PpmPidFile -Root $Root
 
-  $PythonExe = Resolve-PpmPython -Root $Root
+  $standaloneExe = Get-PpmStandaloneExePath -Root $Root
+  $useStandalone = Test-Path -LiteralPath $standaloneExe
+  $PythonExe = $null
   $MainPy = Join-Path $Root "main.py"
-  if (-not (Test-Path -LiteralPath $MainPy)) {
-    throw "main.py not found at $MainPy"
+  if (-not $useStandalone) {
+    $PythonExe = Resolve-PpmPython -Root $Root
+    if (-not (Test-Path -LiteralPath $MainPy)) {
+      throw "main.py not found at $MainPy"
+    }
   }
 
   $tmpDir = Join-Path $Root "tmp"
@@ -92,14 +101,23 @@ try {
     $env:PPM_PROXY_LISTEN_HOST = $EffectiveProxyListenHost
   }
 
-  $quotedMain = '"' + $MainPy + '"'
-  $proc = Start-Process -WindowStyle Hidden `
-    -WorkingDirectory $Root `
-    -FilePath $PythonExe `
-    -ArgumentList @($quotedMain) `
-    -RedirectStandardOutput $outLog `
-    -RedirectStandardError $errLog `
-    -PassThru
+  if ($useStandalone) {
+    $proc = Start-Process -WindowStyle Hidden `
+      -WorkingDirectory $Root `
+      -FilePath $standaloneExe `
+      -RedirectStandardOutput $outLog `
+      -RedirectStandardError $errLog `
+      -PassThru
+  } else {
+    $quotedMain = '"' + $MainPy + '"'
+    $proc = Start-Process -WindowStyle Hidden `
+      -WorkingDirectory $Root `
+      -FilePath $PythonExe `
+      -ArgumentList @($quotedMain) `
+      -RedirectStandardOutput $outLog `
+      -RedirectStandardError $errLog `
+      -PassThru
+  }
 
   Write-PpmPidFile -Root $Root -ProcessId $proc.Id
 
@@ -152,6 +170,9 @@ try {
     Write-Output "Local access URL: http://$ProbeHost`:$EffectivePort"
   }
   Write-Output "Proxy listen host: $EffectiveProxyListenHost"
+  if ($Open) {
+    Start-Process "http://$ProbeHost`:$EffectivePort"
+  }
   if ($readyProbe.AuthProtected) {
     Write-Output "Authentication enabled (admin_key set); /api/status requires login."
     Write-Output $readyProbe.Body

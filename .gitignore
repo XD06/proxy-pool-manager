@@ -9,6 +9,7 @@ tmp/
 config/*.json
 !config/app.example.json
 !config/app.docker.example.json
+!config/app.lowspec.example.json
 config/*.log
 config/*.db
 config/*.tmp
@@ -27,6 +28,11 @@ bin/*
 .env.*
 !.env.example
 config/*.env
+
+# Packaging outputs
+dist/
+build/
+*.spec
 
 # Local-only: never commit
 AGENTS.md

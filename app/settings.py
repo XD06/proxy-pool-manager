@@ -5,13 +5,33 @@ from pathlib import Path
 from typing import Any
 import json
 import os
+import sys
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+def _resolve_bundle_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_root_dir() -> Path:
+    override = os.environ.get("PPM_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+BUNDLE_DIR = _resolve_bundle_dir()
+ROOT_DIR = _resolve_root_dir()
 CONFIG_DIR = ROOT_DIR / "config"
 BIN_DIR = ROOT_DIR / "bin"
-TEMPLATES_DIR = ROOT_DIR / "templates"
-STATIC_DIR = ROOT_DIR / "static"
+TEMPLATES_DIR = BUNDLE_DIR / "templates"
+STATIC_DIR = BUNDLE_DIR / "static"
 
 STATE_PATH = CONFIG_DIR / "assignments.json"
 APP_CONFIG_PATH = CONFIG_DIR / "app.json"
@@ -93,7 +113,7 @@ DOMAIN_RESOLVE_STRATEGY = _setting(
     "PPM_DOMAIN_RESOLVE_STRATEGY",
     str(_APP_CONFIG.get("outbound_domain_strategy") or ""),
 )
-ASSET_VERSION = _setting(_APP_CONFIG, "asset_version", "PPM_ASSET_VERSION", "20260716-traffic-pools")
+ASSET_VERSION = _setting(_APP_CONFIG, "asset_version", "PPM_ASSET_VERSION", "20261228-monitor-pools-groups")
 DEFAULT_START_PORT = 8001
 TEST_START_PORT = 19001
 POOL_ROUTER_CONTROL_ADDR = _setting(_APP_CONFIG, "pool_router_control_addr", "PPM_POOL_ROUTER_CONTROL_ADDR", "127.0.0.1:9091")
@@ -132,6 +152,10 @@ class PerformanceSettings:
     state_save_debounce_ms: int
     job_retention_minutes: int
     max_jobs_per_type: int
+    traffic_sample_interval_seconds: int = 3
+    runtime_poll_interval_seconds: int = 5
+    go_memlimit: str = ""
+    go_gc: int = 0
 
 
 def current_relay_port_range() -> tuple[int, int]:
@@ -176,8 +200,29 @@ def current_ip_recon_settings() -> dict[str, Any]:
 
 def current_performance_settings() -> PerformanceSettings:
     config = _load_app_config()
-    profile = _setting(config, "performance_profile", "PPM_PERFORMANCE_PROFILE", "normal").lower()
+    raw_profile = _setting(config, "performance_profile", "PPM_PERFORMANCE_PROFILE", "normal").strip().lower()
+    if raw_profile in {"ultra_low", "ultralow", "micro", "tiny"}:
+        profile = "ultra_low"
+    elif raw_profile == "low":
+        profile = "low"
+    else:
+        profile = "normal"
+    ultra_low = profile == "ultra_low"
     low = profile == "low"
+    default_memlimit = "96MiB" if ultra_low else ("192MiB" if low else "")
+    go_memlimit = str(
+        os.environ.get("PPM_GO_MEMLIMIT")
+        or config.get("go_memlimit")
+        or default_memlimit
+    ).strip()
+    go_gc = _int_setting(
+        config,
+        "go_gc",
+        "PPM_GO_GC",
+        50 if ultra_low else (75 if low else 0),
+        minimum=0,
+        maximum=400,
+    )
     return PerformanceSettings(
         profile=profile,
         max_node_test_concurrency=_int_setting(
@@ -188,7 +233,7 @@ def current_performance_settings() -> PerformanceSettings:
             # nothing (shared SSL context), so throughput scales with slots:
             # dead nodes hold a slot for the full timeout and dominate large
             # batches unless plenty of probes run at once.
-            16 if low else 64,
+            6 if ultra_low else (16 if low else 64),
             minimum=1,
             maximum=256,
         ),
@@ -196,7 +241,7 @@ def current_performance_settings() -> PerformanceSettings:
             config,
             "node_test_batch_size",
             "PPM_NODE_TEST_BATCH_SIZE",
-            50 if low else 100,
+            20 if ultra_low else (50 if low else 100),
             minimum=1,
             maximum=1000,
         ),
@@ -206,7 +251,7 @@ def current_performance_settings() -> PerformanceSettings:
             "PPM_MAX_PORT_TEST_CONCURRENCY",
             # Assigned-port validation goes through the already-running
             # engine; 8 slots made 170 mapped nodes take 5+ minutes.
-            8 if low else 32,
+            4 if ultra_low else (8 if low else 32),
             minimum=1,
             maximum=128,
         ),
@@ -214,7 +259,7 @@ def current_performance_settings() -> PerformanceSettings:
             config,
             "max_proxycheck_concurrency",
             "PPM_MAX_PROXYCHECK_CONCURRENCY",
-            2 if low else 10,
+            1 if ultra_low else (2 if low else 10),
             minimum=1,
             maximum=32,
         ),
@@ -222,7 +267,7 @@ def current_performance_settings() -> PerformanceSettings:
             config,
             "max_geoip_concurrency",
             "PPM_MAX_GEOIP_CONCURRENCY",
-            2 if low else 4,
+            1 if ultra_low else (2 if low else 4),
             minimum=1,
             maximum=32,
         ),
@@ -230,7 +275,7 @@ def current_performance_settings() -> PerformanceSettings:
             config,
             "state_save_debounce_ms",
             "PPM_STATE_SAVE_DEBOUNCE_MS",
-            1000 if low else 500,
+            2000 if ultra_low else (1000 if low else 500),
             minimum=0,
             maximum=60_000,
         ),
@@ -238,7 +283,7 @@ def current_performance_settings() -> PerformanceSettings:
             config,
             "job_retention_minutes",
             "PPM_JOB_RETENTION_MINUTES",
-            60,
+            20 if ultra_low else 60,
             minimum=1,
             maximum=10_080,
         ),
@@ -246,8 +291,39 @@ def current_performance_settings() -> PerformanceSettings:
             config,
             "max_jobs_per_type",
             "PPM_MAX_JOBS_PER_TYPE",
-            20,
+            8 if ultra_low else 20,
             minimum=1,
             maximum=1000,
         ),
+        traffic_sample_interval_seconds=_int_setting(
+            config,
+            "traffic_sample_interval_seconds",
+            "PPM_TRAFFIC_SAMPLE_INTERVAL",
+            10 if ultra_low else (5 if low else 3),
+            minimum=1,
+            maximum=300,
+        ),
+        runtime_poll_interval_seconds=_int_setting(
+            config,
+            "runtime_poll_interval_seconds",
+            "PPM_RUNTIME_POLL_INTERVAL",
+            10 if ultra_low else 5,
+            minimum=2,
+            maximum=300,
+        ),
+        go_memlimit=go_memlimit,
+        go_gc=go_gc,
     )
+
+
+def go_subprocess_env() -> dict[str, str] | None:
+    """Return environment dict with Go runtime memory limits when configured, else None."""
+    perf = current_performance_settings()
+    if not perf.go_memlimit and not perf.go_gc:
+        return None
+    env = os.environ.copy()
+    if perf.go_memlimit and not env.get("GOMEMLIMIT"):
+        env["GOMEMLIMIT"] = perf.go_memlimit
+    if perf.go_gc > 0 and not env.get("GOGC"):
+        env["GOGC"] = str(perf.go_gc)
+    return env

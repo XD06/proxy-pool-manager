@@ -16,7 +16,7 @@ import httpx
 
 from .engine import _windows_pids_by_name, _windows_process_details
 from .httpclient import shared_ssl_context
-from .settings import ROOT_DIR, current_pool_router_control_addr
+from .settings import BIN_DIR, ROOT_DIR, current_pool_router_control_addr, go_subprocess_env
 
 
 class PoolRouterError(RuntimeError):
@@ -57,6 +57,9 @@ class PoolRouterManager:
         if configured:
             return Path(configured)
         suffix = ".exe" if platform.system().lower() == "windows" else ""
+        in_bin = BIN_DIR / f"pool-router{suffix}"
+        if in_bin.exists():
+            return in_bin
         return ROOT_DIR / "proxycheck-api" / f"pool-router{suffix}"
 
     def available(self) -> bool:
@@ -163,6 +166,7 @@ class PoolRouterManager:
                 [str(binary), "-config", str(path)],
                 stdout=subprocess.DEVNULL,
                 stderr=stderr_file,
+                env=go_subprocess_env(),
                 creationflags=flags,
             )
         except OSError as exc:

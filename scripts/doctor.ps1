@@ -1,6 +1,8 @@
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+. (Join-Path $PSScriptRoot "_common.ps1")
 
-$Root = Resolve-Path (Join-Path $PSScriptRoot "..")
+$Root = Get-PpmRoot
 Set-Location $Root
 
 $Ok = 0
@@ -22,57 +24,50 @@ function Fail($Message) {
   Write-Output "[FAIL] $Message"
 }
 
-function Read-AppConfig($Key, $Default) {
-  $Path = "config\app.json"
-  if (-not (Test-Path $Path)) {
-    return $Default
-  }
-  try {
-    $Data = Get-Content $Path -Raw -Encoding UTF8 | ConvertFrom-Json
-    $Value = $Data.$Key
-    if ($null -eq $Value -or "$Value" -eq "") {
-      return $Default
-    }
-    return $Value
-  } catch {
-    return $Default
-  }
-}
-
-Write-Output "=== Proxy Pool Manager doctor ==="
+Write-Output "=== Proxy Pool Manager doctor (Windows) ==="
 Write-Output "root: $Root"
 
-if (Get-Command python -ErrorAction SilentlyContinue) {
-  Pass "python: $((Get-Command python).Source)"
+$standaloneExe = Get-PpmStandaloneExePath -Root $Root
+if (Test-Path -LiteralPath $standaloneExe) {
+  Pass "standalone runtime: $standaloneExe"
 } else {
-  Fail "python not found"
+  try {
+    $resolvedPy = Resolve-PpmPython -Root $Root
+    Pass "python runtime: $resolvedPy"
+  } catch {
+    Fail $_.Exception.Message
+  }
+  if (Test-Path -LiteralPath ".venv\Scripts\python.exe") {
+    Pass "venv python: .venv\Scripts\python.exe"
+  } else {
+    Warn "venv python not found; run .\scripts\install-windows.ps1"
+  }
+  if (Test-Path -LiteralPath "requirements.txt") {
+    Pass "requirements.txt exists"
+  } else {
+    Fail "requirements.txt missing"
+  }
 }
 
-if (Test-Path ".venv\Scripts\python.exe") {
-  Pass "venv python: .venv\Scripts\python.exe"
-} else {
-  Warn "venv python not found; run scripts\install-windows.ps1"
-}
-
-if (Test-Path "requirements.txt") {
-  Pass "requirements.txt exists"
-} else {
-  Fail "requirements.txt missing"
-}
-
-if (Test-Path "config\app.json") {
+if (Test-Path -LiteralPath "config\app.json") {
   Pass "config\app.json exists"
 } else {
-  Warn "config\app.json missing; run scripts\install-windows.ps1"
+  Warn "config\app.json missing; run .\scripts\install-windows.ps1"
 }
 
-$Port = Read-AppConfig "port" 9000
-$HostValue = Read-AppConfig "host" "127.0.0.1"
-$ProxyListenHost = Read-AppConfig "proxy_listen_host" "127.0.0.1"
-$ClashApiAddr = Read-AppConfig "clash_api_addr" "127.0.0.1:9090"
-Write-Output "config: host=$HostValue port=$Port proxy_listen_host=$ProxyListenHost clash_api_addr=$ClashApiAddr"
+$cfg = Read-PpmAppConfig -Root $Root
+$settings = Resolve-PpmEffectiveSettings -Root $Root
+$Port = [int]$settings.Port
+$HostValue = $settings.Host
+$ProbeHost = $settings.ProbeHost
+$ProxyListenHost = $settings.ProxyListenHost
+$ClashApiAddr = [string](Get-PpmConfigProp -Config $cfg -Name "clash_api_addr")
+if (-not $ClashApiAddr) { $ClashApiAddr = "127.0.0.1:9090" }
+$ProfileVal = [string](Get-PpmConfigProp -Config $cfg -Name "performance_profile")
+if (-not $ProfileVal) { $ProfileVal = "normal" }
+Write-Output "config: host=$HostValue port=$Port proxy_listen_host=$ProxyListenHost clash_api_addr=$ClashApiAddr profile=$ProfileVal"
 
-if (Test-Path "bin\sing-box.exe") {
+if (Test-Path -LiteralPath "bin\sing-box.exe") {
   Pass "sing-box executable: bin\sing-box.exe"
   try {
     & "bin\sing-box.exe" version | Select-Object -First 1
@@ -83,51 +78,67 @@ if (Test-Path "bin\sing-box.exe") {
   Warn "bin\sing-box.exe missing"
 }
 
-if (Test-Path "proxycheck-api\proxycheck.exe") {
-  Pass "proxycheck executable: proxycheck-api\proxycheck.exe"
+$routerBin = Find-PpmProjectBinary -Root $Root -FileName "pool-router.exe"
+if ($routerBin) {
+  Pass "pool-router executable: $routerBin"
 } else {
-  Warn "proxycheck.exe missing; run go build -o proxycheck.exe .\cmd\proxycheck inside proxycheck-api"
+  Warn "pool-router.exe missing (node pools & local port telemetry unavailable)"
 }
 
-if (Test-Path "tmp\server.pid") {
-  $PidText = (Get-Content "tmp\server.pid" -Raw).Trim()
-  if ($PidText -and (Get-Process -Id ([int]$PidText) -ErrorAction SilentlyContinue)) {
-    Pass "web pid file running: $PidText"
+$proxyCheckBin = Find-PpmProjectBinary -Root $Root -FileName "proxycheck.exe"
+if ($proxyCheckBin) {
+  Pass "proxycheck executable: $proxyCheckBin"
+} else {
+  Warn "proxycheck.exe missing (AI connectivity check unavailable)"
+}
+
+$pidFromFile = Read-PpmPidFile -Root $Root
+if ($pidFromFile) {
+  if (Get-Process -Id $pidFromFile -ErrorAction SilentlyContinue) {
+    Pass "web pid file running: $pidFromFile"
   } else {
-    Warn "tmp\server.pid exists but process is not running"
+    Warn "tmp\server.pid ($pidFromFile) exists but process is not running"
   }
 } else {
   Warn "web service not running by tmp\server.pid"
 }
 
-try {
-  $Status = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/status" -TimeoutSec 5
-  Pass "web API reachable: http://127.0.0.1:$Port/api/status"
-  $Expected = @($Status.expected_ports)
-  $Listening = @($Status.listening_ports)
-  $Missing = $Expected | Where-Object { $Listening -notcontains $_ }
-  Write-Output "status: running=$($Status.running) ready=$($Status.ready) listening=$($Listening.Count)/$($Expected.Count)"
-  if ($Missing.Count -gt 0) {
-    Write-Output "missing ports: $(([array]$Missing | Select-Object -First 20) -join ',')"
-  }
-} catch {
-  Warn "web API not reachable on 127.0.0.1:$Port"
-}
-
-$ConfigPath = (Resolve-Path "config\sing-box.json" -ErrorAction SilentlyContinue)
-if ($ConfigPath) {
-  $SingBoxProcess = Get-CimInstance Win32_Process -Filter "name = 'sing-box.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like "*$($ConfigPath.Path)*" }
-  if ($SingBoxProcess) {
-    Pass "project sing-box process found"
+$probe = Probe-PpmWebService -ProbeHost $ProbeHost -Port $Port -TimeoutSec 5
+if ($probe.Ready) {
+  if ($probe.AuthProtected) {
+    Pass "web API reachable (authentication enabled): http://$ProbeHost`:$Port"
   } else {
-    Warn "project sing-box process not found"
+    Pass "web API reachable: http://$ProbeHost`:$Port/api/status"
+    try {
+      $Status = $probe.Body | ConvertFrom-Json
+      $Expected = @($Status.expected_ports)
+      $Listening = @($Status.listening_ports)
+      $Missing = $Expected | Where-Object { $Listening -notcontains $_ }
+      Write-Output "status: running=$($Status.running) ready=$($Status.ready) listening=$($Listening.Count)/$($Expected.Count)"
+      if ($Missing.Count -gt 0) {
+        Write-Output "missing ports: $(([array]$Missing | Select-Object -First 20) -join ',')"
+      }
+    } catch {}
   }
 } else {
-  Warn "config\sing-box.json missing"
+  Warn "web API not reachable on http://$ProbeHost`:$Port"
+}
+
+$rootNorm = (Normalize-PpmPath $Root).TrimEnd('\')
+$singBoxProcs = Get-PpmManagedProcesses -ImageName "sing-box.exe" -ConfigSubstring "$rootNorm\config\sing-box.json"
+if ($singBoxProcs.Count -gt 0) {
+  Pass "project sing-box process running (pid $(($singBoxProcs | ForEach-Object { $_.ProcessId }) -join ', '))"
+} else {
+  Warn "project sing-box process not running"
+}
+
+$routerProcs = Get-PpmManagedProcesses -ImageName "pool-router.exe" -ConfigSubstring "$rootNorm\config\pool-router.json"
+if ($routerProcs.Count -gt 0) {
+  Pass "project pool-router process running (pid $(($routerProcs | ForEach-Object { $_.ProcessId }) -join ', '))"
 }
 
 Write-Output "=== Summary: ok=$Ok warn=$Warn fail=$Fail ==="
+Wait-PpmIfExplorerDoubleClick
 if ($Fail -gt 0) {
   exit 1
 }

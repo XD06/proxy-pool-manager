@@ -2,12 +2,12 @@
 
 ![Python](https://img.shields.io/badge/Python-3.12+-blue?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)
-![sing-box](https://img.shields.io/badge/sing-box-1.13+-orange?logo=singbox&logoColor=white)
+![sing-box](https://img.shields.io/badge/sing-box-1.14.8-orange?logo=singbox&logoColor=white)
+![Go](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Docker-lightgrey)
-![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Low--Spec%20VPS%20%7C%20Docker-lightgrey)
 
-> 本地代理端口管理工具 · 导入订阅/测速去重/端口固定映射/sing-box 引擎/AI 连通性检测
+> 多节点固定绑定本地端口 & VPS 链式中转管理台 · 订阅同步 / 并发测速 / IP 深度体检 / 分组与节点池 / 实时监控 / 非 Docker 跨平台绿色打包
 
 ## 界面预览
 
@@ -23,87 +23,115 @@
 
 ![引擎状态、连通性检测与端口验证界面](assets/运行.png)
 
-本项目是一个本地代理端口管理工具。它把多个代理节点固定绑定到不同本地 SOCKS5 端口，让不同账户可以稳定使用不同出口 IP。
+## 核心特性
 
-## 特性
+- **双模式代理引擎（Python 永不在数据路径上）**：正式转发流量只经过 Go 编写的 `pool-router` 与 `sing-box 1.14.x`，Python 仅负责管理台、解析、探测与统计聚合。
+- **VPS 链式中转与多客户端导出**：一键搭建 `VLESS Reality` / `Hysteria2` / `TUIC` / `AnyTLS` / `Shadowsocks-2022` / `VMess` / `Trojan` 接入入口，支持 VPS 直连、单节点链式出口、热切换组（Clash API 零重启切出口）与节点池轮换；一键导出分享链接、二维码及兼容 **FlClash / Mihomo 1.19+** 的完整 Clash Meta YAML（含 `cn_direct` / `global_proxy` / `strict_global` 三模式分流）与 sing-box 配置。
+- **多协议导入、自定义命名与完整分组管理**：支持 VLESS / VMess / SS / Trojan / Hysteria2 / TUIC / AnyTLS / Clash YAML / Base64 订阅及多格式家宽 HTTP/SOCKS5 代理；支持节点自定义备注名（订阅刷新自动保留）、订阅三模式智能同步（自动清理失效节点并迁移已绑定引用）、分组重命名（同步订阅源名称）、手动增删分组成员，以及导入代理/订阅时直接指定目标分组。
+- **IP 深度体检与原生/广播识别**：内置多源风控与纯净度检测（结合 5 大 RIR/NIR/ASN/持有人交叉判别原生与广播 IP），支持单节点深检与一键批量检 IP 并按「低风险 / 家宽 / 原生」优先排序。
+- **固定端口映射与节点池轮询**：本地端口 `mixed` inbound 同时支持 HTTP + SOCKS5；节点池支持普通/加权轮询、固定时间窗出口、排空、一键推荐空闲端口、冲突精确诊断与重载失败原子回滚。
+- **精准监控总览**：兼容 `sing-box 1.14` Clash API 多用户入站归属，跳过全零空桶，提供自适应时间窗平滑趋势曲线、实时活跃连接数与速率、占比环形图及中文化运行动态。
+- **极低配置 VPS & Windows 非 Docker 原生运行**：内置 `ultra_low` 低内存档位（`GOMEMLIMIT=96MiB`、`GOGC=50`、降低后台采样频率），提供跨平台绿色打包脚本与 GitHub Actions 自动构建，无需 Docker、无需在 VPS 上装 Go 编译器即可秒级部署。
 
-- **高密度 Vitals Bento 5 主题控制台**：统一 54px 单行毛玻璃顶栏与顶部色盘切换（支持 **跟随系统 / 浅色 / 纸张 / 深色 / 终端** 5 套预设主题）；默认多列 Clash 风格紧凑节点卡片网格（可一键切换列表视图）+ 单节点快测 + 扁平工作集侧栏 + 横排订阅来源
-- **4 Tab 控制台**：节点（导入+测速+分组）/ 中转与端口（本地端口映射 + VPS 链式中转一键向导）/ 运行（引擎+验真+节点池）/ 监控（流量+事件），统一微动效并尊重 `prefers-reduced-motion`
-- **极致全栈响应**：`GET /api/bootstrap` 单请求聚合加载、`GZip` 与静态资源 `?v=` 长缓存、懒渲染按需刷新、测速就地增量 DOM 补丁、Win32 快照零衍生进程查存及 `sing-box`/`pool-router` 并发启停与毫秒级端口轮询
-- **多协议导入**：VLESS / VMess / Shadowsocks / Trojan / Hysteria2 / TUIC / AnyTLS / Clash YAML / Base64 订阅
-- **测速去重**：临时启动 sing-box 验证延迟和出口 IP，同 IP 自动保留最快节点
-- **端口固定映射**：一端口一节点，sing-box `mixed` inbound 同时支持 HTTP + SOCKS5
-- **GeoIP 多源回退**：geojs → ipwho → freeipapi → ipinfo → ip-api，失败 1h 自动重试
-- **AI 连通性检测**：通过代理端口测试 GPT / Claude / Gemini 可达性
-- **sing-box 更新管理**：自动识别运行平台与 CPU 架构，控制台检测更新、下载替换及一键回退
-- **可视化管理**：可用率圆环、协议分色 chip、延迟进度条、地区 flag chip
-- **流量监控**：按公开端口、节点池、节点统计上下行流量、实时连接、历史趋势和安全运行事件
-- **节点池轮询**：HTTP/SOCKS5 TCP 连接级普通/加权轮询、手动前进、成员排空和拨号失败跳过
+## 部署方式选择
 
-## 核心原则
+| 部署方式 | 适用场景 | 目标机器依赖 | 预估内存占用 | 推荐命令 |
+|----------|----------|--------------|--------------|----------|
+| **Windows 独立免安装版** (`*-windows-amd64-standalone.zip`) | Windows 个人电脑 / 办公机 | **零依赖**（免 Python/Go/Docker） | ~70–110 MB | 解压后双击 `start.bat` |
+| **Windows 源码 / 便携版** (`*-windows-amd64-portable.zip`) | Windows 日常使用 / 二次开发 | Python 3.12+（二进制已内置） | ~70–110 MB | 双击 `scripts\install-windows.bat` → `start-service.bat` |
+| **Linux 极低配 VPS 非 Docker 版** (`*-linux-amd64/arm64-portable.tar.gz`) | **256MB–512MB RAM / 1 vCPU VPS** | 仅 Python 3.12+（免 Docker / 免 Go） | **~55–85 MB** | `sudo bash install.sh --systemd --start --profile auto --generate-admin-key` |
+| **Linux 零依赖独立版** (`*-linux-amd64-standalone.tar.gz`) | 无 Python 环境的精简 Linux 服务器 | **零依赖**（免 Python/Go/Docker） | ~65–95 MB | `sudo bash install.sh --systemd --start --profile auto --generate-admin-key` |
+| **Docker Compose** | 1GB+ RAM VPS / 容器化运维 | Docker + Compose | ~180–280 MB（含 Docker 开销） | `docker compose up -d --build` |
 
-- 每个本地端口固定对应一个节点。
-- 正式代理流量只经过 Go edge router 和 sing-box。
-- Python 只负责导入、解析、生成配置、启动进程、统计聚合和 Web 管理。
-- 状态和映射持久化到 `config/assignments.json`。
+> 完整部署、反向代理、防火墙、Windows 开机自启与故障排障步骤请见 [docs/operation.md](docs/operation.md)。
 
-## 功能清单
+---
 
-| 功能 | 状态 |
-|------|------|
-| FastAPI 管理服务 | ✅ |
-| 纯 HTML/CSS/JS Web UI（4 Tab：监控/节点/分配/运行） | ✅ |
-| 节点导入（VLESS/VMess/Shadowsocks/Trojan/Hysteria2/TUIC/AnyTLS/Clash/Base64） | ✅ |
-| 端口映射保存 | ✅ |
-| sing-box 配置生成 + 自动下载 + check 校验 | ✅ |
-| 出口 IP 查询 | ✅ |
-| GeoIP 多源回退（geojs/ipwho/freeipapi/ipinfo/ip-api） | ✅ |
-| 节点测速 + 同 IP 去重 | ✅ |
-| 运行后端口验证 | ✅ |
-| AI 连通性检测（GPT/Claude/Gemini） | ✅ |
-| HTTP + SOCKS5 混合代理端口 | ✅ |
-| 单元测试 + API smoke + 前端契约测试（已修复前端引擎开关契约测试；当前共 186 项测试） | ✅ |
-| 流量统计 / 节点池轮询（HTTP + SOCKS5 TCP） | ✅ |
-| SSR / 多订阅合并 / TUN 模式 / 节点池 UDP | ❌ |
+## 快速开始
 
-## 快速安装
+### 1. Windows 运行与部署（非 Docker）
 
-Windows：
+#### 方式 A：下载绿色独立版（最简单，零环境依赖）
+
+从 GitHub Releases 下载 `proxy-pool-manager-*-windows-amd64-standalone.zip` 解压到任意目录（例如 `D:\ProxyPoolManager`）：
+
+- 双击 **`start.bat`**：后台启动并自动打开浏览器 `http://127.0.0.1:9000`
+- 双击 **`status.bat`**：查看 Web 与 `sing-box` / `pool-router` 运行状态
+- 双击 **`stop.bat`**：一键停止 Web 与代理引擎
+- 双击 **`doctor.bat`**：环境与端口自检
+
+#### 方式 B：源码 / 便携版安装
 
 ```powershell
+# 一键安装 .venv、下载 sing-box、编译 pool-router.exe 与 proxycheck.exe、生成 config/app.json
 powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
-.\scripts\start-service.ps1
+
+# 启动并自动打开控制台（也可直接双击 .\scripts\start-service.bat）
+.\scripts\start-service.ps1 -Open
 ```
 
-如果已经手动下载了 sing-box Windows 压缩包：
+已有本地 `sing-box` 压缩包（适合离线/慢网环境）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZip "C:\Users\dsk\Downloads\sing-box-1.14.8-windows-amd64.zip"
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SingBoxZip "C:\Downloads\sing-box-1.14.8-windows-amd64.zip"
 ```
 
-Linux：
+设置 **Windows 开机自启**（基于任务计划程序，默认当前用户登录静默启动，无需管理员权限）：
+
+```powershell
+.\scripts\install-windows-task.ps1            # 注册开机自启
+.\scripts\uninstall-windows-task.ps1          # 取消开机自启
+.\scripts\update-windows.ps1                  # 一键拉取更新并重启
+```
+
+---
+
+### 2. 极低配置 Linux VPS 部署（非 Docker，256MB–512MB RAM）
+
+无需安装 Docker，也无需在 VPS 上安装 600MB 的 Go 编译器——直接上传预构建的绿色包（或从 GitHub Releases 下载）：
 
 ```bash
+# 1. 解压绿色包（amd64 或 arm64）
+mkdir -p /opt/proxy-pool-manager
+tar -xzf proxy-pool-manager-*-linux-amd64-portable.tar.gz -C /opt/proxy-pool-manager --strip-components=1
+cd /opt/proxy-pool-manager
+
+# 2. 一键安装 systemd 服务（自动识别低内存启用 ultra_low + GOMEMLIMIT=96MiB + LimitNOFILE=65535 + 随机强密钥）
+sudo bash install.sh --systemd --start --profile auto --generate-admin-key
+```
+
+如果是源码 clone 安装：
+
+```bash
+git clone https://github.com/XD06/proxy-pool-manager.git /opt/proxy-pool-manager
+cd /opt/proxy-pool-manager
 chmod +x scripts/*.sh
-sudo bash scripts/install-linux.sh --systemd --start
+sudo bash scripts/install-linux.sh --systemd --start --profile auto --generate-admin-key
 ```
 
-安装脚本会创建 `.venv`、安装 Python 依赖、下载对应平台的 sing-box 核心，构建 `proxycheck-api/pool-router`，生成默认 `config/app.json`，并注册 `proxy-pool-manager` systemd 服务为开机自启。节点池与按端口流量统计依赖 Go；Docker 镜像会自动构建该二进制。
-
-后续更新：
+常用运维命令：
 
 ```bash
-bash scripts/update-linux.sh
+sudo systemctl status proxy-pool-manager      # 服务状态
+sudo systemctl restart proxy-pool-manager     # 重启服务
+journalctl -u proxy-pool-manager -f           # 实时日志
+bash scripts/doctor.sh                        # 内存 / Swap / ulimit / 进程自检
+bash scripts/update-linux.sh                  # 拉取最新代码并重启
 ```
 
-这会执行 `git pull --ff-only`、同步 Python 依赖，并重启 systemd 服务。没有 systemd 的环境仍可手动运行：
+没有 `systemd`（如 OpenVZ / LXC 极简容器）时可直接运行：
 
 ```bash
-./scripts/install-linux.sh
 ./scripts/start-service.sh
+./scripts/status-service.sh
+./scripts/stop-service.sh
 ```
 
-Docker / VPS：
+> 默认控制台监听 `127.0.0.1:9100`，强烈建议配合 Nginx / Caddy 反代 HTTPS 访问；如果指定 `--host 0.0.0.0` 直接公网访问，务必使用 `--generate-admin-key` 或 `--admin-key` 设置强管理密钥。
+
+---
+
+### 3. Docker 部署（1GB+ RAM VPS）
 
 ```bash
 cp config/app.docker.example.json config/app.json
@@ -111,227 +139,139 @@ sed -i 's/change-this-admin-key/你的强管理密钥/' config/app.json
 docker compose up -d --build
 ```
 
-默认 compose 只把控制台绑定到宿主机 `127.0.0.1:9100`，适合在 VPS 上用 Nginx/Caddy 反代 HTTPS。代理端口需要给外部用户使用时，再在 `docker-compose.yml` 里打开对应端口范围（默认 `8001-8300`）。
+- 默认绑定宿主机 `127.0.0.1:9100`，交由 Nginx / Caddy 做 HTTPS 反代。
+- 如需使用 VPS 链式中转（含 Hysteria2 / TUIC UDP 端口），推荐在 `docker-compose.override.yml` 中启用 `network_mode: host` 并通过宿主机 UFW 放行对应端口（详见 [docs/operation.md](docs/operation.md)）。
+- 可选 IP 体检 API 密钥请放在同目录 `.env`（参考 `.env.example`，禁止提交到 Git）。
 
-如果你要把 `9100:9100` 直接暴露到公网，必须设置 `admin_key` 或环境变量 `PPM_ADMIN_KEY`，否则控制台没有登录保护。
-前端样式或登录页改动后，记得 `docker compose up -d --build`，并确认页面底部资源版本号已经更新。
+---
 
-如果 Linux 服务器没有安装 Go，本地 proxycheck 检测会不可用。安装 Go 后执行：
+## 非 Docker 跨平台打包与发布
 
-```bash
-cd proxycheck-api
-go build -o proxycheck ./cmd/proxycheck
-```
-
-环境自检：
-
-```bash
-./scripts/doctor.sh
-```
-
-Windows：
+项目内置零外部依赖的打包脚本 [scripts/package-release.py](scripts/package-release.py) 与自动化工作流 [.github/workflows/release.yml](.github/workflows/release.yml)：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\doctor.ps1
+# 在任意装有 Go 的机器上一次跨平台打出 Windows + Linux amd64 + Linux arm64 全部便携包
+python scripts/package-release.py --target all --mode portable
+
+# 复用本机 bin/sing-box.exe 加速打包
+python scripts/package-release.py --target windows-amd64 --mode portable --use-local-sing-box
+
+# 打包当前平台的零 Python 独立版（需先 pip install pyinstaller）
+python scripts/package-release.py --mode standalone
 ```
 
-手动安装依赖也可以：
+产物输出至 `dist/` 并自动生成 `SHA256SUMS.txt`：
+- 所有 Go 二进制（`pool-router`、`proxycheck`）均采用 `CGO_ENABLED=0 -trimpath -ldflags="-s -w"` 静态编译并去除符号表，放于 `bin/`。
+- Linux `.tar.gz` 即使在 Windows 上打包也会自动强制 `.sh` 为 LF 换行并写入 `0755` 可执行权限。
+- 严格过滤 `.env`、`config/app.json`、`config/assignments.json`、`*.db`、`AGENTS.md` 等敏感与运行态文件。
+- 推送 `v*` 标签（如 `git tag v1.5.0 && git push origin v1.5.0`）或在 GitHub Actions 手动触发，即可自动构建 Windows / Linux 独立版与便携版并发布到 GitHub Releases。
+
+---
+
+## 性能档位说明（面向极低配 VPS）
+
+通过 `config/app.json` 中的 `"performance_profile"` 或环境变量 `PPM_PERFORMANCE_PROFILE` 切换：
+
+| 参数 | `normal`（默认） | `low`（1GB RAM） | `ultra_low`（256–512MB RAM） |
+|------|------------------|------------------|------------------------------|
+| 节点测速并发 / 批大小 | 64 / 100 | 16 / 50 | **6 / 20** |
+| 端口验证并发 | 32 | 8 | **4** |
+| proxycheck / GeoIP 并发 | 10 / 4 | 2 / 2 | **1 / 1** |
+| 状态防抖落盘 | 500 ms | 1000 ms | **2000 ms** |
+| 流量采样 / 状态巡检周期 | 3 s / 5 s | 5 s / 5 s | **10 s / 10 s** |
+| 子进程 `GOMEMLIMIT` / `GOGC` | Go 默认 | `192MiB` / `75` | **`96MiB` / `50`** |
+| 启动 Tor 列表预热 | 开启 | 开启 | **关闭（按需加载）** |
+
+预置低配模板见 [config/app.lowspec.example.json](config/app.lowspec.example.json)。
+
+---
+
+## 常用配置与 CLI 参数
+
+- 配置优先级始终为：**环境变量 (`PPM_*`) > `config/app.json` > 代码默认值**。
+- `main.py` 自动加载根目录 `.env`（不覆盖已有环境变量），并支持参数：
 
 ```powershell
-python -m pip install -r requirements.txt
+python main.py --info                       # 查看解析后的路径、版本与性能档位
+python main.py --host 127.0.0.1 --port 9000 --open
 ```
 
-## 启动
-
-```powershell
-python main.py
-```
-
-然后打开：
-
-```text
-http://127.0.0.1:9000
-```
-
-Windows 使用脚本（支持直接双击 `.bat` 或在命令行运行）：
-
-```bat
-.\scripts\start-service.bat
-.\scripts\status-service.bat
-.\scripts\stop-service.bat
-```
-
-或使用 PowerShell 脚本：
-
-```powershell
-.\scripts\start-service.ps1
-.\scripts\status-service.ps1
-.\scripts\stop-service.ps1
-```
-
-Linux 使用脚本：
-
-```bash
-sudo systemctl start proxy-pool-manager
-sudo systemctl status proxy-pool-manager
-sudo systemctl stop proxy-pool-manager
-journalctl -u proxy-pool-manager -f
-```
-
-Web 端口和监听地址在这里改：
-
-```text
-config/app.json
-```
-
-详细运行、关闭、服务器部署说明见：
-
-```text
-docs/operation.md
-```
-
-## sing-box 路径
-
-按以下顺序寻找：环境变量 `SING_BOX_PATH` → `bin/sing-box.exe` → 系统 PATH → 自动从 [SagerNet/sing-box](https://github.com/SagerNet/sing-box/releases) 下载。
-
-> 已安装 v2rayN 可直接复用其 sing-box：
-> ```powershell
-> $env:SING_BOX_PATH="路径\v2rayN\bin\sing_box\sing-box.exe"
-> python main.py
-> ```
-
-## 使用流程
-
-1. **导入** → 「节点」页粘贴订阅 URL 或节点文本
-2. **测速** → 点击「测速选中」，可选展开「测速选项」设目标 URL / 出口查询
-3. **去重** → 点击「去重」自动按出口 IP 保留最快节点
-4. **分配** → 「分配」页勾选节点 → 填端口 → 保存映射
-5. **启动** → 顶栏「启动」按钮
-6. **验证** → 「运行」页「验证全部端口」
-7. **使用** → 本地 SOCKS5 / HTTP 端口：
-
-```powershell
-curl.exe --socks5 127.0.0.1:8001 https://api.ipify.org
-```
-
-```powershell
-# SOCKS5
-curl.exe --socks5 127.0.0.1:8001 https://api.ipify.org
-
-# HTTP proxy
-curl.exe --proxy "http://127.0.0.1:8001/" https://ipv4.webshare.io/
-```
-
-> 运行页支持单端口「查出口」「验证」，以及导出为代理列表 / CSV / JSON / curl 命令。验证目标默认 `webshare.io` / `google/gstatic 204` / `cloudflare trace`，也可自定义 URL。
-
-## 技术栈
-
-- Python 3.12+（`Dockerfile` 用 `python:3.12-slim`）+ FastAPI + uvicorn + httpx（含 socks）+ PyYAML + pydantic（见 `requirements.txt`）
-- sing-box 1.14.x 引擎（`Dockerfile` 默认 `1.14.8`，`bin/` 放各平台二进制，`SING_BOX_PATH` 可覆盖）
-- Go 1.21+：`proxycheck-api/` 构建 `proxycheck`（连通质量检测）与 `pool-router`（节点池轮询入口），`Dockerfile` 用 `golang:1.22` 构建
-- 前端无构建：`templates/index.html` + `static/app.js` / `helpers.js` / `style.css`
-- 状态：`config/assignments.json`（节点/映射/测速缓存）+ `config/traffic.db`（SQLite 流量采样）；`config/sing-box.json` / `config/pool-router.json` 为生成配置，不要手改
-- `proxy-port-api/` 为独立 Node TS 辅助（仅 `scan` 脚本），非运行时依赖
+- `PPM_DATA_DIR`：可选环境变量，把 `config/`、`bin/`、`tmp/` 与 `.env` 重定向到自定义数据目录。
+- `SING_BOX_PATH`：覆盖 `sing-box` 二进制路径（例如复用已有 v2rayN 的 `sing-box.exe`）。
 
 ## 项目结构
 
 ```text
-main.py               # 入口：create_app() + uvicorn（默认 127.0.0.1:9000）
-app/                  # FastAPI 管理面（见 ARCHITECTURE.md 各模块职责）
-config/               # app.json / assignments.json / sing-box.json / traffic.db / ip-recon-cache.db（不提交）
-bin/                  # sing-box 各平台二进制（不提交，见 .gitignore）
-static/ templates/    # 无构建前端（4 Tab：monitor / test / assign / dashboard）
-proxycheck-api/       # Go：proxycheck + pool-router
-tests/                # pytest（conftest 隔离真实 config/ 与进程，见 AGENTS.md）
-scripts/              # install / start / status / stop / doctor / update（分 .ps1 / .bat / .sh）
-docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独立）
+main.py                    # 入口：.env 加载 + CLI + FastAPI/uvicorn（兼容源码与 PyInstaller 独立包）
+app/                       # FastAPI 管理面（解析 / 生成 / 引擎 / 路由 / 测速 / IP 体检 / 流量 / 鉴权）
+config/                    # app.example.json / app.lowspec.example.json / app.docker.example.json（运行态文件不提交）
+bin/                       # sing-box、pool-router、proxycheck 平台二进制（不提交）
+static/ templates/         # 无构建前端（4 Tab：监控 / 节点 / 中转与端口 / 运行）
+proxycheck-api/            # Go 源码：pool-router + proxycheck
+scripts/                   # Windows (.ps1/.bat)、Linux (.sh)、以及跨平台打包器 package-release.py
+.github/workflows/         # GitHub Actions 非 Docker 跨平台自动发布工作流
+tests/                     # pytest 全量测试（conftest 严格隔离真实配置与进程）
+docs/operation.md          # 完整安装、Windows/低配 VPS 部署、反代与排障手册
 ```
 
-## API
+## API 速查
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/` | Web UI |
 | `GET` | `/api/bootstrap` | 控制台聚合首屏数据（状态 / 分页节点 / 端口 / 池 / 分组 / 订阅 / 中转） |
-| `GET` | `/api/status` | 服务和引擎状态 |
-| `POST` | `/api/import` | 导入订阅 URL 或文本（支持 `group_id` 归入已有分组或 `group_name` 自定义新分组名） |
-| `GET/POST/PUT/DELETE` | `/api/groups` | 节点分组管理（重命名自动同步订阅源名称、`POST /api/groups/{id}/members` 批量增删成员） |
+| `GET` | `/api/status` | 服务与引擎状态（关注 `ready` 与 `listening_ports`） |
+| `POST` | `/api/import` | 导入订阅 URL 或文本（支持 `group_id` 并入已有分组或 `group_name` 自定义新分组名） |
+| `GET/POST/PUT/DELETE` | `/api/groups` | 节点分组管理（重命名自动同步订阅源名、`POST /api/groups/{id}/members` 批量增删成员） |
 | `GET/POST/PUT/DELETE` | `/api/pools` | 节点池管理（`GET /api/pools/suggest-port` 推荐空闲端口、冲突精确报错、重启失败自动回滚） |
-| `GET` | `/api/nodes` | 节点列表 |
-| `POST` | `/api/nodes/rename` | 自定义节点备注名或恢复原名（订阅刷新后自动保留自定义名称） |
+| `GET` | `/api/nodes` | 节点列表（支持分页、分组、状态、搜索与 `quality`/`ip_quality`/`name` 排序） |
+| `POST` | `/api/nodes/rename` | 自定义节点备注名或恢复原名（订阅刷新后自动保留） |
 | `POST` | `/api/nodes/delete` | 删除选中节点或清空节点 |
-| `POST` | `/api/test` | 临时启动 sing-box 测试导入节点，可选按出口 IP 去重 |
-| `POST` | `/api/test-ports` | 对已映射端口做运行后验证 |
-| `PUT` | `/api/assign` | 保存端口映射 |
-| `GET` | `/api/ports` | 查询端口映射 |
-| `GET` | `/api/ports/{port}/ip` | 查询端口出口 IP |
-| `GET` | `/api/proxy/fastest` | 返回最快可用代理；可加 `check=true` 做实时验证 |
-| `POST` | `/api/start` | 启动 sing-box |
-| `POST` | `/api/stop` | 停止 sing-box |
+| `POST` | `/api/test/start` | 后台批量测速任务（配合 `GET /api/test/jobs/{id}` 轮询，可选同出口 IP 去重） |
+| `PUT` | `/api/assign` | 保存本地端口映射（`GET /api/ports` 查询，`GET /api/ports/{port}/ip` 查出口） |
+| `POST` | `/api/test-ports/start` | 后台验证已映射端口（配合 `GET /api/test-ports/jobs/{id}` 轮询） |
+| `GET` | `/api/proxy/fastest` | 返回最快可用代理（可加 `check=true` 实时验证） |
+| `POST` | `/api/start` / `/api/stop` | 启动 / 停止运行引擎（sing-box + pool-router） |
+| `GET` | `/api/traffic/overview` | 流量总览、实时活跃连接与滑动速率（`/api/traffic/entities` 按维度明细） |
 | `GET/POST` | `/api/relay/tls-profiles` | 管理 TLS 证书（自签 / Cloudflare DNS-01 ACME / 本地证书路径） |
-| `GET` | `/api/relay/suggest-port` | 随机/按起点探测非常用高端口（默认 `PPM_RELAY_PORT_RANGE=20000-59999`）并返回 `ufw_command` 放行命令 |
+| `GET` | `/api/relay/suggest-port` | 随机/按起点探测非常用高端口并返回 `ufw_command` |
 | `GET/POST` | `/api/relay/listeners` | 管理公网协议接入入口（VLESS Reality / Hysteria2 / TUIC / AnyTLS / SS-2022 / VMess / Trojan） |
 | `GET/POST` | `/api/relay/routes` | 编排对外直连/链式节点（`direct` / 单节点 / `selector` 热切换 / `pool`） |
 | `POST` | `/api/relay/routes/{id}/switch-exit` | 通过 Clash API 零重启热切换 `selector` 出口 |
-| `POST` | `/api/relay/routes/check-batch` | 单临时引擎并发验真多条已启用中转出口（并并发富化 GeoIP） |
+| `POST` | `/api/relay/routes/check-batch` | 单临时引擎并发验真多条已启用中转出口 |
 | `POST` | `/api/relay/apply` | 预检配置并应用重载 VPS 中转引擎 |
-| `GET` | `/api/relay/routes/{id}/export` | 生成单节点分享 URI、`clash://` 扫码链接、完整 Clash Meta / FlClash (Mihomo 1.19+) YAML（含 `GLOBAL`/`PROXY`/`AUTO` 策略组、`fake-ip-filter-mode: blacklist`、`keep-alive`、`cache-algorithm: arc`、支持 `cn_direct`/`global_proxy`/`strict_global` 三模式）与 sing-box JSON |
-| `GET` | `/api/relay/subscribe/{token}` | 免后台 Cookie 的 Token 鉴权客户端订阅（支持 `?routes=` 多节点过滤与 `?rule_mode=cn_direct\|global_proxy\|strict_global`；适配最新 FlClash / Mihomo 1.19+ 内核） |
-| `GET` | `/api/ip-recon/status` | IP 深度体检服务状态（运行模式 / 已配源脱敏列表 / 代理可达性与缓存条目） |
-| `GET` | `/api/ip-recon/lookup` | 对指定公网 IPv4/IPv6 执行多源风控、纯净度（5 大 RIR 跨区 + NIR + ASN + 持有人交叉判别原生/广播）、C 段、DNSBL 与解锁体检 |
-| `POST` | `/api/ip-recon/node` | 查询指定节点出口 IP（优先最近缓存，缺失/强制时临时引擎拨测或回退服务器 IP）深度体检 |
-| `POST` | `/api/ip-recon/batch/start` | 批量后台体检节点出口 IP（自动按出口 IP 去重并持久化摘要，支持 `GET /api/nodes?sort=ip_quality` 及链式中转出口检索排序） |
-| `GET` | `/api/ip-recon/batch/jobs/{job_id}` | 轮询批量 IP 体检任务进度与结果（另提供 `POST /api/ip-recon/batch/jobs/{job_id}/cancel` 取消任务） |
+| `GET` | `/api/relay/routes/{id}/export` | 生成分享 URI、二维码、FlClash/Mihomo 1.19+ YAML 与 sing-box JSON |
+| `GET` | `/api/relay/subscribe/{token}` | Token 鉴权客户端聚合订阅（支持 `?routes=` 过滤与 `cn_direct`/`global_proxy`/`strict_global`） |
+| `GET/POST` | `/api/ip-recon/*` | 单 IP / 节点 / 批量出口 IP 深度风控体检（原生/广播、家宽、C 段与 DNSBL） |
 
-## 测试
+## 开发与测试
 
 ```powershell
-python -m compileall -q main.py app tests
+python -m compileall -q main.py app tests scripts/package-release.py
 python -m pytest -q
-```
-
-全量测试见 `tests/`（含前端契约 `test_frontend_contract.py` 与 VPS 中转 `test_relay_api.py` 等共 186 项；已知 `tests/test_traffic.py::test_traffic_prune_removes_only_rows_older_than_retention` 在 `int(time.time()) % 60 >= 30` 时因分钟桶边界存在既有偶发抖动）。
-断言 `static/app.js` 含 `running ? "/api/stop" : "/api/start"`，实际已演进为
-`needsRecovery || !running ? "/api/start" : "/api/stop"`（`static/app.js:2447`）。
-HTML 开关契约（`engineToggleBtn` / `role="switch"` / 无 `startBtn`/`stopBtn`）仍通过。
-
-快速子集（0.3 秒）：
-
-```powershell
-python -m pytest tests/test_parser.py tests/test_generator.py tests/test_store.py -q
-# 50 passed
-```
-
-```powershell
 node --check static/app.js
 ```
 
-当前测试覆盖：
+全量测试覆盖导入解析、sing-box / pool-router 配置生成、持久化与原子回滚、sing-box 1.14 多用户流量归属、IP 深度体检、VPS 中转与 FlClash 导出、低配性能档位以及前端 DOM/API 契约（220+ 项测试，全部在隔离临时目录运行，不触碰真实配置与进程）。
 
-- 单节点链接解析。
-- Clash YAML 解析。
-- Hysteria2 链接解析。
-- sing-box 配置生成。
-- 状态持久化。
-- API 导入、分配、状态查询 smoke test。
-- 同出口 IP 去重逻辑。
-- GeoIP 多源回退查询（geojs / ipwho / freeipapi / ipinfo / ip-api）。
-- 前端 DOM 契约锁定（`app.js` 引用的 `id` / `data-tab` / API 路径必须在 `index.html` 和后端路由中存在）。
+快速子集（< 1 秒）：
+
+```powershell
+python -m pytest tests/test_parser.py tests/test_generator.py tests/test_store.py tests/test_settings.py -q
+```
 
 ## 安全说明
 
-- Web 服务默认只监听 `127.0.0.1:9000`。
-- sing-box inbound 默认只监听 `127.0.0.1`。
-- `config/assignments.json` 会保存代理凭据，不要提交到 git。
-- 本项目不记录代理请求内容。
+- Web 管理台默认仅监听 `127.0.0.1`；任何对公网开放控制台的部署都必须设置强 `admin_key`（`config/app.json` 或 `PPM_ADMIN_KEY`）并配合 HTTPS 反代。
+- 本地代理端口无认证，使用 `0.0.0.0` 监听时必须配合防火墙 / 安全组限制来源 IP。
+- `config/assignments.json` 与 `.env` 包含凭据与密钥，`.gitignore` 与打包脚本均已严格排除。
+- 流量监控仅聚合字节计数与活跃连接数，绝不记录请求 URL、域名或正文内容。
 
 ## 相关文档
 
-- 架构说明：`ARCHITECTURE.md`
-- 更新日志：`CHANGELOG.md`
-- AI 协作规范：`AGENTS.md`（本地专用，不提交）
-- 运行/部署/排障：`docs/operation.md`
-- 历史归档：`docs/archive/`（本地专用，不提交）
+- 运行、部署与排障手册：[docs/operation.md](docs/operation.md)
+- 系统架构与模块职责：[ARCHITECTURE.md](ARCHITECTURE.md)
+- 更新日志：[CHANGELOG.md](CHANGELOG.md)
 
 ## License
 
