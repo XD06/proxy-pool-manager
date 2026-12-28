@@ -18,6 +18,8 @@ class ImportRequest(BaseModel):
     url: str | None = None
     text: str | None = None
     raw_proxy_protocol: Literal["http", "socks5"] = "http"
+    group_id: str | None = None
+    group_name: str | None = None
 
 
 class LoginRequest(BaseModel):
@@ -41,6 +43,11 @@ class NodeGroupRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     kind: str = "manual"
     node_tags: list[str] = Field(default_factory=list)
+
+
+class NodeGroupMembersRequest(BaseModel):
+    add_tags: list[str] = Field(default_factory=list)
+    remove_tags: list[str] = Field(default_factory=list)
 
 
 class NodeRenameRequest(BaseModel):

@@ -917,3 +917,160 @@ def test_relay_protocol_exports_sni_disguise_keepalive_and_batch_check(tmp_path,
     assert batch_calls == [3]
     assert body["total"] == 3 and body["passed"] == 3 and body["failed"] == 0
     assert body["results"][r_tuic["id"]]["exit_ip"] == "203.0.113.77"
+
+
+def test_relay_clash_api_singbox_114_multi_user_attribution_and_no_zero_spam(tmp_path, monkeypatch):
+    import asyncio
+
+    store = StateStore(tmp_path / "assignments.json")
+    engine = DummyRelayEngine()
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    imported = client.post(
+        "/api/import",
+        json={"text": "vless://00000000-0000-0000-0000-000000000088@exit2.example.com:443?security=tls#SG-Exit"},
+    ).json()
+    exit_tag = imported["nodes"][0]["tag"]
+    tls_prof = client.post(
+        "/api/relay/tls-profiles",
+        json={"name": "Self-114", "mode": "self_signed", "domain": "www.bing.com"},
+    ).json()["profile"]
+    shared_listener = client.post(
+        "/api/relay/listeners",
+        json={
+            "name": "TUIC-Shared",
+            "protocol": "tuic",
+            "listen_port": 42160,
+            "tls_mode": "tls",
+            "tls_profile_id": tls_prof["id"],
+        },
+    ).json()["listener"]
+    idle_listener = client.post(
+        "/api/relay/listeners",
+        json={"name": "VLESS-Idle", "protocol": "vless", "listen_port": 42161, "tls_mode": "reality"},
+    ).json()["listener"]
+
+    route_a = client.post(
+        "/api/relay/routes",
+        json={"name": "TUIC-Direct-A", "listener_id": shared_listener["id"], "target_type": "direct"},
+    ).json()["route"]
+    route_b = client.post(
+        "/api/relay/routes",
+        json={
+            "name": "TUIC-SG-B",
+            "listener_id": shared_listener["id"],
+            "target_type": "node",
+            "target_node_tag": exit_tag,
+        },
+    ).json()["route"]
+    route_idle = client.post(
+        "/api/relay/routes",
+        json={"name": "VLESS-Idle-C", "listener_id": idle_listener["id"], "target_type": "direct"},
+    ).json()["route"]
+
+    assert client.post("/api/relay/apply").status_code == 200
+
+    # Real sing-box 1.14.8 /connections payload:
+    # - metadata has NO inbound / inboundUser keys; type is "<proto>/relay-in-<lid>"
+    # - rule carries "inbound=relay-in-<lid> auth_user=<auth_user> => route(...)"
+    # - Poll 1 also includes large pre-existing uploadTotal/downloadTotal (simulating web restart on long-running sing-box)
+    snapshots = [
+        {
+            "uploadTotal": 500_000,
+            "downloadTotal": 900_000,
+            "connections": [
+                {
+                    "id": "c-a1",
+                    "upload": 1000,
+                    "download": 4000,
+                    "chains": ["direct"],
+                    "rule": f"inbound=relay-in-{shared_listener['id']} auth_user={route_a['auth_user']} => route(direct)",
+                    "metadata": {"type": f"tuic/relay-in-{shared_listener['id']}", "host": "example.com"},
+                },
+                {
+                    "id": "c-b1",
+                    "upload": 3000,
+                    "download": 12000,
+                    "chains": [exit_tag],
+                    "rule": f"inbound=relay-in-{shared_listener['id']} auth_user={route_b['auth_user']} => route({exit_tag})",
+                    "metadata": {"type": f"tuic/relay-in-{shared_listener['id']}", "host": "api.openai.com"},
+                },
+                {
+                    "id": "c-b2",
+                    "upload": 500,
+                    "download": 1500,
+                    "chains": [exit_tag],
+                    "rule": f"inbound=relay-in-{shared_listener['id']} auth_user={route_b['auth_user']} => route({exit_tag})",
+                    "metadata": {"type": f"tuic/relay-in-{shared_listener['id']}", "host": "api.openai.com"},
+                },
+            ],
+        },
+        # Poll 2: c-a1 grows by 1000/2000, c-b1 grows by 3000/6000, plus a 400/800 short-lived residual burst
+        {
+            "uploadTotal": 504_400,
+            "downloadTotal": 908_800,
+            "connections": [
+                {
+                    "id": "c-a1",
+                    "upload": 2000,
+                    "download": 6000,
+                    "chains": ["direct"],
+                    "rule": f"inbound=relay-in-{shared_listener['id']} auth_user={route_a['auth_user']} => route(direct)",
+                    "metadata": {"type": f"tuic/relay-in-{shared_listener['id']}", "host": "example.com"},
+                },
+                {
+                    "id": "c-b1",
+                    "upload": 6000,
+                    "download": 18000,
+                    "chains": [exit_tag],
+                    "rule": f"inbound=relay-in-{shared_listener['id']} auth_user={route_b['auth_user']} => route({exit_tag})",
+                    "metadata": {"type": f"tuic/relay-in-{shared_listener['id']}", "host": "api.openai.com"},
+                },
+            ],
+        },
+    ]
+
+    class FakeResp:
+        def __init__(self, body):
+            self.status_code = 200
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        is_closed = False
+
+        async def get(self, url, timeout=1.5):
+            return FakeResp(snapshots.pop(0))
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(api_module.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+
+    asyncio.run(app.state.proxy_traffic_sample())
+    rows1 = {item["entity_id"]: item for item in client.get("/api/traffic/entities", params={"type": "relay"}).json()["items"]}
+
+    # Baseline total_seeded protection: 500KB/900KB historical totals must NOT be dumped onto any route
+    assert rows1[route_a["id"]]["upload"] == 1000
+    assert rows1[route_a["id"]]["download"] == 4000
+    assert rows1[route_a["id"]]["active"] == 1
+    assert rows1[route_b["id"]]["upload"] == 3500
+    assert rows1[route_b["id"]]["download"] == 13500
+    assert rows1[route_b["id"]]["active"] == 2
+    assert rows1[route_idle["id"]]["upload"] == 0
+    assert rows1[route_idle["id"]]["download"] == 0
+    assert rows1[route_idle["id"]]["active"] == 0
+    assert rows1[route_idle["id"]]["last_activity"] is None
+
+    # Poll 2: proportional residual distribution keeps idle route strictly at 0
+    asyncio.run(app.state.proxy_traffic_sample())
+    rows2 = {item["entity_id"]: item for item in client.get("/api/traffic/entities", params={"type": "relay"}).json()["items"]}
+    assert rows2[route_idle["id"]]["upload"] == 0
+    assert rows2[route_idle["id"]]["download"] == 0
+    assert rows2[route_idle["id"]]["last_activity"] is None
+    assert rows2[route_a["id"]]["download"] + rows2[route_b["id"]]["download"] == 4000 + 13500 + 2000 + 6000 + 800
+    assert rows2[route_a["id"]]["active"] == 1
+    assert rows2[route_b["id"]]["active"] == 1

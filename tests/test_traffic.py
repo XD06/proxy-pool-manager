@@ -76,3 +76,33 @@ def test_traffic_store_record_deltas_includes_relay_in_overview_and_entities(tmp
     detail = store.detail("relay", "route-jp", 3600)
     assert detail["upload"] == 500
     assert detail["download"] == 1500
+
+
+def test_traffic_store_skips_zero_rows_and_cleans_legacy_zero_buckets(tmp_path):
+    db_path = tmp_path / "traffic.db"
+    store = TrafficStore(db_path)
+    now = int(time.time())
+    store.sample(source_key="listener:port-8001", entity_type="port", entity_id="8001", upload=0, download=0, active=0, now=now)
+    store.record_deltas(
+        [
+            ("relay", "idle-route", 0, 0, 0),
+            ("relay", "busy-route", 300, 900, 1),
+        ],
+        now=now,
+    )
+
+    relays = store.entities("relay", 3600)
+    assert [row["entity_id"] for row in relays] == ["busy-route"]
+    assert store.entities("port", 3600) == []
+    assert store.detail("relay", "idle-route", 3600)["series"] == []
+
+    # Simulate legacy zero-only rows written before the fix and confirm re-init cleans them.
+    with store._connect() as db:
+        db.execute(
+            "INSERT INTO traffic_bucket(entity_type, entity_id, bucket_start, upload, download, selections, active_peak) "
+            "VALUES ('relay', 'legacy-idle', ?, 0, 0, 0, 0)",
+            (now - (now % 60),),
+        )
+    reopened = TrafficStore(db_path)
+    assert reopened.detail("relay", "legacy-idle", 3600)["series"] == []
+    assert [row["entity_id"] for row in reopened.entities("relay", 3600)] == ["busy-route"]

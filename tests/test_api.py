@@ -2437,3 +2437,132 @@ def test_api_ports_check_and_allocate_handle_ignore_ports_pools_and_large_exclud
     )
     assert allocated_large.status_code == 200
     assert allocated_large.json()["ports"] == [11600, 11601]
+
+
+def test_api_pool_suggest_port_conflict_messages_and_restart_rollback(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_module.PoolRouterManager, "available", lambda self: True)
+
+    class FailingRestartEngine(RunningEngine):
+        async def start(self, config_path):
+            raise api_module.EngineError("simulated bind failure")
+
+    store = StateStore(tmp_path / "assignments.json")
+    app = create_app(store=store, engine=FailingRestartEngine())
+    client = TestClient(app)
+
+    imported = client.post(
+        "/api/import",
+        json={"text": "vless://00000000-0000-0000-0000-000000000077@pool.example.com:443?security=tls#JP"},
+    ).json()
+    tag = imported["nodes"][0]["tag"]
+
+    # First create fails during runtime restart -> must roll back so port 8201 is NOT stranded
+    failed = client.post(
+        "/api/pools",
+        json={"name": "失败回滚池", "listen_port": 8201, "members": [{"node_tag": tag}]},
+    )
+    assert failed.status_code == 400
+    assert "回滚" in failed.json()["detail"]
+    assert client.get("/api/pools").json()["pools"] == []
+
+    # Switch to a stopped engine so creation succeeds
+    app2 = create_app(store=store, engine=StoppedEngine())
+    client2 = TestClient(app2)
+    created = client2.post(
+        "/api/pools",
+        json={"name": "美国家宽池", "listen_port": 8201, "members": [{"node_tag": tag}]},
+    )
+    assert created.status_code == 200
+
+    # Suggest port must skip 8201
+    suggested = client2.get("/api/pools/suggest-port", params={"start_port": 8201})
+    assert suggested.status_code == 200
+    assert suggested.json()["port"] == 8202
+
+    # Conflict error names the owning pool clearly
+    conflict = client2.post(
+        "/api/pools",
+        json={"name": "重复池", "listen_port": 8201, "members": [{"node_tag": tag}]},
+    )
+    assert conflict.status_code == 409
+    assert "美国家宽池" in conflict.json()["detail"]
+
+
+def test_api_group_rename_syncs_subscription_and_members_and_import_targeting(tmp_path, monkeypatch):
+    store = StateStore(tmp_path / "assignments.json")
+    app = create_app(store=store, engine=StoppedEngine())
+    client = TestClient(app)
+
+    # 1. Text import with custom group_name
+    r1 = client.post(
+        "/api/import",
+        json={
+            "text": "vless://00000000-0000-0000-0000-000000000011@one.example:443?security=tls#One",
+            "group_name": "独享家宽",
+        },
+    )
+    assert r1.status_code == 200
+    gid = r1.json()["group_id"]
+    tag1 = r1.json()["nodes"][0]["tag"]
+    groups = client.get("/api/groups").json()["groups"]
+    assert len(groups) == 1 and groups[0]["name"] == "独享家宽" and groups[0]["node_tags"] == [tag1]
+
+    # 2. Text import targeting existing group_id appends without creating a duplicate group
+    r2 = client.post(
+        "/api/import",
+        json={
+            "text": "vless://00000000-0000-0000-0000-000000000022@two.example:443?security=tls#Two",
+            "group_id": gid,
+        },
+    )
+    assert r2.status_code == 200
+    assert r2.json()["group_id"] == gid
+    tag2 = r2.json()["nodes"][0]["tag"]
+    groups = client.get("/api/groups").json()["groups"]
+    assert len(groups) == 1 and set(groups[0]["node_tags"]) == {tag1, tag2}
+
+    # 3. Incremental member remove & add via /api/groups/{id}/members keeps node in global library
+    removed = client.post(f"/api/groups/{gid}/members", json={"remove_tags": [tag2]})
+    assert removed.status_code == 200
+    assert removed.json()["removed"] == 1
+    assert removed.json()["group"]["node_tags"] == [tag1]
+    assert len(client.get("/api/nodes").json()["nodes"]) == 2
+
+    readded = client.post(f"/api/groups/{gid}/members", json={"add_tags": [tag2]})
+    assert readded.status_code == 200
+    assert readded.json()["added"] == 1
+    assert set(readded.json()["group"]["node_tags"]) == {tag1, tag2}
+
+    # 4. Subscription import with custom group_name + also merging into existing target group_id
+    sub_node = ProxyNode(
+        tag="node-vless-sub1",
+        name="Sub-HK",
+        type="vless",
+        server="sub.example.com",
+        server_port=443,
+        outbound={"type": "vless", "tag": "node-vless-sub1", "server": "sub.example.com", "server_port": 443, "uuid": "u"},
+    )
+
+    async def fake_import_nodes(*, url=None, text=None, raw_proxy_protocol="http"):
+        return ImportResult(nodes=[sub_node], count=1)
+
+    monkeypatch.setattr(api_module, "import_nodes", fake_import_nodes)
+    r_sub = client.post(
+        "/api/import",
+        json={"url": "https://airport.example/sub", "group_name": "主力机场", "group_id": gid},
+    )
+    assert r_sub.status_code == 200
+    sub_gid = r_sub.json()["subscription_group_id"]
+    groups_by_id = {g["id"]: g for g in client.get("/api/groups").json()["groups"]}
+    assert groups_by_id[sub_gid]["name"] == "主力机场"
+    assert "node-vless-sub1" in groups_by_id[gid]["node_tags"]
+
+    # 5. Renaming subscription group via PUT /api/groups/{id} syncs SubscriptionSource.name
+    renamed = client.put(
+        f"/api/groups/{sub_gid}",
+        json={"name": "主力机场-已重命名", "kind": "subscription", "node_tags": ["node-vless-sub1"]},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["group"]["name"] == "主力机场-已重命名"
+    sources = client.get("/api/subscriptions").json()["sources"]
+    assert sources[0]["name"] == "主力机场-已重命名"

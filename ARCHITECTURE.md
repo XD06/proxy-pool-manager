@@ -52,13 +52,13 @@ Python 只做导入解析、配置生成、进程启停、状态聚合、Web 管
 
 ## 3. 关键数据流向
 
-- **导入**：`POST /api/import {url|text}` → `parser.import_nodes`（重定向跟随 + 浏览器 UA）→ 去重（`server:port:credential` + 变体指纹后缀）→ `save_later()` 防抖落盘。
+- **导入与分组**：`POST /api/import {url|text, group_id?, group_name?}` → `parser.import_nodes`（重定向跟随 + 浏览器 UA）→ 去重（`server:port:credential` + 变体指纹后缀）→ 自动创建/归入目标分组 → `save_later()` 防抖落盘；分组支持重命名（同步订阅源名）与 `POST /api/groups/{id}/members` 增删成员。
 - **测速**：`POST /api/test/start` → 建 Job → 临时引擎（预检隔离坏配置）→ 逐节点 HTTP 延迟（默认 gstatic 204，可自定义单 URL）→ 每完成一个即写 Job + 排序（可用优先、延迟升序、失败随后）→ 可选按出口 IP 去重（只保留同 IP 最快）。
 - **分配**：`PUT /api/assign` → 校验（1024–65535、tag 存在、保留端口：Web/Clash-API/pool-router 控制口不可占）→ 保存 → 运行中则全量重启引擎 + 路由（已知取舍：会断开所有端口活动连接）。
 - **启动**：`POST /api/start` → `generate_config` → `sing-box check` → `stop` 旧进程 → `start` → 等 `runtime_ports()` 全部监听 → 返回 `expected/listening/ready`。
 - **状态与首屏**：`GET /api/status` 永不做阻塞式全端口扫描；监听集合由后台循环每 5 秒刷新，前端仅在页面可见时每 15 秒轮询。首屏由 `GET /api/bootstrap` 合并为单次刷新读取，非当前 Tab 延后按需渲染。
 - **验证**：`POST /api/test-ports/start` → 逐端口 `validate_proxy_targets`（默认 webshare + google/gstatic + cloudflare，或单一自定义 URL）→ 出口 IP 提取 → GeoIP 富化 → 写 `latency_cache` / `exit_ip_cache`。
-- **流量**：运行中每 3 秒并发采样 `pool-router` 与 `sing-box` Clash API `/connections`（捕获中转入站 `relay-*` 与无 router 时的直连 `port-*` 及瞬时闭连接增量）→ `traffic_store` 按端口/链式中转/节点池/节点聚合 → 输出实时活跃连接数与 15 秒滑动速率。
+- **流量**：运行中每 3 秒并发采样 `pool-router` 与 `sing-box` Clash API `/connections`（兼容 sing-box 1.14 `metadata.type` 与 `rule` 中的 `inbound=relay-in-*` + `auth_user=*` 精准归属多用户中转、基线防尖峰、跳过全 0 空桶）→ `traffic_store` 按端口/链式中转/节点池/节点聚合 → 输出实时活跃连接数与 15 秒滑动速率。
 - **订阅**：后台 15 秒 tick，多源独立计时（重启后按 `last_refresh_at + interval` 续算而非归零），支持三种覆盖策略（`smart` 智能同步：空源保护 + 清理退场孤立节点 + 按原名自动迁移已绑定端口/节点池/中转引用并自动重载引擎 + 保护无替代的在用节点；`prune_failed` 仅清失效/未测旧节点；`append` 增量保留）。
 
 ## 4. 核心抽象与设计模式

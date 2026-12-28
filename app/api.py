@@ -83,6 +83,7 @@ from .schemas import (
     PoolUpsertRequest,
     SubscriptionConfigRequest,
     SubscriptionSourceRequest,
+    NodeGroupMembersRequest,
     NodeGroupRequest,
     NodeRenameRequest,
     TestJob,
@@ -200,10 +201,37 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         "conns": {},
         "total_up": 0,
         "total_down": 0,
+        "total_seeded": False,
         "last_relay_id": None,
+        "last_relay_ts": 0.0,
         "last_port_id": None,
         "rate_samples": [],
+        "live_relay_active": {},
+        "live_port_active": {},
+        "live_pool_active": {},
+        "live_node_active": {},
     }
+    _clash_rule_inbound_re = re.compile(r"\binbound=([^\s,=>]+)")
+    _clash_rule_user_re = re.compile(r"\bauth_user=([^\s,=>]+)")
+
+    def _extract_clash_conn_identity(conn: dict) -> tuple[str, str]:
+        meta = conn.get("metadata") or {}
+        rule = str(conn.get("rule") or "")
+        inbound = str(meta.get("inbound") or meta.get("inboundName") or "").strip()
+        if not inbound:
+            meta_type = str(meta.get("type") or "").strip()
+            if "/" in meta_type:
+                inbound = meta_type.split("/", 1)[1].strip()
+        if not inbound and rule:
+            match = _clash_rule_inbound_re.search(rule)
+            if match:
+                inbound = match.group(1).strip()
+        inbound_user = str(meta.get("inboundUser") or "").strip()
+        if not inbound_user and rule:
+            match = _clash_rule_user_re.search(rule)
+            if match:
+                inbound_user = match.group(1).strip()
+        return inbound, inbound_user
     clash_api_client: httpx.AsyncClient | None = None
 
     def get_clash_api_client() -> httpx.AsyncClient:
@@ -1604,6 +1632,9 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         step_router_up = 0
         step_router_down = 0
         router_live_active = 0
+        router_port_active: dict[str, int] = {}
+        router_pool_active: dict[str, int] = {}
+        router_node_active: dict[str, int] = {}
         step_other_up = 0
         step_other_down = 0
         clash_live_active = 0
@@ -1633,6 +1664,11 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                     down = int(listener.get("download") or 0)
                     act = int(listener.get("active") or 0)
                     router_live_active += act
+                    if act > 0:
+                        if entity_type == "port":
+                            router_port_active[entity_id] = router_port_active.get(entity_id, 0) + act
+                        else:
+                            router_pool_active[entity_id] = router_pool_active.get(entity_id, 0) + act
                     src_key = f"listener:{listener_id}"
                     prev_pair = router_prev_totals.get(src_key)
                     if prev_pair is not None:
@@ -1649,11 +1685,14 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                         node_tag = str(backend.get("id") or "")
                         if not node_tag:
                             continue
+                        b_act = int(backend.get("active") or 0)
+                        if b_act > 0:
+                            router_node_active[node_tag] = router_node_active.get(node_tag, 0) + b_act
                         await asyncio.to_thread(
                             traffic_store.sample,
                             source_key=f"backend:{listener_id}:{node_tag}", entity_type="node", entity_id=node_tag,
                             upload=int(backend.get("upload") or 0), download=int(backend.get("download") or 0),
-                            active=int(backend.get("active") or 0), selections=int(backend.get("selections") or 0), now=now,
+                            active=b_act, selections=int(backend.get("selections") or 0), now=now,
                         )
                 router_telemetry.update({
                     "telemetry_stale": False,
@@ -1674,7 +1713,15 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             clash_conn_tracker["conns"] = {}
             clash_conn_tracker["total_up"] = 0
             clash_conn_tracker["total_down"] = 0
+            clash_conn_tracker["total_seeded"] = False
+            clash_conn_tracker["last_relay_id"] = None
+            clash_conn_tracker["last_relay_ts"] = 0.0
+            clash_conn_tracker["last_port_id"] = None
             clash_conn_tracker["rate_samples"] = []
+            clash_conn_tracker["live_relay_active"] = {}
+            clash_conn_tracker["live_port_active"] = {}
+            clash_conn_tracker["live_pool_active"] = {}
+            clash_conn_tracker["live_node_active"] = {}
             router_telemetry["live_active"] = 0
             router_telemetry["live_upload_rate"] = 0.0
             router_telemetry["live_download_rate"] = 0.0
@@ -1686,8 +1733,14 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             clash_conn_tracker["conns"] = {}
             clash_conn_tracker["total_up"] = 0
             clash_conn_tracker["total_down"] = 0
+            clash_conn_tracker["total_seeded"] = False
             clash_conn_tracker["last_relay_id"] = None
+            clash_conn_tracker["last_relay_ts"] = 0.0
             clash_conn_tracker["last_port_id"] = None
+            clash_conn_tracker["live_relay_active"] = {}
+            clash_conn_tracker["live_port_active"] = {}
+            clash_conn_tracker["live_pool_active"] = {}
+            clash_conn_tracker["live_node_active"] = {}
 
         listeners_by_id = {item.id: item for item in app_state.relay_listeners if item.enabled}
         routes_by_listener: dict[str, list] = {}
@@ -1698,6 +1751,9 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                 enabled_relays.append(route)
         routes_by_id = {route.id: route for route in enabled_relays}
         node_tags = {node.tag for node in app_state.nodes}
+        clash_relay_active: dict[str, int] = {}
+        clash_port_active: dict[str, int] = {}
+        clash_node_active: dict[str, int] = {}
 
         if enabled_relays or (not router_running and app_state.port_mappings):
             try:
@@ -1732,21 +1788,25 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                         sum_conn_du += du
                         sum_conn_dd += dd
 
-                        meta = conn.get("metadata") or {}
-                        inbound = str(meta.get("inbound") or meta.get("inboundName") or "")
-                        inbound_user = str(meta.get("inboundUser") or "")
+                        inbound, inbound_user = _extract_clash_conn_identity(conn)
                         chains = [str(ch) for ch in (conn.get("chains") or [])]
 
-                        if inbound.startswith("relay-"):
-                            lid = inbound.removeprefix("relay-")
+                        if inbound.startswith("relay-in-") or inbound.startswith("relay-"):
+                            lid = (
+                                inbound.removeprefix("relay-in-")
+                                if inbound.startswith("relay-in-")
+                                else inbound.removeprefix("relay-")
+                            )
                             listener = listeners_by_id.get(lid)
                             candidates = routes_by_listener.get(lid) or []
                             matched = None
                             if candidates:
                                 if len(candidates) == 1 or (listener and effective_single_user(listener)):
                                     matched = candidates[0]
+                                elif inbound_user:
+                                    matched = next((r for r in candidates if r.auth_user == inbound_user), None)
                                 else:
-                                    matched = next((r for r in candidates if r.auth_user == inbound_user), candidates[0])
+                                    matched = candidates[0]
                             if matched:
                                 rid = matched.id
                                 relay_up[rid] = relay_up.get(rid, 0) + du
@@ -1755,7 +1815,9 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                                 clash_live_active += 1
                                 step_other_up += du
                                 step_other_down += dd
-                                clash_conn_tracker["last_relay_id"] = rid
+                                if du > 0 or dd > 0 or clash_conn_tracker["last_relay_id"] is None:
+                                    clash_conn_tracker["last_relay_id"] = rid
+                                    clash_conn_tracker["last_relay_ts"] = now_ts
                                 if matched.target_type == "node":
                                     out_tag = matched.target_node_tag
                                 elif matched.target_type == "selector":
@@ -1784,39 +1846,60 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
                     clash_conn_tracker["conns"] = new_seen
 
-                    # Reconcile ultra-short connections that opened and closed between 3s polls
+                    # Reconcile ultra-short connections that opened and closed between 3s polls.
+                    # Only apply global residual after seeding the running sing-box PID baseline
+                    # so restarting the web server never dumps historical cumulative traffic into 1 minute.
                     sb_up = int(payload.get("uploadTotal") or 0)
                     sb_down = int(payload.get("downloadTotal") or 0)
+                    was_seeded = bool(clash_conn_tracker.get("total_seeded"))
                     prev_su = int(clash_conn_tracker["total_up"] or 0)
                     prev_sd = int(clash_conn_tracker["total_down"] or 0)
-                    global_du = (sb_up - prev_su) if sb_up >= prev_su else sb_up
-                    global_dd = (sb_down - prev_sd) if sb_down >= prev_sd else sb_down
+                    global_du = ((sb_up - prev_su) if sb_up >= prev_su else sb_up) if was_seeded else 0
+                    global_dd = ((sb_down - prev_sd) if sb_down >= prev_sd else sb_down) if was_seeded else 0
                     clash_conn_tracker["total_up"] = sb_up
                     clash_conn_tracker["total_down"] = sb_down
+                    clash_conn_tracker["total_seeded"] = True
 
                     residual_du = max(0, global_du - sum_conn_du - step_router_up)
                     residual_dd = max(0, global_dd - sum_conn_dd - step_router_down)
                     if (residual_du > 0 or residual_dd > 0) and enabled_relays and (router_running or not app_state.port_mappings):
-                        target_rid = None
+                        active_byte_rids = [rid for rid in relay_up if (relay_up[rid] + relay_down[rid]) > 0]
+                        active_conn_rids = [rid for rid in relay_active if relay_active[rid] > 0]
                         if len(enabled_relays) == 1:
-                            target_rid = enabled_relays[0].id
+                            weights: dict[str, int] = {enabled_relays[0].id: 1}
+                        elif active_byte_rids:
+                            weights = {rid: relay_up[rid] + relay_down[rid] for rid in active_byte_rids}
+                        elif active_conn_rids:
+                            weights = {rid: relay_active[rid] for rid in active_conn_rids}
+                        elif (
+                            clash_conn_tracker["last_relay_id"] in routes_by_id
+                            and (now_ts - float(clash_conn_tracker.get("last_relay_ts") or 0.0)) <= 120.0
+                        ):
+                            weights = {str(clash_conn_tracker["last_relay_id"]): 1}
                         else:
-                            active_rids = [rid for rid in relay_up if (relay_up[rid] + relay_down[rid]) > 0]
-                            if active_rids:
-                                target_rid = max(active_rids, key=lambda rid: relay_up[rid] + relay_down[rid])
-                            elif clash_conn_tracker["last_relay_id"] in routes_by_id:
-                                target_rid = clash_conn_tracker["last_relay_id"]
-                            else:
-                                target_rid = enabled_relays[0].id
-                        relay_up[target_rid] = relay_up.get(target_rid, 0) + residual_du
-                        relay_down[target_rid] = relay_down.get(target_rid, 0) + residual_dd
-                        step_other_up += residual_du
-                        step_other_down += residual_dd
-                        target_route = routes_by_id.get(target_rid)
-                        if target_route and target_route.target_type == "node" and target_route.target_node_tag:
-                            ot = target_route.target_node_tag
-                            node_up[ot] = node_up.get(ot, 0) + residual_du
-                            node_down[ot] = node_down.get(ot, 0) + residual_dd
+                            weights = {}
+
+                        total_w = sum(weights.values())
+                        if total_w > 0:
+                            items_w = list(weights.items())
+                            rem_u, rem_d = residual_du, residual_dd
+                            for idx_w, (rid, w) in enumerate(items_w):
+                                if idx_w == len(items_w) - 1:
+                                    add_u, add_d = rem_u, rem_d
+                                else:
+                                    add_u = (residual_du * w) // total_w
+                                    add_d = (residual_dd * w) // total_w
+                                    rem_u -= add_u
+                                    rem_d -= add_d
+                                relay_up[rid] = relay_up.get(rid, 0) + add_u
+                                relay_down[rid] = relay_down.get(rid, 0) + add_d
+                                target_route = routes_by_id.get(rid)
+                                if target_route and target_route.target_type == "node" and target_route.target_node_tag:
+                                    ot = target_route.target_node_tag
+                                    node_up[ot] = node_up.get(ot, 0) + add_u
+                                    node_down[ot] = node_down.get(ot, 0) + add_d
+                            step_other_up += residual_du
+                            step_other_down += residual_dd
                     elif (residual_du > 0 or residual_dd > 0) and not router_running and not enabled_relays and len(app_state.port_mappings) == 1:
                         only_port = next(iter(app_state.port_mappings))
                         port_up[only_port] = port_up.get(only_port, 0) + residual_du
@@ -1828,19 +1911,37 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                             node_up[only_node] = node_up.get(only_node, 0) + residual_du
                             node_down[only_node] = node_down.get(only_node, 0) + residual_dd
 
+                    clash_relay_active = {k: v for k, v in relay_active.items() if v > 0}
+                    clash_port_active = {k: v for k, v in port_active.items() if v > 0}
+                    clash_node_active = {k: v for k, v in node_active.items() if v > 0}
+
                     delta_entries: list[tuple[str, str, int, int, int]] = []
                     for r in enabled_relays:
-                        delta_entries.append(("relay", r.id, relay_up.get(r.id, 0), relay_down.get(r.id, 0), relay_active.get(r.id, 0)))
+                        u, d, a = relay_up.get(r.id, 0), relay_down.get(r.id, 0), relay_active.get(r.id, 0)
+                        if u > 0 or d > 0 or a > 0:
+                            delta_entries.append(("relay", r.id, u, d, a))
                     if not router_running:
                         for pid_port in port_up:
-                            delta_entries.append(("port", pid_port, port_up[pid_port], port_down.get(pid_port, 0), port_active.get(pid_port, 0)))
+                            u, d, a = port_up[pid_port], port_down.get(pid_port, 0), port_active.get(pid_port, 0)
+                            if u > 0 or d > 0 or a > 0:
+                                delta_entries.append(("port", pid_port, u, d, a))
                     for ntag in set(node_up) | set(node_down) | set(node_active):
-                        delta_entries.append(("node", ntag, node_up.get(ntag, 0), node_down.get(ntag, 0), node_active.get(ntag, 0)))
+                        u, d, a = node_up.get(ntag, 0), node_down.get(ntag, 0), node_active.get(ntag, 0)
+                        if u > 0 or d > 0 or a > 0:
+                            delta_entries.append(("node", ntag, u, d, a))
                     if delta_entries:
                         await asyncio.to_thread(traffic_store.record_deltas, delta_entries, now=now)
                     router_telemetry["telemetry_sampled_at"] = now
             except Exception:
                 logger.debug("sing-box clash API traffic probe unavailable", exc_info=True)
+
+        clash_conn_tracker["live_relay_active"] = clash_relay_active
+        clash_conn_tracker["live_port_active"] = router_port_active if router_running else clash_port_active
+        clash_conn_tracker["live_pool_active"] = router_pool_active
+        merged_node_active = dict(router_node_active)
+        for ntag, cnt in clash_node_active.items():
+            merged_node_active[ntag] = merged_node_active.get(ntag, 0) + cnt
+        clash_conn_tracker["live_node_active"] = merged_node_active
 
         # 3. Compute live active & 15s sliding transfer rates
         samples = [
@@ -2397,6 +2498,11 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
     @app.post("/api/import")
     async def api_import(payload: ImportRequest):
+        target_group: NodeGroup | None = None
+        if payload.group_id:
+            target_group = next((item for item in app_state.node_groups if item.id == payload.group_id), None)
+            if not target_group:
+                raise HTTPException(status_code=404, detail="指定的目标分组不存在")
         try:
             result = await import_nodes(url=payload.url, text=payload.text, raw_proxy_protocol=payload.raw_proxy_protocol)
         except Exception as exc:
@@ -2406,13 +2512,26 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
             if result.warnings:
                 detail += ": " + "; ".join(result.warnings)
             raise HTTPException(status_code=400, detail=detail)
+        custom_group_name = (payload.group_name or "").strip()
+        imported_tags = [node.tag for node in result.nodes]
         if payload.url:
             source = next((item for item in app_state.subscription_sources if item.url == payload.url), None)
             if source is None:
-                source = SubscriptionSource(name=source_display_name(payload.url), url=payload.url)
+                source = SubscriptionSource(
+                    name=custom_group_name or source_display_name(payload.url),
+                    url=payload.url,
+                )
                 app_state.subscription_sources.append(source)
+            elif custom_group_name:
+                source.name = custom_group_name
             sync_stats = _sync_subscription_nodes(source, result.nodes)
             group = sync_stats["group"]
+            if custom_group_name:
+                group.name = custom_group_name
+                group.updated_at = utc_now_iso()
+            if target_group and target_group.id != group.id:
+                target_group.node_tags = list(dict.fromkeys([*target_group.node_tags, *imported_tags]))
+                target_group.updated_at = utc_now_iso()
             source.last_refresh_at = utc_now_iso()
             source.last_error = None
             source.last_count = result.count
@@ -2432,7 +2551,8 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
                     logger.warning("Engine auto-reload after subscription import failed", exc_info=True)
             return {
                 "ok": True,
-                "group_id": group.id,
+                "group_id": target_group.id if target_group else group.id,
+                "subscription_group_id": group.id,
                 "added": sync_stats["added"],
                 "updated": sync_stats["updated"],
                 "removed": sync_stats["removed"],
@@ -2445,14 +2565,19 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         for node in result.nodes:
             existing[node.tag] = _preserve_custom_name(existing.get(node.tag), node)
         app_state.nodes = list(existing.values())
-        group = NodeGroup(
-            name=f"粘贴导入 {time.strftime('%m/%d %H:%M')}",
-            kind="import_batch",
-            node_tags=[node.tag for node in result.nodes],
-        )
-        app_state.node_groups.append(group)
+        if target_group:
+            target_group.node_tags = list(dict.fromkeys([*target_group.node_tags, *imported_tags]))
+            target_group.updated_at = utc_now_iso()
+            group = target_group
+        else:
+            group = NodeGroup(
+                name=custom_group_name or f"粘贴导入 {time.strftime('%m/%d %H:%M')}",
+                kind="import_batch",
+                node_tags=list(dict.fromkeys(imported_tags)),
+            )
+            app_state.node_groups.append(group)
         await save_async()
-        return {"ok": True, "group_id": group.id, **result.model_dump()}
+        return {"ok": True, "group_id": group.id, "group_name": group.name, **result.model_dump()}
 
     def group_payload(group: NodeGroup) -> dict:
         known_tags = {node.tag for node in app_state.nodes}
@@ -2495,15 +2620,54 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         group = next((item for item in app_state.node_groups if item.id == group_id), None)
         if not group:
             raise HTTPException(status_code=404, detail="Node group not found")
+        name = payload.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="分组名称不能为空")
         tags = list(dict.fromkeys(payload.node_tags))
         missing = sorted(set(tags) - set(node_by_tag()))
         if missing:
             raise HTTPException(status_code=400, detail=f"Unknown group node: {', '.join(missing)}")
-        group.name = payload.name.strip()
+        group.name = name
         group.node_tags = tags
         group.updated_at = utc_now_iso()
+        if group.kind == "subscription" and group.source_id:
+            source = next((item for item in app_state.subscription_sources if item.id == group.source_id), None)
+            if source:
+                source.name = name
+                source.updated_at = utc_now_iso()
+                sync_legacy_subscription()
         await save_async()
         return {"ok": True, "group": group_payload(group)}
+
+    @app.post("/api/groups/{group_id}/members")
+    async def update_node_group_members(group_id: str, payload: NodeGroupMembersRequest):
+        group = next((item for item in app_state.node_groups if item.id == group_id), None)
+        if not group:
+            raise HTTPException(status_code=404, detail="Node group not found")
+        known = set(node_by_tag())
+        add_tags = list(dict.fromkeys(tag for tag in payload.add_tags if tag))
+        missing = sorted(set(add_tags) - known)
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Unknown group node: {', '.join(missing)}")
+        remove_set = set(payload.remove_tags)
+        before_set = set(group.node_tags)
+        merged = [tag for tag in group.node_tags if tag in known and tag not in remove_set]
+        added_count = 0
+        for tag in add_tags:
+            if tag not in merged and tag not in remove_set:
+                merged.append(tag)
+                if tag not in before_set:
+                    added_count += 1
+        removed_count = len(before_set & remove_set)
+        group.node_tags = merged
+        group.updated_at = utc_now_iso()
+        await save_async()
+        return {
+            "ok": True,
+            "group": group_payload(group),
+            "added": added_count,
+            "removed": removed_count,
+        }
 
     @app.delete("/api/groups/{group_id}")
     async def delete_node_group(group_id: str):
@@ -3582,32 +3746,43 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
     def validate_pool_request(payload: PoolUpsertRequest, *, pool_id: str | None = None) -> ProxyPool:
         if payload.policy not in {"round_robin", "weighted_round_robin", "time_window"}:
-            raise HTTPException(status_code=400, detail="Unsupported pool policy")
+            raise HTTPException(status_code=400, detail="不支持的节点池调度策略")
+        name = payload.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="节点池名称不能为空")
         known = node_by_tag()
         tags = [member.node_tag for member in payload.members]
         missing = sorted(set(tags) - set(known))
         if missing:
-            raise HTTPException(status_code=400, detail=f"Unknown pool node: {', '.join(missing)}")
+            raise HTTPException(status_code=400, detail=f"包含不存在的节点：{', '.join(missing)}")
         if len(tags) != len(set(tags)):
-            raise HTTPException(status_code=400, detail="A pool cannot include the same node twice")
+            raise HTTPException(status_code=400, detail="同一节点池内不能重复添加相同节点")
         if payload.enabled and not any(member.enabled and not member.draining for member in payload.members):
-            raise HTTPException(status_code=400, detail="An enabled pool requires at least one active member")
-        occupied = {int(port) for port in app_state.port_mappings}
-        occupied.update(pool.listen_port for pool in app_state.pools if pool.id != pool_id)
-        occupied.update(listener.listen_port for listener in app_state.relay_listeners)
-        if payload.listen_port in occupied:
-            raise HTTPException(status_code=409, detail=f"Port {payload.listen_port} is already assigned")
+            raise HTTPException(status_code=400, detail="启用的节点池至少需要 1 个活跃成员")
+
+        port = int(payload.listen_port)
+        conflict_pool = next((pool for pool in app_state.pools if pool.id != pool_id and pool.listen_port == port), None)
+        if conflict_pool:
+            raise HTTPException(status_code=409, detail=f"端口 {port} 已被节点池「{conflict_pool.name}」占用")
+        if str(port) in app_state.port_mappings:
+            raise HTTPException(status_code=409, detail=f"端口 {port} 已被本地端口映射占用")
+        conflict_relay = next((listener for listener in app_state.relay_listeners if listener.listen_port == port), None)
+        if conflict_relay:
+            raise HTTPException(status_code=409, detail=f"端口 {port} 已被链式中转入口「{conflict_relay.name}」占用")
         reserved = reserved_ports()
-        if payload.listen_port in reserved:
+        if port in reserved:
             raise HTTPException(
                 status_code=409,
-                detail=f"Port {payload.listen_port} is reserved ({reserved[payload.listen_port][1]})",
+                detail=f"端口 {port} 为系统保留端口（{reserved[port][1]}）",
             )
-        now = utc_now_iso()
         old = next((pool for pool in app_state.pools if pool.id == pool_id), None)
+        if (old is None or old.listen_port != port) and not _can_bind_tcp_port(port):
+            raise HTTPException(status_code=409, detail=f"端口 {port} 已被系统其他进程占用，请点击「推荐空闲端口」更换")
+
+        now = utc_now_iso()
         return ProxyPool(
-            id=pool_id or ProxyPool(name=payload.name, listen_port=payload.listen_port).id,
-            name=payload.name.strip(), listen_port=payload.listen_port, policy=payload.policy,
+            id=pool_id or ProxyPool(name=name, listen_port=port).id,
+            name=name, listen_port=port, policy=payload.policy,
             rotation_interval_seconds=payload.rotation_interval_seconds,
             enabled=payload.enabled, members=payload.members,
             created_at=old.created_at if old else now, updated_at=now,
@@ -3617,7 +3792,7 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         if not engine_manager.status().running:
             return
         if node_test_running():
-            raise HTTPException(status_code=409, detail="A node test is running. Wait for it to finish before restarting the engine.")
+            raise HTTPException(status_code=409, detail="当前有节点测速正在运行，请等待测速结束后再保存节点池。")
         if runtime_ports():
             await restart_runtime()
         else:
@@ -3627,24 +3802,46 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
 
     def require_pool_router() -> None:
         if not pool_router.available():
-            raise HTTPException(status_code=409, detail="Pool Router is not installed. Run the install script after installing Go.")
+            raise HTTPException(status_code=409, detail="Pool Router 未安装，请先运行安装脚本构建 Go Router。")
 
     @app.get("/api/pools")
     async def pools(request: Request):
         refresh_state_from_disk()
         return {"router": pool_router.payload(), "pools": [pool_payload(pool, request) for pool in app_state.pools]}
 
+    @app.get("/api/pools/suggest-port")
+    async def suggest_pool_port(start_port: int = 8201):
+        refresh_state_from_disk()
+        start = max(1024, min(65535, int(start_port)))
+        if engine_manager.status().running and router_mode() and pool_router.payload().get("running"):
+            try:
+                await refresh_router_listener_ports()
+            except PoolRouterError:
+                pass
+        allocated = await asyncio.to_thread(allocate_available_ports, start, 1, [], [])
+        ports_found = allocated.get("ports") or []
+        if not ports_found:
+            raise HTTPException(status_code=409, detail="未能找到空闲端口，请手动指定 1024-65535 范围内的端口")
+        return {"ok": True, "port": int(ports_found[0])}
+
     @app.post("/api/pools")
     async def create_pool(payload: PoolUpsertRequest, request: Request):
         require_pool_router()
         pool = validate_pool_request(payload)
+        prev_pools = [item.model_copy(deep=True) for item in app_state.pools]
         app_state.pools.append(pool)
         await save_async()
         try:
             await restart_for_pool_change()
+        except HTTPException:
+            app_state.pools = prev_pools
+            await save_async()
+            raise
         except (ConfigError, EngineError, PoolRouterError) as exc:
-            raise HTTPException(status_code=400, detail=f"Pool saved, but runtime restart failed: {exc}") from exc
-        await asyncio.to_thread(traffic_store.event, "pool_created", f"Created pool {pool.name}", entity_type="pool", entity_id=pool.id)
+            app_state.pools = prev_pools
+            await save_async()
+            raise HTTPException(status_code=400, detail=f"节点池创建已回滚，引擎重载失败：{exc}") from exc
+        await asyncio.to_thread(traffic_store.event, "pool_created", f"创建节点池「{pool.name}」(:{pool.listen_port})", entity_type="pool", entity_id=pool.id)
         return {"ok": True, "pool": pool_payload(pool, request)}
 
     @app.put("/api/pools/{pool_id}")
@@ -3652,15 +3849,22 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         require_pool_router()
         index = next((i for i, pool in enumerate(app_state.pools) if pool.id == pool_id), None)
         if index is None:
-            raise HTTPException(status_code=404, detail="Pool not found")
+            raise HTTPException(status_code=404, detail="节点池不存在")
         pool = validate_pool_request(payload, pool_id=pool_id)
+        prev_pools = [item.model_copy(deep=True) for item in app_state.pools]
         app_state.pools[index] = pool
         await save_async()
         try:
             await restart_for_pool_change()
+        except HTTPException:
+            app_state.pools = prev_pools
+            await save_async()
+            raise
         except (ConfigError, EngineError, PoolRouterError) as exc:
-            raise HTTPException(status_code=400, detail=f"Pool saved, but runtime restart failed: {exc}") from exc
-        await asyncio.to_thread(traffic_store.event, "pool_updated", f"Updated pool {pool.name}", entity_type="pool", entity_id=pool.id)
+            app_state.pools = prev_pools
+            await save_async()
+            raise HTTPException(status_code=400, detail=f"节点池更新已回滚，引擎重载失败：{exc}") from exc
+        await asyncio.to_thread(traffic_store.event, "pool_updated", f"更新节点池「{pool.name}」(:{pool.listen_port})", entity_type="pool", entity_id=pool.id)
         return {"ok": True, "pool": pool_payload(pool, request)}
 
     @app.patch("/api/pools/{pool_id}/enabled")
@@ -3668,22 +3872,29 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         require_pool_router()
         pool = next((item for item in app_state.pools if item.id == pool_id), None)
         if not pool:
-            raise HTTPException(status_code=404, detail="Pool not found")
+            raise HTTPException(status_code=404, detail="节点池不存在")
         if payload.enabled and not any(member.enabled and not member.draining for member in pool.members):
-            raise HTTPException(status_code=400, detail="An enabled pool requires at least one active member")
+            raise HTTPException(status_code=400, detail="启用的节点池至少需要 1 个活跃成员")
         if pool.enabled == payload.enabled:
             return {"ok": True, "pool": pool_payload(pool, request)}
         if not payload.enabled and any(r.enabled and r.target_type == "pool" and r.target_pool_id == pool_id for r in app_state.relay_routes):
             raise HTTPException(status_code=409, detail="仍有启用的中转节点路由使用该节点池，请先停用或切换对应中转节点")
+        prev_pools = [item.model_copy(deep=True) for item in app_state.pools]
         pool.enabled = payload.enabled
         pool.updated_at = utc_now_iso()
         await save_async()
         try:
             await restart_for_pool_change()
+        except HTTPException:
+            app_state.pools = prev_pools
+            await save_async()
+            raise
         except (ConfigError, EngineError, PoolRouterError) as exc:
-            raise HTTPException(status_code=400, detail=f"Pool state saved, but runtime update failed: {exc}") from exc
+            app_state.pools = prev_pools
+            await save_async()
+            raise HTTPException(status_code=400, detail=f"节点池状态变更已回滚，引擎重载失败：{exc}") from exc
         action = "pool_enabled" if pool.enabled else "pool_disabled"
-        message = f"Enabled pool {pool.name}" if pool.enabled else f"Disabled pool {pool.name}"
+        message = f"启用节点池「{pool.name}」" if pool.enabled else f"停用节点池「{pool.name}」"
         await asyncio.to_thread(traffic_store.event, action, message, entity_type="pool", entity_id=pool.id)
         return {"ok": True, "pool": pool_payload(pool, request)}
 
@@ -3691,12 +3902,12 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     async def advance_pool(pool_id: str):
         pool = next((item for item in app_state.pools if item.id == pool_id), None)
         if not pool:
-            raise HTTPException(status_code=404, detail="Pool not found")
+            raise HTTPException(status_code=404, detail="节点池不存在")
         try:
             result = await pool_router.advance(f"pool-{pool_id}")
         except PoolRouterError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        await asyncio.to_thread(traffic_store.event, "pool_advanced", f"Advanced next selection for {pool.name}", entity_type="pool", entity_id=pool.id)
+        await asyncio.to_thread(traffic_store.event, "pool_advanced", f"手动切换「{pool.name}」下一出口成员", entity_type="pool", entity_id=pool.id)
         return result
 
     @app.post("/api/pools/{pool_id}/members/{node_tag}/drain")
@@ -3704,37 +3915,54 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
         require_pool_router()
         pool = next((item for item in app_state.pools if item.id == pool_id), None)
         if not pool:
-            raise HTTPException(status_code=404, detail="Pool not found")
+            raise HTTPException(status_code=404, detail="节点池不存在")
         member = next((item for item in pool.members if item.node_tag == node_tag), None)
         if not member:
-            raise HTTPException(status_code=404, detail="Pool member not found")
+            raise HTTPException(status_code=404, detail="节点池成员不存在")
+        prev_pools = [item.model_copy(deep=True) for item in app_state.pools]
         member.draining = payload.draining
         pool.updated_at = utc_now_iso()
         if pool.enabled and not any(item.enabled and not item.draining for item in pool.members):
-            raise HTTPException(status_code=400, detail="A pool requires at least one active member")
+            app_state.pools = prev_pools
+            raise HTTPException(status_code=400, detail="启用的节点池至少需要 1 个活跃成员")
         await save_async()
         try:
             await restart_for_pool_change()
+        except HTTPException:
+            app_state.pools = prev_pools
+            await save_async()
+            raise
         except (ConfigError, EngineError, PoolRouterError) as exc:
-            raise HTTPException(status_code=400, detail=f"Member updated, but runtime restart failed: {exc}") from exc
-        action = "drained" if payload.draining else "reactivated"
-        await asyncio.to_thread(traffic_store.event, "pool_member_state", f"{action}: {node_tag}", entity_type="pool", entity_id=pool.id)
+            app_state.pools = prev_pools
+            await save_async()
+            raise HTTPException(status_code=400, detail=f"成员排空状态已回滚，引擎重载失败：{exc}") from exc
+        action = "排空成员" if payload.draining else "恢复成员"
+        node_obj = node_by_tag().get(node_tag)
+        node_label = node_obj.name if node_obj else node_tag
+        await asyncio.to_thread(traffic_store.event, "pool_member_state", f"节点池「{pool.name}」{action}：{node_label}", entity_type="pool", entity_id=pool.id)
         return {"ok": True, "pool": pool_payload(pool)}
 
     @app.delete("/api/pools/{pool_id}")
     async def delete_pool(pool_id: str):
         pool = next((item for item in app_state.pools if item.id == pool_id), None)
         if not pool:
-            raise HTTPException(status_code=404, detail="Pool not found")
+            raise HTTPException(status_code=404, detail="节点池不存在")
         if any(r.enabled and r.target_type == "pool" and r.target_pool_id == pool_id for r in app_state.relay_routes):
             raise HTTPException(status_code=409, detail="仍有启用的中转节点路由使用该节点池，请先解绑对应中转节点")
+        prev_pools = [item.model_copy(deep=True) for item in app_state.pools]
         app_state.pools = [item for item in app_state.pools if item.id != pool_id]
         await save_async()
         try:
             await restart_for_pool_change()
+        except HTTPException:
+            app_state.pools = prev_pools
+            await save_async()
+            raise
         except (ConfigError, EngineError, PoolRouterError) as exc:
-            raise HTTPException(status_code=400, detail=f"Pool removed, but runtime restart failed: {exc}") from exc
-        await asyncio.to_thread(traffic_store.event, "pool_deleted", f"Deleted pool {pool.name}", entity_type="pool", entity_id=pool.id)
+            app_state.pools = prev_pools
+            await save_async()
+            raise HTTPException(status_code=400, detail=f"节点池删除已回滚，引擎重载失败：{exc}") from exc
+        await asyncio.to_thread(traffic_store.event, "pool_deleted", f"删除节点池「{pool.name}」(:{pool.listen_port})", entity_type="pool", entity_id=pool.id)
         return {"ok": True}
 
     def traffic_seconds(value: str) -> int:
@@ -3762,31 +3990,103 @@ def create_app(store: StateStore | None = None, engine: EngineManager | None = N
     async def traffic_entities(type: str = "port", range: str = "24h"):
         if type not in {"port", "pool", "relay", "node"}:
             raise HTTPException(status_code=400, detail="Invalid traffic entity type")
-        values = await asyncio.to_thread(traffic_store.entities, type, traffic_seconds(range))
+        db_rows = await asyncio.to_thread(traffic_store.entities, type, traffic_seconds(range))
+        running = engine_manager.status().running
+        live_map: dict[str, int] = (clash_conn_tracker.get(f"live_{type}_active") or {}) if running else {}
+        by_id: dict[str, dict] = {}
+        for row in db_rows:
+            eid = str(row["entity_id"])
+            by_id[eid] = {
+                "entity_id": eid,
+                "upload": int(row.get("upload") or 0),
+                "download": int(row.get("download") or 0),
+                "active_peak": int(row.get("active") or 0),
+                "active": int(live_map.get(eid, 0)),
+                "last_activity": row.get("last_activity"),
+            }
+
+        def _ensure_entry(eid: str) -> dict:
+            entry = by_id.get(eid)
+            if entry is None:
+                entry = {
+                    "entity_id": eid,
+                    "upload": 0,
+                    "download": 0,
+                    "active_peak": 0,
+                    "active": int(live_map.get(eid, 0)),
+                    "last_activity": None,
+                }
+                by_id[eid] = entry
+            return entry
+
+        if type == "port":
+            for port_str in app_state.port_mappings:
+                _ensure_entry(str(port_str))
+        elif type == "pool":
+            for pool in app_state.pools:
+                _ensure_entry(pool.id)
+        elif type == "relay":
+            for route in app_state.relay_routes:
+                _ensure_entry(route.id)
+        else:
+            for ntag in live_map:
+                _ensure_entry(ntag)
+
         names = {node.tag: node.name for node in app_state.nodes}
         pools_by_id = {pool.id: pool for pool in app_state.pools}
         routes_by_id = {route.id: route for route in app_state.relay_routes}
         listeners_by_id = {item.id: item for item in app_state.relay_listeners}
-        for item in values:
+        values: list[dict] = []
+        for eid, item in by_id.items():
             if type == "port":
-                mapping = app_state.port_mappings.get(item["entity_id"])
-                item["name"] = names.get(mapping.node_tag) if mapping else item["entity_id"]
+                mapping = app_state.port_mappings.get(eid)
+                item["name"] = names.get(mapping.node_tag) if mapping else eid
+                item["enabled"] = bool(mapping)
             elif type == "pool":
-                item["name"] = pools_by_id.get(item["entity_id"]).name if item["entity_id"] in pools_by_id else item["entity_id"]
+                pool_obj = pools_by_id.get(eid)
+                if pool_obj:
+                    item["name"] = pool_obj.name
+                    item["port"] = pool_obj.listen_port
+                    item["enabled"] = pool_obj.enabled
+                else:
+                    item["name"] = eid
+                    item["enabled"] = False
             elif type == "relay":
-                route = routes_by_id.get(item["entity_id"])
+                route = routes_by_id.get(eid)
                 if route:
                     listener = listeners_by_id.get(route.listener_id)
                     port_label = listener.public_port or listener.listen_port if listener else None
                     item["name"] = route.name or route.auth_user or route.id
+                    item["enabled"] = bool(route.enabled and listener and listener.enabled)
+                    item["target_type"] = route.target_type
+                    if route.target_type == "direct":
+                        item["target_label"] = "VPS 直连"
+                    elif route.target_type == "node":
+                        item["target_label"] = names.get(route.target_node_tag, route.target_node_tag or "单节点")
+                    elif route.target_type == "pool":
+                        pool_obj = pools_by_id.get(route.target_pool_id)
+                        item["target_label"] = f"节点池: {pool_obj.name}" if pool_obj else "节点池"
+                    elif route.target_type == "selector":
+                        item["target_label"] = "热切换组"
                     if port_label:
                         item["port"] = port_label
                     if listener:
                         item["protocol"] = listener.protocol
                 else:
-                    item["name"] = item["entity_id"]
+                    item["name"] = eid
+                    item["enabled"] = False
             else:
-                item["name"] = names.get(item["entity_id"], item["entity_id"])
+                item["name"] = names.get(eid, eid)
+            values.append(item)
+
+        values.sort(
+            key=lambda row: (
+                -(int(row.get("upload") or 0) + int(row.get("download") or 0)),
+                -int(row.get("active") or 0),
+                0 if row.get("enabled", True) else 1,
+                str(row.get("name") or row.get("entity_id") or "").lower(),
+            )
+        )
         return {"type": type, "range": range, "items": values}
 
     @app.get("/api/traffic/entities/{entity_type}/{entity_id}")

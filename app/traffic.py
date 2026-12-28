@@ -60,6 +60,7 @@ class TrafficStore:
                 );
                 CREATE INDEX IF NOT EXISTS traffic_bucket_lookup ON traffic_bucket(entity_type, bucket_start);
                 CREATE INDEX IF NOT EXISTS traffic_event_lookup ON traffic_event(created_at DESC);
+                DELETE FROM traffic_bucket WHERE upload = 0 AND download = 0 AND active_peak = 0;
                 """
             )
 
@@ -75,6 +76,8 @@ class TrafficStore:
                 "ON CONFLICT(source_key) DO UPDATE SET upload=excluded.upload, download=excluded.download, updated_at=excluded.updated_at",
                 (source_key, upload, download, now),
             )
+            if up_delta == 0 and down_delta == 0 and active <= 0 and selections <= 0:
+                return
             db.execute(
                 "INSERT INTO traffic_bucket(entity_type, entity_id, bucket_start, upload, download, selections, active_peak) VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(entity_type, entity_id, bucket_start) DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download, selections=MAX(selections, excluded.selections), active_peak=MAX(active_peak, excluded.active_peak)",
@@ -88,9 +91,13 @@ class TrafficStore:
         now = now or int(time.time())
         bucket = now - (now % 60)
         rows = [
-            (entity_type, entity_id, bucket, max(0, int(up)), max(0, int(down)), max(0, int(active)))
+            (entity_type, entity_id, bucket, u, d, a)
             for entity_type, entity_id, up, down, active in entries
+            for u, d, a in ((max(0, int(up)), max(0, int(down)), max(0, int(active))),)
+            if u > 0 or d > 0 or a > 0
         ]
+        if not rows:
+            return
         with self._connect() as db:
             db.executemany(
                 "INSERT INTO traffic_bucket(entity_type, entity_id, bucket_start, upload, download, selections, active_peak) VALUES (?, ?, ?, ?, ?, 0, ?) "
@@ -112,7 +119,16 @@ class TrafficStore:
     def entities(self, entity_type: str, seconds: int) -> list[dict[str, Any]]:
         since = int(time.time()) - seconds
         with self._connect() as db:
-            rows = db.execute("SELECT entity_id, SUM(upload) upload, SUM(download) download, MAX(active_peak) active, MAX(bucket_start) last_activity FROM traffic_bucket WHERE entity_type = ? AND bucket_start >= ? GROUP BY entity_id ORDER BY (SUM(upload)+SUM(download)) DESC", (entity_type, since)).fetchall()
+            rows = db.execute(
+                "SELECT entity_id, SUM(upload) upload, SUM(download) download, MAX(active_peak) active, "
+                "MAX(CASE WHEN upload > 0 OR download > 0 OR active_peak > 0 THEN bucket_start END) last_activity "
+                "FROM traffic_bucket "
+                "WHERE entity_type = ? AND bucket_start >= ? "
+                "GROUP BY entity_id "
+                "HAVING SUM(upload) > 0 OR SUM(download) > 0 OR MAX(active_peak) > 0 "
+                "ORDER BY (SUM(upload)+SUM(download)) DESC",
+                (entity_type, since),
+            ).fetchall()
         return [dict(row) for row in rows]
 
     def detail(self, entity_type: str, entity_id: str, seconds: int) -> dict[str, Any]:
@@ -124,10 +140,13 @@ class TrafficStore:
         return {"entity_type": entity_type, "entity_id": entity_id, "upload": upload, "download": download, "series": [dict(row) for row in rows]}
 
     def prune(self, retention_seconds: int = TRAFFIC_RETENTION_SECONDS, now: int | None = None) -> int:
-        """Delete buckets and events older than the retention window."""
+        """Delete buckets and events older than the retention window (plus empty idle rows)."""
         cutoff = int(now or time.time()) - retention_seconds
         with self._connect() as db:
-            removed = db.execute("DELETE FROM traffic_bucket WHERE bucket_start < ?", (cutoff,)).rowcount
+            removed = db.execute(
+                "DELETE FROM traffic_bucket WHERE bucket_start < ? OR (upload = 0 AND download = 0 AND active_peak = 0)",
+                (cutoff,),
+            ).rowcount
             db.execute("DELETE FROM traffic_event WHERE created_at < ?", (cutoff,))
         return removed
 

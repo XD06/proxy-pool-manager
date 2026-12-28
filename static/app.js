@@ -22,9 +22,15 @@ let activeLocalProxyCheckJobId = null;
 let pools = [];
 let trafficRange = localStorage.getItem("proxyPoolManager.trafficRange") || "24h";
 let trafficEntityType = "port";
+let _trafficEntityUserPicked = false;
 let trafficSearchQuery = "";
 let poolEditorMembers = new Map();
 let poolMemberSearchQuery = "";
+let poolMemberGroupFilter = "";
+let _poolSubmitting = false;
+let _poolPortCheckSeq = 0;
+let _groupEditorState = null;
+let _addToGroupTags = [];
 let nodeGroups = [];
 let subscriptionSources = [];
 let nodePageItems = [];
@@ -902,9 +908,46 @@ function renderNodeGroups() {
           <span>${escapeHtml(group.name)}</span>
           <small>${escapeHtml(delayLabel)}</small>
         </button>
+        <button type="button" class="node-group-edit-icon" data-node-group-edit="${escapeHtml(group.id)}" aria-label="编辑分组 ${escapeHtml(group.name)}" title="重命名与管理成员">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+        </button>
         ${group.kind !== "subscription" ? `<button type="button" class="node-group-del-icon" data-node-group-delete="${escapeHtml(group.id)}" aria-label="删除分组 ${escapeHtml(group.name)}" title="删除分组">×</button>` : ""}
       </div>`;
   }).join("") : `<div class="node-group-empty">导入后自动生成分组</div>`;
+  populateImportGroupSelectors();
+}
+
+function populateImportGroupSelectors() {
+  const textSel = $("importTextGroupSelect");
+  if (textSel) {
+    const prev = textSel.value || "__new__";
+    const opts = [
+      `<option value="__new__">新建分组（自动或自定义命名）</option>`,
+      ...nodeGroups.map((g) => `<option value="${escapeHtml(g.id)}">加入已有：${escapeHtml(g.name)} (${g.node_count})</option>`)
+    ];
+    textSel.innerHTML = opts.join("");
+    if (prev !== "__new__" && nodeGroups.some((g) => g.id === prev)) {
+      textSel.value = prev;
+    } else {
+      textSel.value = "__new__";
+    }
+    $("importTextGroupNameWrap")?.classList.toggle("hidden", textSel.value !== "__new__");
+  }
+  const urlSel = $("importUrlTargetGroup");
+  if (urlSel) {
+    const prev = urlSel.value || "";
+    const manualGroups = nodeGroups.filter((g) => g.kind !== "subscription");
+    const opts = [
+      `<option value="">仅归入独立订阅分组</option>`,
+      ...manualGroups.map((g) => `<option value="${escapeHtml(g.id)}">同时并入：${escapeHtml(g.name)} (${g.node_count})</option>`)
+    ];
+    urlSel.innerHTML = opts.join("");
+    if (prev && manualGroups.some((g) => g.id === prev)) {
+      urlSel.value = prev;
+    } else {
+      urlSel.value = "";
+    }
+  }
 }
 
 function renderNodePagination() {
@@ -922,14 +965,22 @@ function renderNodePagination() {
 function renderGroupManager() {
   _nodeTableFingerprint = "";
   const target = $("nodeTable");
-  target.innerHTML = nodeGroups.length ? `<div class="group-manager-list">${nodeGroups.map((group) => `
+  const headBar = `
+    <div class="group-manager-toolbar">
+      <div>
+        <strong>节点分组</strong>
+        <span class="muted">共 ${nodeGroups.length} 个分组 · 支持重命名、自由增删成员及导入直归分组</span>
+      </div>
+      <button type="button" class="primary" data-group-create-modal="1">+ 新建分组</button>
+    </div>`;
+  target.innerHTML = `${headBar}${nodeGroups.length ? `<div class="group-manager-list">${nodeGroups.map((group) => `
     <article class="group-manager-card">
       <header class="group-card-head">
         <div class="group-card-title">
-          <strong>${escapeHtml(group.name)}</strong>
+          <strong title="${escapeHtml(group.name)}">${escapeHtml(group.name)}</strong>
           <span class="group-kind-pill">${groupKindLabel(group.kind)} · ${group.node_count} 个节点</span>
         </div>
-        <span class="group-card-date">${group.created_at ? new Date(group.created_at).toLocaleDateString() : "—"}</span>
+        <span class="group-card-date mono">${group.created_at ? new Date(group.created_at).toLocaleDateString() : "—"}</span>
       </header>
       <div class="group-card-stats">
         <div><b class="ok">${group.healthy_count}</b><span>可用</span></div>
@@ -938,13 +989,14 @@ function renderGroupManager() {
       </div>
       <footer class="group-card-foot">
         <span class="muted">${group.pool_count ? `已被 ${group.pool_count} 个节点池引用` : "尚未加入节点池"}</span>
-        <div>
+        <div class="group-card-actions">
+          <button type="button" data-node-group-edit="${escapeHtml(group.id)}">编辑 / 成员</button>
           <button type="button" data-node-group-open="${escapeHtml(group.id)}">打开节点</button>
           <button type="button" data-node-group-assign="${escapeHtml(group.id)}">分配端口</button>
-          ${group.kind !== "subscription" ? `<button type="button" data-node-group-delete="${escapeHtml(group.id)}">删除</button>` : ""}
+          ${group.kind !== "subscription" ? `<button type="button" class="danger-soft" data-node-group-delete="${escapeHtml(group.id)}">删除</button>` : ""}
         </div>
       </footer>
-    </article>`).join("")}</div>` : `<div class="empty"><strong>还没有分组</strong><span>订阅和每次粘贴导入会自动形成分组；也可以从当前选择建立手动分组。</span></div>`;
+    </article>`).join("")}</div>` : `<div class="empty"><strong>还没有分组</strong><span>点击右上角「+ 新建分组」自由归类节点，或在导入代理/订阅时直接指定分组。</span></div>`}`;
 }
 
 function renderSubscriptionSources() {
@@ -1084,19 +1136,35 @@ function renderNodeTable() {
   // Do not auto-select visible nodes on render: selection is owned by the
   // checkbox change handlers and cleared on page change.
   const allChecked = visible.every((node) => selectedNodePageTags.has(node.tag));
+  const activeGroupObj = activeNodeGroupId ? nodeGroups.find((g) => g.id === activeNodeGroupId) : null;
+  const bulkGroupBtns = `
+    <div class="node-grid-bulk-actions">
+      <button type="button" class="node-bulk-btn" data-open-add-to-group="1">加入分组</button>
+      ${activeGroupObj ? `<button type="button" class="node-bulk-btn" data-remove-from-active-group="1" title="仅从当前分组移出，不会删除节点">移出此分组</button>` : ""}
+    </div>`;
   if (nodeLayoutMode === "grid") {
     table.innerHTML = `
       <div class="node-grid-bar">
-        <label class="node-grid-select-all"><input id="checkAllNodes" type="checkbox" aria-label="选择本页全部节点" ${allChecked ? "checked" : ""}><span>全选本页 (${visible.length})</span></label>
-        <span>点击节点卡片「测速」可单测 · 悬停查看出口与完整响应</span>
+        <div class="node-grid-bar-left">
+          <label class="node-grid-select-all"><input id="checkAllNodes" type="checkbox" aria-label="选择本页全部节点" ${allChecked ? "checked" : ""}><span>全选本页 (${visible.length})</span></label>
+          ${bulkGroupBtns}
+        </div>
+        <span class="node-grid-hint">点击节点卡片「测速」可单测 · 勾选后可批量加入分组</span>
       </div>
       <div class="node-grid">${visible.map(nodeCardHtml).join("")}</div>`;
     renderNodePagination();
     return;
   }
   table.innerHTML = `
+    <div class="node-grid-bar">
+      <div class="node-grid-bar-left">
+        <label class="node-grid-select-all"><input id="checkAllNodes" type="checkbox" aria-label="选择本页全部节点" ${allChecked ? "checked" : ""}><span>全选本页 (${visible.length})</span></label>
+        ${bulkGroupBtns}
+      </div>
+      <span class="node-grid-hint">双击节点名称可快速重命名</span>
+    </div>
     <table class="node-data-table">
-      <thead><tr><th><input id="checkAllNodes" type="checkbox" aria-label="选择本页全部节点" ${allChecked ? "checked" : ""}></th><th>节点</th><th>协议</th><th>服务器</th><th>健康</th><th>出口与地区</th><th>测试结果</th></tr></thead>
+      <thead><tr><th>选</th><th>节点</th><th>协议</th><th>服务器</th><th>健康</th><th>出口与地区</th><th>测试结果</th></tr></thead>
       <tbody>${visible.map((node) => `
         <tr data-node-tag="${escapeHtml(node.tag)}">
           <td data-label="选择"><input type="checkbox" name="node_select" class="node-check" data-tag="${escapeHtml(node.tag)}" aria-label="选择节点 ${escapeHtml(node.name)}" ${selectedNodePageTags.has(node.tag) ? "checked" : ""}></td>
@@ -1790,6 +1858,130 @@ function formatTrafficRate(value) {
   return `${formatTraffic(value)}/s`;
 }
 
+function aggregateTrafficSeries(rawSeries = [], range = "24h") {
+  if (!Array.isArray(rawSeries) || !rawSeries.length) {
+    return { bins: [], stepSec: 60 };
+  }
+  const sorted = [...rawSeries]
+    .map((item) => ({
+      t: Number(item.bucket_start || 0),
+      download: Math.max(0, Number(item.download || 0)),
+      upload: Math.max(0, Number(item.upload || 0)),
+    }))
+    .filter((item) => item.t > 0)
+    .sort((a, b) => a.t - b.t);
+  if (!sorted.length) return { bins: [], stepSec: 60 };
+
+  const firstT = sorted[0].t;
+  const lastT = sorted[sorted.length - 1].t;
+  const spanSec = Math.max(0, lastT - firstT);
+
+  let stepSec = 60;
+  if (range === "30d") stepSec = spanSec > 3 * 86400 ? 12 * 3600 : (spanSec > 6 * 3600 ? 3600 : 300);
+  else if (range === "7d") stepSec = spanSec > 86400 ? 3 * 3600 : (spanSec > 3 * 3600 ? 1800 : 300);
+  else if (range === "24h") stepSec = spanSec > 4 * 3600 ? 1800 : (spanSec > 3600 ? 300 : 60);
+  else stepSec = spanSec > 1800 ? 120 : 60;
+
+  const map = new Map();
+  for (const item of sorted) {
+    const key = item.t - (item.t % stepSec);
+    const cur = map.get(key) || { bucket_start: key, bucket_end: key + stepSec, download: 0, upload: 0 };
+    cur.download += item.download;
+    cur.upload += item.upload;
+    map.set(key, cur);
+  }
+
+  const startKey = firstT - (firstT % stepSec);
+  const endKey = lastT - (lastT % stepSec);
+  const maxBins = 96;
+  const expectedBins = Math.floor((endKey - startKey) / stepSec) + 1;
+  if (expectedBins > maxBins) {
+    const scale = Math.ceil(expectedBins / 64);
+    const biggerStep = stepSec * scale;
+    const coarse = new Map();
+    for (const item of sorted) {
+      const key = item.t - (item.t % biggerStep);
+      const cur = coarse.get(key) || { bucket_start: key, bucket_end: key + biggerStep, download: 0, upload: 0 };
+      cur.download += item.download;
+      cur.upload += item.upload;
+      coarse.set(key, cur);
+    }
+    stepSec = biggerStep;
+    map.clear();
+    coarse.forEach((v, k) => map.set(k, v));
+  }
+
+  const alignedStart = firstT - (firstT % stepSec);
+  const alignedEnd = lastT - (lastT % stepSec);
+  const bins = [];
+  for (let ts = alignedStart; ts <= alignedEnd; ts += stepSec) {
+    bins.push(map.get(ts) || { bucket_start: ts, bucket_end: ts + stepSec, download: 0, upload: 0 });
+  }
+  return { bins, stepSec };
+}
+
+function trafficChartGeometry(bins, maxValue, width = 660, height = 184) {
+  const padL = 8;
+  const padR = 56;
+  const padT = 18;
+  const padB = 26;
+  const plotW = Math.max(40, width - padL - padR);
+  const plotH = Math.max(40, height - padT - padB);
+  const baseY = padT + plotH;
+  const toPoints = (key) => bins.map((item, idx) => ({
+    x: bins.length === 1 ? padL + plotW / 2 : padL + (idx / (bins.length - 1)) * plotW,
+    y: baseY - (Math.min(maxValue, Number(item[key] || 0)) / maxValue) * plotH,
+  }));
+  return { padL, padR, padT, padB, plotW, plotH, baseY, downPts: toPoints("download"), upPts: toPoints("upload") };
+}
+
+// Fritsch-Carlson monotone cubic spline: silky smooth and never dips below baseline or overshoots peaks.
+function monotoneTrafficPath(points) {
+  const n = points.length;
+  if (!n) return "";
+  if (n === 1) return `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`;
+  if (n === 2) return `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)} L${points[1].x.toFixed(1)},${points[1].y.toFixed(1)}`;
+  const d = [];
+  const dx = [];
+  for (let i = 0; i < n - 1; i += 1) {
+    const h = Math.max(0.0001, points[i + 1].x - points[i].x);
+    dx.push(h);
+    d.push((points[i + 1].y - points[i].y) / h);
+  }
+  const m = new Array(n).fill(0);
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i += 1) {
+    if (d[i - 1] * d[i] <= 0) m[i] = 0;
+    else m[i] = (d[i - 1] + d[i]) / 2;
+  }
+  for (let i = 0; i < n - 1; i += 1) {
+    if (Math.abs(d[i]) < 1e-6) {
+      m[i] = 0;
+      m[i + 1] = 0;
+      continue;
+    }
+    const a = m[i] / d[i];
+    const b = m[i + 1] / d[i];
+    const s = a * a + b * b;
+    if (s > 9) {
+      const t = 3 / Math.sqrt(s);
+      m[i] = t * a * d[i];
+      m[i + 1] = t * b * d[i];
+    }
+  }
+  let path = `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`;
+  for (let i = 0; i < n - 1; i += 1) {
+    const h = dx[i] / 3;
+    const c1x = points[i].x + h;
+    const c1y = points[i].y + m[i] * h;
+    const c2x = points[i + 1].x - h;
+    const c2y = points[i + 1].y - m[i + 1] * h;
+    path += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${points[i + 1].x.toFixed(1)},${points[i + 1].y.toFixed(1)}`;
+  }
+  return path;
+}
+
 function trafficPoints(values, key, maxValue, width = 620, height = 150) {
   const plotBottom = height - 26;
   const plotSpan = Math.max(20, height - 38);
@@ -1799,38 +1991,9 @@ function trafficPoints(values, key, maxValue, width = 620, height = 150) {
   }));
 }
 
-function smoothTrafficSeries(series, key) {
-  return series.map((item, index) => {
-    let total = 0;
-    let weight = 0;
-    for (let offset = -2; offset <= 2; offset += 1) {
-      const neighbor = series[index + offset];
-      if (!neighbor) continue;
-      const currentWeight = 3 - Math.abs(offset);
-      total += Number(neighbor[key] || 0) * currentWeight;
-      weight += currentWeight;
-    }
-    return { ...item, [key]: weight ? total / weight : Number(item[key] || 0) };
-  });
-}
-
-function smoothTrafficPath(points) {
-  if (!points.length) return "";
-  if (points.length === 1) return `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`;
-  let path = `M${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`;
-  for (let index = 0; index < points.length - 1; index += 1) {
-    const previous = points[index - 1] || points[index];
-    const current = points[index];
-    const next = points[index + 1];
-    const following = points[index + 2] || next;
-    const firstControl = { x: current.x + (next.x - previous.x) / 6, y: current.y + (next.y - previous.y) / 6 };
-    const secondControl = { x: next.x - (following.x - current.x) / 6, y: next.y - (following.y - current.y) / 6 };
-    path += ` C${firstControl.x.toFixed(1)},${firstControl.y.toFixed(1)} ${secondControl.x.toFixed(1)},${secondControl.y.toFixed(1)} ${next.x.toFixed(1)},${next.y.toFixed(1)}`;
-  }
-  return path;
-}
-
 let _trafficChartSeries = [];
+let _trafficChartGeom = null;
+let _trafficChartStepSec = 60;
 let _selectedTrafficId = "";
 
 function formatCompactTime(epochSeconds) {
@@ -1838,69 +2001,111 @@ function formatCompactTime(epochSeconds) {
   if (!num) return "—";
   const d = new Date(num * 1000);
   const now = new Date();
+  const diffSec = Math.max(0, Math.floor((now.getTime() - d.getTime()) / 1000));
+  if (diffSec < 90) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
   const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
   if (sameDay) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   return `${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
 }
 
+function formatStepLabel(stepSec) {
+  if (stepSec >= 3600) return `每 ${Math.round(stepSec / 3600)} 小时`;
+  return `每 ${Math.max(1, Math.round(stepSec / 60))} 分钟`;
+}
+
+function formatAxisTick(epochSeconds, range) {
+  const d = new Date(Number(epochSeconds) * 1000);
+  if (range === "7d" || range === "30d") {
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:00`;
+  }
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 function renderTrafficChart(series = []) {
   const chart = $("trafficChart");
   if (!chart) return;
-  _trafficChartSeries = Array.isArray(series) ? series : [];
-  if (!series.length) {
-    chart.innerHTML = `<div class="empty"><strong>暂无流量数据</strong><span>启动引擎后，监控会每 15 秒聚合一次公开端口的流量。</span></div>`;
+  const { bins, stepSec } = aggregateTrafficSeries(series, trafficRange);
+  _trafficChartSeries = bins;
+  _trafficChartStepSec = stepSec;
+  if (!bins.length) {
+    _trafficChartGeom = null;
+    if ($("trafficChartSummary")) $("trafficChartSummary").textContent = `暂无采样 · ${trafficRange}`;
+    chart.innerHTML = `<div class="empty"><strong>暂无流量数据</strong><span>启动引擎并产生代理连接后，每 3 秒实时聚合一次吞吐趋势。</span></div>`;
     return;
   }
-  const hasTraffic = series.some((item) => Number(item.download || 0) > 0 || Number(item.upload || 0) > 0);
-  const maxValue = Math.max(1, ...series.flatMap((item) => [Number(item.download || 0), Number(item.upload || 0)]));
-  const downloadPoints = trafficPoints(smoothTrafficSeries(series, "download"), "download", maxValue);
-  const uploadPoints = trafficPoints(smoothTrafficSeries(series, "upload"), "upload", maxValue);
-  const download = smoothTrafficPath(downloadPoints);
-  const upload = smoothTrafficPath(uploadPoints);
-  const downloadArea = series.length > 1
-    ? `${download} L${downloadPoints.at(-1).x.toFixed(1)},124 L${downloadPoints[0].x.toFixed(1)},124 Z`
-    : "";
-  const uploadArea = series.length > 1
-    ? `${upload} L${uploadPoints.at(-1).x.toFixed(1)},124 L${uploadPoints[0].x.toFixed(1)},124 Z`
-    : "";
-  const first = new Date(Number(series[0].bucket_start) * 1000).toLocaleString();
-  const last = new Date(Number(series[series.length - 1].bucket_start) * 1000).toLocaleString();
-  const fmtTick = (item) => new Date(Number(item.bucket_start) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  let axisHtml = "";
-  if (series.length === 1) {
-    axisHtml = `<text x="310" y="144" text-anchor="middle">${escapeHtml(fmtTick(series[0]))}（仅 1 个采样桶）</text>`;
-  } else if (series.length === 2) {
-    axisHtml = `<text x="4" y="144">${escapeHtml(fmtTick(series[0]))}</text><text x="616" y="144" text-anchor="end">${escapeHtml(fmtTick(series[1]))}</text>`;
-  } else {
-    const mid = series[Math.floor(series.length / 2)];
-    axisHtml = `<text x="4" y="144">${escapeHtml(fmtTick(series[0]))}</text><text x="310" y="144" text-anchor="middle">${escapeHtml(fmtTick(mid))}</text><text x="616" y="144" text-anchor="end">${escapeHtml(fmtTick(series.at(-1)))}</text>`;
+  const hasTraffic = bins.some((item) => item.download > 0 || item.upload > 0);
+  const peakDown = Math.max(0, ...bins.map((item) => item.download));
+  const peakUp = Math.max(0, ...bins.map((item) => item.upload));
+  const maxValue = Math.max(1, peakDown, peakUp);
+  const geom = trafficChartGeometry(bins, maxValue, 660, 184);
+  _trafficChartGeom = geom;
+
+  if ($("trafficChartSummary")) {
+    const peakText = hasTraffic ? ` · 峰值 ${formatTraffic(Math.max(peakDown, peakUp))}` : "";
+    $("trafficChartSummary").textContent = `${bins.length} 时段 (${formatStepLabel(stepSec)})${peakText}`;
   }
+
+  const downloadPath = monotoneTrafficPath(geom.downPts);
+  const uploadPath = monotoneTrafficPath(geom.upPts);
+  const downloadArea = bins.length > 1
+    ? `${downloadPath} L${geom.downPts.at(-1).x.toFixed(1)},${geom.baseY.toFixed(1)} L${geom.downPts[0].x.toFixed(1)},${geom.baseY.toFixed(1)} Z`
+    : "";
+  const uploadArea = bins.length > 1
+    ? `${uploadPath} L${geom.upPts.at(-1).x.toFixed(1)},${geom.baseY.toFixed(1)} L${geom.upPts[0].x.toFixed(1)},${geom.baseY.toFixed(1)} Z`
+    : "";
+  const first = new Date(bins[0].bucket_start * 1000).toLocaleString();
+  const last = new Date(bins[bins.length - 1].bucket_start * 1000).toLocaleString();
+
+  const tickIndices = bins.length === 1
+    ? [0]
+    : bins.length <= 4
+      ? [0, bins.length - 1]
+      : [0, Math.floor((bins.length - 1) * 0.33), Math.floor((bins.length - 1) * 0.66), bins.length - 1];
+  const axisHtml = tickIndices.map((idx, pos) => {
+    const x = geom.downPts[idx].x;
+    const anchor = tickIndices.length === 1 ? "middle" : pos === 0 ? "start" : pos === tickIndices.length - 1 ? "end" : "middle";
+    return `<text x="${x.toFixed(1)}" y="${(geom.baseY + 17).toFixed(1)}" text-anchor="${anchor}">${escapeHtml(formatAxisTick(bins[idx].bucket_start, trafficRange))}</text>`;
+  }).join("");
+
+  const midY = geom.padT + geom.plotH / 2;
+  const gridRight = geom.padL + geom.plotW;
   const yTopLabel = hasTraffic ? formatTraffic(maxValue) : "0 B";
   const yMidLabel = hasTraffic ? formatTraffic(maxValue / 2) : "";
-  const singleDots = series.length === 1
-    ? `<circle cx="${downloadPoints[0].x.toFixed(1)}" cy="${downloadPoints[0].y.toFixed(1)}" r="4" fill="var(--chart-down)"/><circle cx="${uploadPoints[0].x.toFixed(1)}" cy="${uploadPoints[0].y.toFixed(1)}" r="3.5" fill="var(--chart-up)"/>`
+  const singleDots = bins.length === 1
+    ? `<circle cx="${geom.downPts[0].x.toFixed(1)}" cy="${geom.downPts[0].y.toFixed(1)}" r="4.5" fill="var(--chart-down)"/><circle cx="${geom.upPts[0].x.toFixed(1)}" cy="${geom.upPts[0].y.toFixed(1)}" r="3.5" fill="var(--chart-up)"/>`
     : "";
-  chart.innerHTML = `<svg viewBox="0 0 620 150" preserveAspectRatio="none" role="img" aria-labelledby="trafficChartTitle trafficChartDesc">
+
+  chart.innerHTML = `<svg viewBox="0 0 660 184" preserveAspectRatio="none" role="img" aria-labelledby="trafficChartTitle trafficChartDesc">
     <title id="trafficChartTitle">流量趋势</title>
-    <desc id="trafficChartDesc">范围从 ${escapeHtml(first)} 到 ${escapeHtml(last)}。下载总量 ${formatTraffic(series.reduce((sum, item) => sum + Number(item.download || 0), 0))}，上传总量 ${formatTraffic(series.reduce((sum, item) => sum + Number(item.upload || 0), 0))}。</desc>
+    <desc id="trafficChartDesc">范围从 ${escapeHtml(first)} 到 ${escapeHtml(last)}。下载总量 ${formatTraffic(bins.reduce((sum, item) => sum + item.download, 0))}，上传总量 ${formatTraffic(bins.reduce((sum, item) => sum + item.upload, 0))}。</desc>
     <defs>
       <linearGradient id="ppmDownGrad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="var(--chart-down)" stop-opacity="0.28"/>
-        <stop offset="100%" stop-color="var(--chart-down)" stop-opacity="0.02"/>
+        <stop offset="0%" stop-color="var(--chart-down)" stop-opacity="0.24"/>
+        <stop offset="100%" stop-color="var(--chart-down)" stop-opacity="0.01"/>
       </linearGradient>
       <linearGradient id="ppmUpGrad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="var(--chart-up)" stop-opacity="0.22"/>
+        <stop offset="0%" stop-color="var(--chart-up)" stop-opacity="0.18"/>
         <stop offset="100%" stop-color="var(--chart-up)" stop-opacity="0.01"/>
       </linearGradient>
     </defs>
-    <g class="traffic-grid"><path d="M0 24H620M0 74H620M0 124H620" stroke-dasharray="3 3"/></g>
-    <g class="traffic-axis"><text x="616" y="20" text-anchor="end">${escapeHtml(yTopLabel)}</text>${yMidLabel ? `<text x="616" y="70" text-anchor="end">${escapeHtml(yMidLabel)}</text>` : ""}</g>
+    <g class="traffic-grid">
+      <path d="M${geom.padL} ${geom.padT}H${gridRight}M${geom.padL} ${midY.toFixed(1)}H${gridRight}" stroke-dasharray="3 3"/>
+      <path d="M${geom.padL} ${geom.baseY}H${gridRight}" class="traffic-baseline"/>
+    </g>
+    <g class="traffic-axis">
+      <text x="${(gridRight + 6).toFixed(1)}" y="${(geom.padT + 3).toFixed(1)}" text-anchor="start">${escapeHtml(yTopLabel)}</text>
+      ${yMidLabel ? `<text x="${(gridRight + 6).toFixed(1)}" y="${(midY + 3).toFixed(1)}" text-anchor="start">${escapeHtml(yMidLabel)}</text>` : ""}
+      <text x="${(gridRight + 6).toFixed(1)}" y="${(geom.baseY + 3).toFixed(1)}" text-anchor="start">0 B</text>
+    </g>
     ${downloadArea ? `<path class="traffic-area download" d="${downloadArea}" style="fill:url(#ppmDownGrad)"/>` : ""}
     ${uploadArea ? `<path class="traffic-area upload" d="${uploadArea}" style="fill:url(#ppmUpGrad)"/>` : ""}
-    <path class="traffic-line download" d="${download}"/>
-    <path class="traffic-line upload" d="${upload}"/>
+    <path class="traffic-line download" d="${downloadPath}"/>
+    <path class="traffic-line upload" d="${uploadPath}"/>
     ${singleDots}
-    <line class="traffic-crosshair hidden" x1="0" y1="16" x2="0" y2="124"/>
+    <line class="traffic-crosshair hidden" x1="0" y1="${geom.padT}" x2="0" y2="${geom.baseY}"/>
+    <circle class="traffic-hover-dot download hidden" cx="0" cy="0" r="4"/>
+    <circle class="traffic-hover-dot upload hidden" cx="0" cy="0" r="3.5"/>
     <g class="traffic-axis">${axisHtml}</g>
   </svg>
   <div class="traffic-chart-tip hidden" aria-hidden="true"></div>`;
@@ -1931,7 +2136,7 @@ function renderTrafficDonut(items = []) {
           <text x="50" y="49" text-anchor="middle" class="donut-total">0 B</text>
           <text x="50" y="63" text-anchor="middle" class="donut-sub">等待流量</text>
         </svg>
-        <p class="muted">当前时间窗内暂无流量占比分布，开启引擎并产生请求后自动绘制。</p>
+        <p class="muted">当前时间窗内暂无流量分布，开启引擎并产生连接后自动绘制。</p>
       </div>`;
     return;
   }
@@ -1940,12 +2145,14 @@ function renderTrafficDonut(items = []) {
   if (restBytes > 0) top.push({ id: "", label: "其他", bytes: restBytes });
   const r = 38;
   const circ = 2 * Math.PI * r;
+  const gap = top.length > 1 ? 1.8 : 0;
   let offset = 0;
   const arcs = top.map((seg, idx) => {
     const frac = seg.bytes / total;
-    const len = Math.max(2, frac * circ);
+    const rawLen = frac * circ;
+    const len = Math.max(2, rawLen - gap);
     const dashOffset = -offset;
-    offset += frac * circ;
+    offset += rawLen;
     return `<circle cx="50" cy="50" r="${r}" fill="none" stroke="${palette[idx % palette.length]}" stroke-width="11" stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 50 50)"/>`;
   }).join("");
   box.innerHTML = `
@@ -1957,18 +2164,54 @@ function renderTrafficDonut(items = []) {
         <text x="50" y="62" text-anchor="middle" class="donut-sub">总吞吐</text>
       </svg>
       <ul class="traffic-donut-legend">${top.map((seg, idx) => {
-        const pct = Math.max(1, Math.round((seg.bytes / total) * 100));
-        return `<li><i style="background:${palette[idx % palette.length]}"></i><span class="legend-name" title="${escapeHtml(seg.label)}">${escapeHtml(seg.label)}</span><b class="mono">${pct}%</b><small class="mono">${escapeHtml(formatTraffic(seg.bytes))}</small></li>`;
+        const pct = (seg.bytes / total) * 100;
+        const pctText = pct < 1 ? "<1%" : `${Math.round(pct)}%`;
+        const clickable = seg.id ? ` data-traffic-detail="${escapeHtml(seg.id)}" class="legend-clickable"` : "";
+        return `<li${clickable}><i style="background:${palette[idx % palette.length]}"></i><span class="legend-name" title="${escapeHtml(seg.label)}">${escapeHtml(seg.label)}</span><b class="mono">${pctText}</b><small class="mono">${escapeHtml(formatTraffic(seg.bytes))}</small></li>`;
       }).join("")}</ul>
     </div>`;
+}
+
+const TRAFFIC_EVENT_META = {
+  subscription_migrate: { label: "订阅迁移", tone: "info" },
+  pool_created: { label: "新建节点池", tone: "ok" },
+  pool_updated: { label: "更新节点池", tone: "info" },
+  pool_deleted: { label: "删除节点池", tone: "warn" },
+  pool_enabled: { label: "启用节点池", tone: "ok" },
+  pool_disabled: { label: "停用节点池", tone: "idle" },
+  pool_advanced: { label: "轮询切换", tone: "info" },
+  pool_member_state: { label: "成员状态", tone: "info" },
+};
+
+function formatTrafficEventMessage(rawMsg) {
+  const text = String(rawMsg || "-");
+  return text
+    .replace(/\s*\(node-[a-z0-9_-]+\s*->\s*node-[a-z0-9_-]+\)/gi, "")
+    .replace(/^Created pool\s+/i, "创建节点池 ")
+    .replace(/^Updated pool\s+/i, "更新节点池 ")
+    .replace(/^Deleted pool\s+/i, "删除节点池 ")
+    .replace(/^Enabled pool\s+/i, "启用节点池 ")
+    .replace(/^Disabled pool\s+/i, "停用节点池 ")
+    .replace(/^Advanced next selection for\s+/i, "切换下一出口：")
+    .trim();
 }
 
 function renderTrafficEvents(items = []) {
   const target = $("trafficEvents");
   if (!target) return;
   target.innerHTML = items.length
-    ? items.slice(0, 5).map((item) => `<article><strong>${escapeHtml(item.event_type || "事件")}</strong><span>${escapeHtml(item.message || "-")}</span><small>${escapeHtml(formatCompactTime(item.created_at))}</small></article>`).join("")
-    : `<div class="traffic-events-ok"><i aria-hidden="true"></i><span>运行平稳 · 暂无节点池变更或异常事件</span></div>`;
+    ? items.slice(0, 6).map((item) => {
+      const meta = TRAFFIC_EVENT_META[item.event_type] || { label: item.event_type || "运行事件", tone: "idle" };
+      const cleanMsg = formatTrafficEventMessage(item.message);
+      return `<article class="traffic-event-item">
+        <div class="traffic-event-top">
+          <span class="traffic-event-badge tone-${meta.tone}">${escapeHtml(meta.label)}</span>
+          <small class="mono">${escapeHtml(formatCompactTime(item.created_at))}</small>
+        </div>
+        <p title="${escapeHtml(item.message || "")}">${escapeHtml(cleanMsg)}</p>
+      </article>`;
+    }).join("")
+    : `<div class="traffic-events-ok"><i aria-hidden="true"></i><span>运行平稳 · 暂无节点池或订阅变更事件</span></div>`;
 }
 
 function trafficEntityLabel(type) {
@@ -1984,9 +2227,9 @@ function renderTrafficTable(items = []) {
   const target = $("trafficTable");
   if (!target) return;
   const search = trafficSearchQuery.trim().toLowerCase();
-  const filtered = items.filter((item) => `${item.entity_id || ""} ${item.name || ""} ${item.port || ""} ${item.protocol || ""}`.toLowerCase().includes(search));
+  const filtered = items.filter((item) => `${item.entity_id || ""} ${item.name || ""} ${item.port || ""} ${item.protocol || ""} ${item.target_label || ""}`.toLowerCase().includes(search));
   if (!filtered.length) {
-    target.innerHTML = `<div class="empty"><strong>暂无${trafficEntityLabel(trafficEntityType)}流量</strong><span>${trafficEntityType === "relay" ? "启用链式中转并开启引擎产生请求后自动采集流量。" : "等待公开端口产生流量，或调整筛选条件。"}</span></div>`;
+    target.innerHTML = `<div class="empty"><strong>暂无${trafficEntityLabel(trafficEntityType)}流量</strong><span>${trafficEntityType === "relay" ? "启用链式中转并开启引擎产生请求后自动采集流量。" : "等待对应实体产生连接流量，或调整上方维度与筛选条件。"}</span></div>`;
     return;
   }
   const activeItems = [];
@@ -1997,10 +2240,10 @@ function renderTrafficTable(items = []) {
     if (total > 0 || act > 0) activeItems.push(item);
     else idleItems.push(item);
   });
-  activeItems.sort((a, b) => (Number(b.download || 0) + Number(b.upload || 0)) - (Number(a.download || 0) + Number(a.upload || 0)));
+  activeItems.sort((a, b) => (Number(b.download || 0) + Number(b.upload || 0)) - (Number(a.download || 0) + Number(a.upload || 0)) || Number(b.active || 0) - Number(a.active || 0));
 
   const visibleActive = activeItems.slice(0, trafficDisplayLimit);
-  const idlePreviewLimit = search ? idleItems.length : (activeItems.length > 0 ? 0 : 6);
+  const idlePreviewLimit = search ? idleItems.length : (activeItems.length > 0 ? 0 : 8);
   const showAllIdle = trafficIdleExpanded || idleItems.length <= idlePreviewLimit;
   const visibleIdle = showAllIdle ? idleItems : idleItems.slice(0, idlePreviewLimit);
   const maxTotal = Math.max(1, ...visibleActive.map((item) => Number(item.download || 0) + Number(item.upload || 0)));
@@ -2009,19 +2252,20 @@ function renderTrafficTable(items = []) {
     const id = String(item.entity_id || "");
     const name = String(item.name || "");
     const hasDistinctName = Boolean(name && name !== id);
-    const badge = trafficEntityType === "port"
+    const portBadge = trafficEntityType === "port"
       ? `:${id}`
-      : trafficEntityType === "relay" && item.port
-        ? `${String(item.protocol || "").toUpperCase()} :${item.port}`
-        : id;
+      : item.port
+        ? `:${item.port}`
+        : "";
+    const protoHtml = trafficEntityType === "relay" && item.protocol ? protocolChip(item.protocol) : "";
     const title = hasDistinctName ? name : (trafficEntityType === "port" ? `端口 ${id}` : id);
-    const showBadge = trafficEntityType === "port" || (trafficEntityType === "relay" && Boolean(item.port));
-    return { id, badge, title, hasDistinctName, showBadge };
+    const subtitle = trafficEntityType === "relay" && item.target_label ? `→ ${item.target_label}` : "";
+    return { id, portBadge, protoHtml, title, subtitle, hasDistinctName };
   };
 
   const activeHtml = visibleActive.length ? `
     <div class="traffic-rank-list">${visibleActive.map((item) => {
-      const { id, badge, title, hasDistinctName, showBadge } = displayParts(item);
+      const { id, portBadge, protoHtml, title, subtitle, hasDistinctName } = displayParts(item);
       const down = Number(item.download || 0);
       const up = Number(item.upload || 0);
       const total = down + up;
@@ -2029,13 +2273,20 @@ function renderTrafficTable(items = []) {
       const downShare = total > 0 ? Math.round((down / total) * 100) : 100;
       const actCount = statusSnapshot.running ? Number(item.active || 0) : 0;
       const selected = _selectedTrafficId === id ? " is-selected" : "";
+      const timeText = item.last_activity ? formatCompactTime(item.last_activity) : (actCount > 0 ? "连接中" : "—");
       return `
         <button type="button" class="traffic-rank-row${selected}" data-traffic-detail="${escapeHtml(id)}">
           <div class="rank-row-main">
-            ${showBadge ? `<span class="rank-id-pill mono">${escapeHtml(badge)}</span>` : ""}
-            <span class="rank-row-name" title="${escapeHtml(hasDistinctName ? `${title} (${id})` : title)}">${escapeHtml(title)}</span>
-            ${actCount > 0 ? `<span class="rank-active-pill">${actCount} 活跃</span>` : ""}
-            <small class="rank-row-time mono">${escapeHtml(formatCompactTime(item.last_activity))}</small>
+            <div class="rank-row-titleline">
+              ${protoHtml}
+              ${portBadge ? `<span class="rank-id-pill mono">${escapeHtml(portBadge)}</span>` : ""}
+              <span class="rank-row-name" title="${escapeHtml(hasDistinctName ? `${title} (${id})` : title)}">${escapeHtml(title)}</span>
+              ${actCount > 0 ? `<span class="rank-active-pill">${actCount} 连接</span>` : ""}
+            </div>
+            <div class="rank-row-subline">
+              ${subtitle ? `<span class="rank-row-target" title="${escapeHtml(subtitle)}">${escapeHtml(subtitle)}</span>` : ""}
+              <small class="rank-row-time mono">${escapeHtml(timeText)}</small>
+            </div>
           </div>
           <div class="rank-row-metrics">
             <div class="rank-row-bytes mono">
@@ -2060,22 +2311,25 @@ function renderTrafficTable(items = []) {
   const idleHtml = idleItems.length ? `
     <div class="traffic-idle-section">
       <header class="traffic-idle-head">
-        <strong>${visibleActive.length ? `空闲${trafficEntityLabel(trafficEntityType)} (${idleItems.length})` : `暂无流量记录 (${idleItems.length})`}</strong>
+        <strong>${visibleActive.length ? `空闲${trafficEntityLabel(trafficEntityType)} (${idleItems.length})` : `当前时间窗暂无流量 (${idleItems.length})`}</strong>
         <div class="traffic-idle-actions">
-          ${visibleIdle.length ? `<span class="muted">${hiddenIdleCount ? `已折叠 ${hiddenIdleCount} 项 · ` : ""}点击查看明细</span>` : ""}
+          ${visibleIdle.length ? `<span class="muted">${hiddenIdleCount ? `已折叠 ${hiddenIdleCount} 项` : "点击查看明细"}</span>` : ""}
           ${idleToggleBtn}
         </div>
       </header>
       ${visibleIdle.length ? `<div class="traffic-idle-grid">${visibleIdle.map((item) => {
-        const { id, badge, title, hasDistinctName, showBadge } = displayParts(item);
+        const { id, portBadge, title, hasDistinctName } = displayParts(item);
         const selected = _selectedTrafficId === id ? " is-selected" : "";
+        const protoLabel = trafficEntityType === "relay" && item.protocol ? `${String(item.protocol).toUpperCase()} ` : "";
+        const subLeft = `${protoLabel}${portBadge}`.trim();
+        const statusText = item.enabled === false ? "已停用" : "无流量";
         return `
-          <button type="button" class="traffic-idle-chip${selected}" data-traffic-detail="${escapeHtml(id)}" title="${escapeHtml(hasDistinctName ? `${title} (${id})` : title)}">
+          <button type="button" class="traffic-idle-chip${selected}${item.enabled === false ? " is-disabled" : ""}" data-traffic-detail="${escapeHtml(id)}" title="${escapeHtml(hasDistinctName ? `${title} (${id})` : title)}">
             <div class="idle-chip-top">
-              <span class="idle-chip-name">${escapeHtml(trafficEntityType === "port" && !hasDistinctName ? badge : title)}</span>
-              <span class="idle-chip-bytes mono">0 B</span>
+              <span class="idle-chip-name">${escapeHtml(trafficEntityType === "port" && !hasDistinctName ? portBadge : title)}</span>
+              <span class="idle-chip-bytes mono">${statusText}</span>
             </div>
-            <div class="idle-chip-sub mono">${showBadge && hasDistinctName ? `${escapeHtml(badge)} · ` : ""}${escapeHtml(formatCompactTime(item.last_activity))}</div>
+            <div class="idle-chip-sub mono">${escapeHtml(subLeft || "待流量")}</div>
           </button>`;
       }).join("")}</div>` : ""}
     </div>` : "";
@@ -2097,13 +2351,13 @@ async function openTrafficDetail(entityId) {
   target.innerHTML = `<div class="traffic-drawer-head"><strong>正在读取详情…</strong><button type="button" data-close-traffic-detail>关闭</button></div>`;
   try {
     const detail = await request(`/api/traffic/entities/${encodeURIComponent(trafficEntityType)}/${encodeURIComponent(entityId)}?range=${trafficRange}`);
-    const s = Array.isArray(detail.series) ? detail.series : [];
+    const { bins: s } = aggregateTrafficSeries(detail.series || [], trafficRange);
     const maxV = Math.max(1, ...s.flatMap((pt) => [Number(pt.download || 0), Number(pt.upload || 0)]));
-    let sparkHtml = `<div class="traffic-drawer-empty muted">${s.length ? `${s.length} 个采样桶 · 暂无波动` : "暂无历史分桶数据"}</div>`;
+    let sparkHtml = `<div class="traffic-drawer-empty muted">${s.length ? "暂无波动记录" : "当前时间窗无历史流量"}</div>`;
     if (s.length >= 2) {
-      const dPts = trafficPoints(s, "download", maxV, 260, 56).map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${(p.y + 8).toFixed(1)}`).join(" ");
-      const uPts = trafficPoints(s, "upload", maxV, 260, 56).map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${(p.y + 8).toFixed(1)}`).join(" ");
-      sparkHtml = `<svg viewBox="0 0 260 56" preserveAspectRatio="none" class="traffic-drawer-mini-svg" aria-hidden="true"><path d="${dPts}" fill="none" stroke="var(--chart-down)" stroke-width="2" stroke-linecap="round"/><path d="${uPts}" fill="none" stroke="var(--chart-up)" stroke-width="1.6" stroke-linecap="round" opacity="0.85"/></svg>`;
+      const dPts = trafficPoints(s, "download", maxV, 260, 58).map((p) => ({ x: p.x, y: p.y + 8 }));
+      const uPts = trafficPoints(s, "upload", maxV, 260, 58).map((p) => ({ x: p.x, y: p.y + 8 }));
+      sparkHtml = `<svg viewBox="0 0 260 58" preserveAspectRatio="none" class="traffic-drawer-mini-svg" aria-hidden="true"><path d="${monotoneTrafficPath(dPts)}" fill="none" stroke="var(--chart-down)" stroke-width="2" stroke-linecap="round"/><path d="${monotoneTrafficPath(uPts)}" fill="none" stroke="var(--chart-up)" stroke-width="1.6" stroke-linecap="round" opacity="0.85"/></svg>`;
     }
     const matchedRow = trafficEntities.find((row) => String(row.entity_id || "") === String(entityId));
     const drawerTitle = matchedRow?.name && matchedRow.name !== entityId ? matchedRow.name : (trafficEntityType === "port" ? `:${entityId}` : entityId);
@@ -2115,11 +2369,32 @@ async function openTrafficDetail(entityId) {
       <div class="traffic-drawer-kpis">
         <span>下载 <b>${escapeHtml(formatTraffic(detail.download))}</b></span>
         <span>上传 <b>${escapeHtml(formatTraffic(detail.upload))}</b></span>
+        ${matchedRow?.active ? `<span>实时 <b>${Number(matchedRow.active)} 连接</b></span>` : ""}
       </div>
       <div class="traffic-drawer-chart">${sparkHtml}</div>`;
   } catch (error) {
     target.innerHTML = `<div class="traffic-drawer-head"><strong>详情不可用</strong><button type="button" data-close-traffic-detail>关闭</button></div><p>${escapeHtml(error.message)}</p>`;
   }
+}
+
+function nextFreePoolPort(startPort = 8201) {
+  const used = new Set([
+    ...Object.keys(ports || {}).map(Number),
+    ...pools.map((p) => Number(p.listen_port)),
+    ...relayListeners.map((l) => Number(l.listen_port)),
+  ]);
+  let candidate = Math.max(1024, Number(startPort) || 8201);
+  while (used.has(candidate) && candidate < 65535) candidate += 1;
+  return candidate;
+}
+
+function nextDefaultPoolName() {
+  const existing = new Set(pools.map((p) => p.name));
+  for (let i = 1; i <= 99; i += 1) {
+    const candidate = `轮询池 ${i}`;
+    if (!existing.has(candidate)) return candidate;
+  }
+  return `轮询池 ${pools.length + 1}`;
 }
 
 function renderPools() {
@@ -2130,18 +2405,42 @@ function renderPools() {
   $("createPoolBtn").disabled = !router.available;
   $("createPoolBtn").title = router.available ? "" : "先运行安装脚本构建 Pool Router";
   routerNotice.className = `pool-router-notice ${router.available ? (router.running ? "ok" : "warn") : "bad"}`;
-  routerNotice.textContent = router.available ? (router.running ? "Pool Router 正在运行，统计与轮询已启用。" : "Pool Router 已安装；启用节点池后可直接启动引擎，无需建立普通端口映射。") : "Pool Router 未安装：固定端口仍可使用；节点池和端口流量监控需要安装脚本构建 Go Router。";
+  routerNotice.textContent = router.available
+    ? (router.running ? `Pool Router 运行中（共 ${pools.length} 个节点池，支持加权轮询与连接级无损切换）。` : `Pool Router 已就绪（共 ${pools.length} 个节点池）；启用节点池并开启引擎后即对外提供服务。`)
+    : "Pool Router 未安装：固定端口仍可使用；节点池需要安装脚本构建 Go Router。";
   if (!pools.length) {
-    list.innerHTML = `<div class="empty"><strong>还没有节点池</strong><span>创建后即可用一个代理端口在多个健康节点间轮询。</span></div>`;
+    list.innerHTML = `<div class="empty"><strong>还没有节点池</strong><span>点击右上角「+ 新建节点池」，系统会自动推荐空闲端口并精选健康节点。</span></div>`;
     return;
   }
   list.innerHTML = pools.map((pool) => {
     const active = pool.members.filter((member) => member.enabled && !member.draining).length;
-    const preview = pool.members.slice(0, 12);
+    const healthy = pool.members.filter((member) => member.enabled && !member.draining && member.alive !== false).length;
+    const preview = pool.members.slice(0, 8);
     const remaining = pool.members.length - preview.length;
-    const policy = pool.policy === "time_window" ? `固定 ${pool.rotation_interval_seconds || 600} 秒` : pool.policy === "weighted_round_robin" ? "加权新连接" : "每条新连接";
+    const policy = pool.policy === "time_window" ? `固定 ${pool.rotation_interval_seconds || 600}s 窗口` : pool.policy === "weighted_round_robin" ? "加权轮询" : "逐连接轮询";
     const switchLabel = `${pool.enabled ? "停用" : "启用"}节点池 ${pool.name}`;
-    return `<article class="pool-card" data-enabled="${pool.enabled ? "true" : "false"}"><header><div><strong>${escapeHtml(pool.name)}</strong><span class="mono">:${pool.listen_port}</span></div><button type="button" class="pool-toggle ${pool.enabled ? "on" : ""}" role="switch" aria-checked="${pool.enabled ? "true" : "false"}" aria-label="${escapeHtml(switchLabel)}" title="${escapeHtml(switchLabel)}" data-pool-toggle="${escapeHtml(pool.id)}"><span class="pool-toggle-knob" aria-hidden="true"></span></button></header><div class="pool-card-meta"><span>${policy}</span><b>${active}/${pool.members.length} 活跃成员</b></div><div class="pool-member-chips">${preview.map((member) => `<span class="${member.draining ? "draining" : member.alive === false ? "unhealthy" : ""}">${escapeHtml(member.node_name || member.node_tag)} ×${member.weight}${member.draining ? " · 排空" : ""}</span>`).join("")}${remaining ? `<span class="member-overflow">+ ${remaining} 个成员</span>` : ""}</div><footer><button data-copy="${escapeHtml(pool.http_proxy)}" data-copy-label="节点池 HTTP 地址">复制 HTTP</button><button data-pool-advance="${escapeHtml(pool.id)}">切换下一节点</button><button data-pool-edit="${escapeHtml(pool.id)}">编辑</button><button data-pool-delete="${escapeHtml(pool.id)}">删除</button></footer></article>`;
+    return `<article class="pool-card" data-enabled="${pool.enabled ? "true" : "false"}">
+      <header>
+        <div class="pool-card-title">
+          <strong title="${escapeHtml(pool.name)}">${escapeHtml(pool.name)}</strong>
+          <span class="pool-port-badge mono">:${pool.listen_port}</span>
+          <span class="pool-policy-pill">${escapeHtml(policy)}</span>
+        </div>
+        <button type="button" class="pool-toggle ${pool.enabled ? "on" : ""}" role="switch" aria-checked="${pool.enabled ? "true" : "false"}" aria-label="${escapeHtml(switchLabel)}" title="${escapeHtml(switchLabel)}" data-pool-toggle="${escapeHtml(pool.id)}"><span class="pool-toggle-knob" aria-hidden="true"></span></button>
+      </header>
+      <div class="pool-card-meta">
+        <span class="mono">${escapeHtml(pool.http_proxy || `:${pool.listen_port}`)}</span>
+        <b>${healthy}/${active} 可用 · 共 ${pool.members.length} 成员</b>
+      </div>
+      <div class="pool-member-chips">${preview.map((member) => `<span class="${member.draining ? "draining" : member.alive === false ? "unhealthy" : ""}">${escapeHtml(member.node_name || member.node_tag)} ×${member.weight}${member.draining ? " · 排空" : ""}</span>`).join("")}${remaining ? `<span class="member-overflow">+ ${remaining} 个成员</span>` : ""}</div>
+      <footer>
+        <button type="button" data-copy="${escapeHtml(pool.http_proxy)}" data-copy-label="节点池 HTTP 地址">复制 HTTP</button>
+        <button type="button" data-copy="${escapeHtml(pool.socks5_proxy)}" data-copy-label="节点池 SOCKS5 地址">复制 SOCKS5</button>
+        <button type="button" data-pool-advance="${escapeHtml(pool.id)}">切换下一节点</button>
+        <button type="button" data-pool-edit="${escapeHtml(pool.id)}">编辑</button>
+        <button type="button" class="danger-soft" data-pool-delete="${escapeHtml(pool.id)}">删除</button>
+      </footer>
+    </article>`;
   }).join("");
 }
 
@@ -2173,41 +2472,143 @@ function renderPoolPolicyHint() {
   $("poolPolicyHint").textContent = hint;
 }
 
+function setPoolPortHint(text = "", tone = "muted") {
+  const el = $("poolPortHint");
+  const input = $("poolPort");
+  if (el) {
+    el.textContent = text;
+    el.className = `pool-port-hint ${tone}`;
+  }
+  if (input) {
+    input.classList.toggle("port-busy", tone === "bad");
+  }
+}
+
+async function checkPoolPortInput() {
+  const seq = ++_poolPortCheckSeq;
+  const raw = ($("poolPort")?.value || "").trim();
+  if (!raw) {
+    setPoolPortHint("请输入 1024-65535 端口", "warn");
+    return false;
+  }
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    setPoolPortHint("端口范围须在 1024-65535", "bad");
+    return false;
+  }
+  const editingId = $("poolId")?.value || "";
+  const editingPool = editingId ? pools.find((p) => p.id === editingId) : null;
+  if (editingPool && Number(editingPool.listen_port) === port) {
+    setPoolPortHint("当前节点池正在使用此端口", "ok");
+    return true;
+  }
+  const otherPool = pools.find((p) => p.id !== editingId && Number(p.listen_port) === port);
+  if (otherPool) {
+    setPoolPortHint(`已被节点池「${otherPool.name}」占用`, "bad");
+    return false;
+  }
+  if (ports && ports[String(port)]) {
+    setPoolPortHint("已被本地端口映射占用", "bad");
+    return false;
+  }
+  const relayHit = relayListeners.find((l) => Number(l.listen_port) === port);
+  if (relayHit) {
+    setPoolPortHint(`已被中转入口「${relayHit.name}」占用`, "bad");
+    return false;
+  }
+  setPoolPortHint("检测端口可用性…", "muted");
+  try {
+    const res = await request("/api/ports/check", {
+      method: "POST",
+      body: JSON.stringify({ ports: [port], ignore_ports: [] }),
+    });
+    if (seq !== _poolPortCheckSeq) return true;
+    const info = res.ports?.[String(port)];
+    if (info && !info.available) {
+      setPoolPortHint(info.label || "端口不可用", "bad");
+      return false;
+    }
+    setPoolPortHint("端口可用", "ok");
+    return true;
+  } catch {
+    if (seq === _poolPortCheckSeq) setPoolPortHint("", "muted");
+    return true;
+  }
+}
+
+async function applySuggestedPoolPort(startPort = 8201) {
+  const localFallback = nextFreePoolPort(startPort);
+  $("poolPort").value = String(localFallback);
+  try {
+    const res = await request(`/api/pools/suggest-port?start_port=${encodeURIComponent(startPort)}`);
+    if (res?.port) {
+      $("poolPort").value = String(res.port);
+      setPoolPortHint("已自动分配空闲端口", "ok");
+      return res.port;
+    }
+  } catch {
+    await checkPoolPortInput();
+  }
+  return localFallback;
+}
+
 function openPoolEditor(pool = null) {
   $("poolEditor").classList.remove("hidden");
   $("poolEditorTitle").textContent = pool ? `编辑节点池 · ${pool.name}` : "新建节点池";
   $("poolId").value = pool?.id || "";
-  $("poolName").value = pool?.name || "";
-  $("poolPort").value = pool?.listen_port || "8201";
+  $("poolName").value = pool?.name || nextDefaultPoolName();
   $("poolPolicy").value = pool?.policy || "weighted_round_robin";
   $("poolRotationInterval").value = pool?.rotation_interval_seconds || 600;
   $("poolEnabled").checked = pool?.enabled ?? true;
   const selected = new Map((pool?.members || []).map((member) => [member.node_tag, member]));
+  let initialAlivePick = new Set();
+  if (!pool) {
+    const aliveSorted = nodes
+      .filter((n) => n.latency?.alive)
+      .sort((a, b) => Number(a.latency?.delay ?? 99999) - Number(b.latency?.delay ?? 99999));
+    initialAlivePick = new Set(aliveSorted.slice(0, 10).map((n) => n.tag));
+  }
   poolEditorMembers = new Map(nodes.map((node) => {
     const member = selected.get(node.tag);
     return [node.tag, {
-      enabled: Boolean(member) || (!pool && Boolean(node.latency?.alive)),
+      enabled: pool ? Boolean(member) : initialAlivePick.has(node.tag),
       weight: member?.weight || 1,
       draining: Boolean(member?.draining)
     }];
   }));
   poolMemberSearchQuery = "";
+  poolMemberGroupFilter = "";
   renderPoolPolicyHint();
-  renderPoolMembers();
+  renderPoolMembers(true);
+  if (pool) {
+    $("poolPort").value = String(pool.listen_port);
+    setPoolPortHint("当前节点池正在使用此端口", "ok");
+  } else {
+    applySuggestedPoolPort(8201);
+  }
+  $("poolEditor").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 function hidePoolEditor() {
   $("poolEditor").classList.add("hidden");
   poolEditorMembers = new Map();
   poolMemberSearchQuery = "";
+  poolMemberGroupFilter = "";
+  setPoolPortHint("", "muted");
 }
 
 function poolEditorVisibleNodes() {
+  let list = nodes;
+  if (poolMemberGroupFilter) {
+    const grp = nodeGroups.find((g) => g.id === poolMemberGroupFilter);
+    const allowed = new Set(grp?.node_tags || []);
+    list = list.filter((node) => allowed.has(node.tag));
+  }
   const query = poolMemberSearchQuery.trim().toLowerCase();
-  if (!query) return nodes;
-  return nodes.filter((node) => {
+  if (!query) return list;
+  return list.filter((node) => {
     const status = node.latency?.alive ? "可用" : node.latency?.alive === false ? "不可用" : "未测速";
-    return `${node.name} ${node.type} ${node.tag} ${status}`.toLowerCase().includes(query);
+    return `${node.name} ${node.type} ${node.tag} ${status} ${node.latency?.exit_ip || ""}`.toLowerCase().includes(query);
   });
 }
 
@@ -2226,55 +2627,106 @@ function syncPoolEditorMembers() {
   });
 }
 
-function renderPoolMembers() {
+function updatePoolMemberSummaryUi() {
+  const selectedCount = [...poolEditorMembers.values()].filter((member) => member.enabled).length;
+  const counter = document.querySelector("#poolMembers [data-pool-member-count]");
+  if (counter) counter.textContent = `已选 ${selectedCount} / ${nodes.length}`;
+  const statusEl = $("poolEditorStatusHint");
+  if (statusEl) {
+    if (selectedCount === 0) {
+      statusEl.textContent = "请至少选择 1 个节点作为池成员";
+      statusEl.className = "pool-editor-hint warn";
+    } else if (selectedCount > 30) {
+      statusEl.textContent = `已选 ${selectedCount} 个成员（成员较多会略微拉长重载时间，建议按需精选 5–20 个）`;
+      statusEl.className = "pool-editor-hint warn";
+    } else {
+      statusEl.textContent = `已精选 ${selectedCount} 个成员，可快速生效`;
+      statusEl.className = "pool-editor-hint muted";
+    }
+  }
+}
+
+function renderPoolMemberRowsHtml() {
+  const visible = poolEditorVisibleNodes();
+  return visible.map((node) => {
+    const member = poolEditorMembers.get(node.tag) || { enabled: false, weight: 1, draining: false };
+    const state = node.latency?.alive
+      ? (node.latency.delay ? `可用 · ${node.latency.delay}ms` : "可用")
+      : node.latency?.alive === false
+        ? "不可用"
+        : "未测速";
+    const stateCls = node.latency?.alive ? "ok" : node.latency?.alive === false ? "bad" : "";
+    const disabled = member.enabled ? "" : "disabled";
+    return `<div class="pool-member-row" data-enabled="${member.enabled ? "true" : "false"}"><label class="pool-member-check"><input type="checkbox" data-pool-member="${escapeHtml(node.tag)}" ${member.enabled ? "checked" : ""}><span>${escapeHtml(node.name)}</span></label><small class="pool-member-state ${stateCls}">${escapeHtml(node.type)} · ${state}</small><label class="pool-weight-box"><span>权重</span><input type="number" data-pool-weight="${escapeHtml(node.tag)}" value="${member.weight}" min="1" max="100" aria-label="${escapeHtml(node.name)} 权重" ${disabled}></label><label class="pool-drain-toggle"><input type="checkbox" data-pool-draining="${escapeHtml(node.tag)}" ${member.draining ? "checked" : ""} ${disabled}>排空</label></div>`;
+  }).join("") || `<div class="empty"><strong>没有匹配的节点</strong><span>更换筛选条件或分组后再试。</span></div>`;
+}
+
+function renderPoolMembers(rebuildShell = false) {
   const target = $("poolMembers");
   if (!target) return;
   if (!nodes.length) {
-    target.innerHTML = `<div class="empty"><strong>没有可用节点</strong><span>请先导入节点。</span></div>`;
+    target.innerHTML = `<div class="empty"><strong>没有可用节点</strong><span>请先到「节点」页导入节点。</span></div>`;
     return;
   }
-  const visible = poolEditorVisibleNodes();
-  const selectedCount = [...poolEditorMembers.values()].filter((member) => member.enabled).length;
+  const existingList = target.querySelector("[data-pool-member-list]");
+  if (!rebuildShell && existingList) {
+    existingList.innerHTML = renderPoolMemberRowsHtml();
+    updatePoolMemberSummaryUi();
+    return;
+  }
+  const groupOpts = [
+    `<option value="">全部分组 (${nodes.length})</option>`,
+    ...nodeGroups.map((g) => `<option value="${escapeHtml(g.id)}" ${g.id === poolMemberGroupFilter ? "selected" : ""}>${escapeHtml(g.name)} (${g.node_count})</option>`)
+  ].join("");
   target.innerHTML = `
     <div class="pool-members-head">
       <h3>成员与权重</h3>
-      <span aria-live="polite">已选 ${selectedCount} / ${nodes.length}</span>
-      <label class="pool-member-search"><span class="sr-only">筛选节点池成员</span><input data-pool-member-search type="search" value="${escapeHtml(poolMemberSearchQuery)}" placeholder="筛选成员"></label>
+      <span data-pool-member-count aria-live="polite">已选 0 / ${nodes.length}</span>
+      <select class="pool-member-group-select" data-pool-member-group aria-label="按分组筛选成员">${groupOpts}</select>
+      <label class="pool-member-search"><span class="sr-only">筛选节点池成员</span><input data-pool-member-search type="search" value="${escapeHtml(poolMemberSearchQuery)}" placeholder="搜索成员名称 / 协议 / IP…"></label>
       <div class="pool-member-actions">
-        <button type="button" data-pool-members-action="add-healthy">添加可用</button>
+        <button type="button" data-pool-members-action="add-top10">优选 Top 10</button>
+        <button type="button" data-pool-members-action="add-healthy">当前可用</button>
         <button type="button" data-pool-members-action="select-visible">全选当前</button>
         <button type="button" data-pool-members-action="clear">清空</button>
       </div>
     </div>
-    <div class="pool-member-list">
-      ${visible.map((node) => {
-        const member = poolEditorMembers.get(node.tag);
-        const state = node.latency?.alive
-          ? (node.latency.delay ? `可用 · ${node.latency.delay}ms` : "可用")
-          : node.latency?.alive === false
-            ? "不可用"
-            : "未测速";
-        const stateCls = node.latency?.alive ? "ok" : node.latency?.alive === false ? "bad" : "";
-        const disabled = member.enabled ? "" : "disabled";
-        return `<div class="pool-member-row" data-enabled="${member.enabled ? "true" : "false"}"><label class="pool-member-check"><input type="checkbox" data-pool-member="${escapeHtml(node.tag)}" ${member.enabled ? "checked" : ""}><span>${escapeHtml(node.name)}</span></label><small class="pool-member-state ${stateCls}">${escapeHtml(node.type)} · ${state}</small><label class="pool-weight-box"><span>权重</span><input type="number" data-pool-weight="${escapeHtml(node.tag)}" value="${member.weight}" min="1" max="100" aria-label="${escapeHtml(node.name)} 权重" ${disabled}></label><label class="pool-drain-toggle"><input type="checkbox" data-pool-draining="${escapeHtml(node.tag)}" ${member.draining ? "checked" : ""} ${disabled}>排空</label></div>`;
-      }).join("") || `<div class="empty"><strong>没有匹配的节点</strong><span>更换筛选条件后再试。</span></div>`}
-    </div>`;
+    <div class="pool-member-list" data-pool-member-list>${renderPoolMemberRowsHtml()}</div>`;
+  updatePoolMemberSummaryUi();
+}
+
+function syncTrafficEntityButtons() {
+  document.querySelectorAll(".traffic-entity").forEach((item) => {
+    item.classList.toggle("active", item.dataset.entity === trafficEntityType);
+  });
 }
 
 async function refreshTraffic() {
+  if (!_trafficEntityUserPicked) {
+    const hasPorts = Object.keys(ports || {}).length > 0;
+    const hasRelays = relayRoutes.length > 0;
+    const hasPools = pools.length > 0;
+    if (!hasPorts && hasRelays && trafficEntityType === "port") {
+      trafficEntityType = "relay";
+      syncTrafficEntityButtons();
+    } else if (!hasPorts && !hasRelays && hasPools && trafficEntityType === "port") {
+      trafficEntityType = "pool";
+      syncTrafficEntityButtons();
+    }
+  }
   const seq = ++_trafficReqSeq;
   try {
     const [overview, entityData, eventData] = await Promise.all([
       request(`/api/traffic/overview?range=${trafficRange}`),
       request(`/api/traffic/entities?type=${trafficEntityType}&range=${trafficRange}`),
-      request("/api/traffic/events?limit=5")
+      request("/api/traffic/events?limit=6")
     ]);
     if (seq !== _trafficReqSeq) return;
     animateNumber($("trafficDownload"), Number(overview.download || 0), formatTraffic);
     animateNumber($("trafficUpload"), Number(overview.upload || 0), formatTraffic);
-    $("trafficDownloadRate").textContent = statusSnapshot.running ? `当前 ${formatTrafficRate(overview.download_rate)}` : "引擎已停止";
+    $("trafficDownloadRate").textContent = statusSnapshot.running ? `实时 ${formatTrafficRate(overview.download_rate)}` : "引擎已停止";
     $("trafficDownloadRate").classList.toggle("is-live", Boolean(statusSnapshot.running && Number(overview.download_rate || 0) > 0));
-    $("trafficUploadRate").textContent = statusSnapshot.running ? `当前 ${formatTrafficRate(overview.upload_rate)}` : "引擎已停止";
+    $("trafficUploadRate").textContent = statusSnapshot.running ? `实时 ${formatTrafficRate(overview.upload_rate)}` : "引擎已停止";
     $("trafficUploadRate").classList.toggle("is-live", Boolean(statusSnapshot.running && Number(overview.upload_rate || 0) > 0));
     const activeCount = statusSnapshot.running ? Number(overview.active || 0) : 0;
     animateNumber($("trafficActive"), activeCount, (val) => String(Math.round(val)));
@@ -2285,16 +2737,18 @@ async function refreshTraffic() {
     $("trafficRouterState").textContent = !statusSnapshot.running
       ? "等待引擎启动"
       : relayOnlyActive
-        ? "Clash API 中转实时采样"
+        ? "Clash API 中转采样"
         : (router.running && hasRelay)
-          ? "Router + Clash API 双路采样"
+          ? "Router + Clash 双路"
           : router.running
-            ? "Router 计量中"
-            : "Clash API 计量中";
+            ? "Pool Router 采样"
+            : "Clash API 采样";
     const attention = Number(Boolean(statusSnapshot.running && !relayOnlyActive && hasLocal && router.available && !router.running));
-    $("trafficAttention").textContent = attention ? `${attention} 项需关注` : "正常";
-    setTone("trafficAttention", attention ? "warn" : "ok");
-    $("trafficChartSummary").textContent = `${overview.series.length} 个采样桶 · ${trafficRange}`;
+    $("trafficAttention").textContent = attention ? `${attention} 项需关注` : (statusSnapshot.running ? "正常" : "已暂停");
+    setTone("trafficAttention", attention ? "warn" : (statusSnapshot.running ? "ok" : "idle"));
+    if ($("trafficSampleHint")) {
+      $("trafficSampleHint").textContent = overview.active_peak ? `窗内峰值 ${overview.active_peak} 连接` : "每 3 秒采样";
+    }
     renderTrafficChart(overview.series || []);
     trafficEntities = entityData.items || [];
     renderTrafficDonut(trafficEntities);
@@ -2950,19 +3404,26 @@ document.querySelectorAll(".traffic-range").forEach((button) => {
 
 document.querySelectorAll(".traffic-entity").forEach((button) => {
   button.addEventListener("click", async () => {
+    _trafficEntityUserPicked = true;
     trafficEntityType = button.dataset.entity;
     trafficIdleExpanded = false;
-    document.querySelectorAll(".traffic-entity").forEach((item) => item.classList.toggle("active", item === button));
+    syncTrafficEntityButtons();
     requestAnimationFrame(syncSlidingIndicators);
     await refreshTraffic();
   });
 });
 
+$("trafficRefreshBtn")?.addEventListener("click", () => {
+  refreshTraffic().catch((err) => showNotice(err.message, "bad"));
+});
+
+$("trafficDonut")?.addEventListener("click", (event) => {
+  const row = event.target.closest("[data-traffic-detail]");
+  if (row?.dataset.trafficDetail) openTrafficDetail(row.dataset.trafficDetail);
+});
+
 $("trafficSearch").addEventListener("input", () => {
   trafficSearchQuery = $("trafficSearch").value;
-  // Filtering happens client-side in renderTrafficTable, so re-render the
-  // cached rows instead of firing a request on every keystroke (that also
-  // let slow, out-of-order responses overwrite freshly typed results).
   renderTrafficTable(trafficEntities);
 });
 
@@ -2989,33 +3450,52 @@ $("trafficDetail").addEventListener("click", (event) => {
 
 $("trafficChart")?.addEventListener("pointermove", (event) => {
   const series = _trafficChartSeries;
+  const geom = _trafficChartGeom;
   const chart = $("trafficChart");
-  if (!chart || !series.length) return;
+  if (!chart || !series.length || !geom) return;
   const rect = chart.getBoundingClientRect();
   if (!rect.width) return;
-  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+  const svgX = ((event.clientX - rect.left) / rect.width) * 660;
+  const ratio = Math.max(0, Math.min(1, (svgX - geom.padL) / geom.plotW));
   const idx = series.length === 1 ? 0 : Math.min(series.length - 1, Math.round(ratio * (series.length - 1)));
   const item = series[idx];
+  const dPt = geom.downPts[idx];
+  const uPt = geom.upPts[idx];
   const tip = chart.querySelector(".traffic-chart-tip");
   const line = chart.querySelector(".traffic-crosshair");
-  const xSvg = series.length === 1 ? 310 : (idx / (series.length - 1)) * 620;
+  const dDot = chart.querySelector(".traffic-hover-dot.download");
+  const uDot = chart.querySelector(".traffic-hover-dot.upload");
   if (line) {
-    line.setAttribute("x1", xSvg.toFixed(1));
-    line.setAttribute("x2", xSvg.toFixed(1));
+    line.setAttribute("x1", dPt.x.toFixed(1));
+    line.setAttribute("x2", dPt.x.toFixed(1));
     line.classList.remove("hidden");
+  }
+  if (dDot) {
+    dDot.setAttribute("cx", dPt.x.toFixed(1));
+    dDot.setAttribute("cy", dPt.y.toFixed(1));
+    dDot.classList.remove("hidden");
+  }
+  if (uDot) {
+    uDot.setAttribute("cx", uPt.x.toFixed(1));
+    uDot.setAttribute("cy", uPt.y.toFixed(1));
+    uDot.classList.remove("hidden");
   }
   if (tip) {
     tip.classList.remove("hidden");
-    const ts = new Date(Number(item.bucket_start) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    tip.textContent = `${ts} · ↓ ${formatTraffic(item.download)}  ↑ ${formatTraffic(item.upload)}`;
-    const leftPct = ratio * 100;
-    tip.style.left = `${Math.max(18, Math.min(82, leftPct)).toFixed(1)}%`;
+    const tsStart = formatAxisTick(item.bucket_start, trafficRange);
+    const tsEnd = _trafficChartStepSec > 60 ? `–${new Date((item.bucket_start + _trafficChartStepSec) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+    const total = Number(item.download || 0) + Number(item.upload || 0);
+    tip.textContent = `${tsStart}${tsEnd} · ↓ ${formatTraffic(item.download)}  ↑ ${formatTraffic(item.upload)}  (共 ${formatTraffic(total)})`;
+    const leftPct = (dPt.x / 660) * 100;
+    tip.style.left = `${Math.max(22, Math.min(76, leftPct)).toFixed(1)}%`;
   }
 });
 
 $("trafficChart")?.addEventListener("pointerleave", () => {
   const chart = $("trafficChart");
   chart?.querySelector(".traffic-crosshair")?.classList.add("hidden");
+  chart?.querySelector(".traffic-hover-dot.download")?.classList.add("hidden");
+  chart?.querySelector(".traffic-hover-dot.upload")?.classList.add("hidden");
   chart?.querySelector(".traffic-chart-tip")?.classList.add("hidden");
 });
 
@@ -3029,28 +3509,110 @@ document.querySelectorAll(".run-subtab").forEach((button) => {
     });
     $("dashboardRunTools").classList.toggle("hidden", poolsView);
     $("poolManager").classList.toggle("hidden", !poolsView);
+    if (poolsView) refreshPoolsScoped().catch(() => {});
     syncSlidingIndicators();
   });
 });
 
+$("refreshPoolsBtn")?.addEventListener("click", () => runTask("刷新节点池", async () => {
+  await refreshPoolsScoped();
+  return `节点池已同步（共 ${pools.length} 个）`;
+}));
 $("createPoolBtn").addEventListener("click", () => openPoolEditor());
 $("cancelPoolEditBtn").addEventListener("click", hidePoolEditor);
+$("cancelPoolEditFooterBtn")?.addEventListener("click", hidePoolEditor);
+$("poolSuggestPortBtn")?.addEventListener("click", async () => {
+  const p = await applySuggestedPoolPort(Number($("poolPort")?.value || 8201) + 1);
+  if (p) showNotice(`已推荐可用端口 :${p}`, "ok");
+});
+$("poolPort")?.addEventListener("blur", () => { checkPoolPortInput(); });
+$("poolPort")?.addEventListener("input", () => {
+  $("poolPort")?.classList.remove("port-busy");
+  if ($("poolPortHint")) $("poolPortHint").textContent = "";
+});
+
+async function recoverPoolAfterProxyDrop(targetPort, targetName, editingId) {
+  showNotice("引擎重载中，正在重新连接并确认节点池状态…");
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 1500 : 1200));
+    try {
+      await refreshPoolsScoped();
+      const hit = pools.find((p) => (editingId ? p.id === editingId : Number(p.listen_port) === Number(targetPort) && p.name === targetName));
+      if (hit) return hit;
+    } catch {
+      /* keep retrying while sing-box reloads */
+    }
+  }
+  return null;
+}
+
 $("poolEditor").addEventListener("submit", (event) => {
   event.preventDefault();
+  if (_poolSubmitting) return;
   runTask("保存节点池", async () => {
     syncPoolEditorMembers();
+    const name = ($("poolName").value || "").trim();
+    if (!name) throw new Error("请输入节点池名称");
+    const port = Number($("poolPort").value);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      setPoolPortHint("端口须在 1024-65535 之间", "bad");
+      throw new Error("公开端口无效，请输入 1024-65535 之间的整数");
+    }
     const members = nodes
       .filter((node) => poolEditorMembers.get(node.tag)?.enabled)
       .map((node) => {
         const member = poolEditorMembers.get(node.tag);
         return { node_tag: node.tag, weight: member.weight, enabled: true, draining: member.draining };
       });
-    const payload = { name: $("poolName").value.trim(), listen_port: Number($("poolPort").value), policy: $("poolPolicy").value, rotation_interval_seconds: Number($("poolRotationInterval").value || 600), enabled: $("poolEnabled").checked, members };
+    const enabled = $("poolEnabled").checked;
+    if (enabled && !members.some((m) => !m.draining)) {
+      throw new Error("启用的节点池至少需要选择 1 个非排空的成员节点");
+    }
+    const payload = {
+      name,
+      listen_port: port,
+      policy: $("poolPolicy").value,
+      rotation_interval_seconds: Number($("poolRotationInterval").value || 600),
+      enabled,
+      members,
+    };
     const id = $("poolId").value;
-    await request(id ? `/api/pools/${encodeURIComponent(id)}` : "/api/pools", { method: id ? "PUT" : "POST", body: JSON.stringify(payload) });
-    hidePoolEditor();
-    await refresh();
-    return "节点池已保存";
+    const btn = $("savePoolBtn");
+    _poolSubmitting = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "保存并重载中…";
+      btn.setAttribute("aria-busy", "true");
+    }
+    try {
+      await request(id ? `/api/pools/${encodeURIComponent(id)}` : "/api/pools", {
+        method: id ? "PUT" : "POST",
+        body: JSON.stringify(payload),
+      });
+      hidePoolEditor();
+      await refresh();
+      return id ? `节点池「${name}」已更新` : `节点池「${name}」(:${port}) 创建成功`;
+    } catch (error) {
+      if (error instanceof TypeError) {
+        // When managing the VPS through its own sing-box relay, restarting sing-box can
+        // drop the in-flight HTTP response right after the pool is saved on the server.
+        const confirmed = await recoverPoolAfterProxyDrop(port, name, id);
+        if (confirmed) {
+          hidePoolEditor();
+          await refresh().catch(() => {});
+          return `节点池「${confirmed.name}」(:${confirmed.listen_port}) 已保存并完成重载`;
+        }
+      }
+      refreshPoolsScoped().catch(() => {});
+      throw error;
+    } finally {
+      _poolSubmitting = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "保存节点池";
+        btn.setAttribute("aria-busy", "false");
+      }
+    }
   });
 });
 
@@ -3060,34 +3622,66 @@ $("poolMembers").addEventListener("click", (event) => {
   const action = event.target.closest("button[data-pool-members-action]")?.dataset.poolMembersAction;
   if (!action) return;
   syncPoolEditorMembers();
-  if (action === "add-healthy") {
-    nodes.filter((node) => node.latency?.alive).forEach((node) => {
-      poolEditorMembers.get(node.tag).enabled = true;
+  const visible = poolEditorVisibleNodes();
+  if (action === "add-top10") {
+    poolEditorMembers.forEach((member) => { member.enabled = false; });
+    visible
+      .filter((node) => node.latency?.alive)
+      .sort((a, b) => Number(a.latency?.delay ?? 99999) - Number(b.latency?.delay ?? 99999))
+      .slice(0, 10)
+      .forEach((node) => {
+        if (poolEditorMembers.has(node.tag)) poolEditorMembers.get(node.tag).enabled = true;
+      });
+  } else if (action === "add-healthy") {
+    visible.filter((node) => node.latency?.alive).forEach((node) => {
+      if (poolEditorMembers.has(node.tag)) poolEditorMembers.get(node.tag).enabled = true;
     });
   } else if (action === "select-visible") {
-    poolEditorVisibleNodes().forEach((node) => {
-      poolEditorMembers.get(node.tag).enabled = true;
+    visible.forEach((node) => {
+      if (poolEditorMembers.has(node.tag)) poolEditorMembers.get(node.tag).enabled = true;
     });
   } else if (action === "clear") {
     poolEditorMembers.forEach((member) => { member.enabled = false; });
   }
-  renderPoolMembers();
+  renderPoolMembers(false);
+});
+
+$("poolMembers").addEventListener("change", (event) => {
+  const target = event.target;
+  if (target.matches("[data-pool-member-group]")) {
+    syncPoolEditorMembers();
+    poolMemberGroupFilter = target.value || "";
+    renderPoolMembers(false);
+    return;
+  }
+  const tag = target.dataset.poolMember || target.dataset.poolDraining;
+  if (!tag || !poolEditorMembers.has(tag)) return;
+  const member = poolEditorMembers.get(tag);
+  if (target.dataset.poolMember) {
+    member.enabled = target.checked;
+    const row = target.closest(".pool-member-row");
+    if (row) {
+      row.setAttribute("data-enabled", String(member.enabled));
+      row.querySelectorAll("[data-pool-weight], [data-pool-draining]").forEach((el) => {
+        el.disabled = !member.enabled;
+      });
+    }
+  }
+  if (target.dataset.poolDraining) member.draining = target.checked;
+  updatePoolMemberSummaryUi();
 });
 
 $("poolMembers").addEventListener("input", (event) => {
   const target = event.target;
   if (target.matches("[data-pool-member-search]")) {
+    syncPoolEditorMembers();
     poolMemberSearchQuery = target.value;
-    renderPoolMembers();
+    renderPoolMembers(false);
     return;
   }
-  const tag = target.dataset.poolMember || target.dataset.poolWeight || target.dataset.poolDraining;
-  if (!tag || !poolEditorMembers.has(tag)) return;
-  const member = poolEditorMembers.get(tag);
-  if (target.dataset.poolMember) member.enabled = target.checked;
-  if (target.dataset.poolWeight) member.weight = Math.max(1, Math.min(100, Number(target.value) || 1));
-  if (target.dataset.poolDraining) member.draining = target.checked;
-  renderPoolMembers();
+  if (target.dataset.poolWeight && poolEditorMembers.has(target.dataset.poolWeight)) {
+    poolEditorMembers.get(target.dataset.poolWeight).weight = Math.max(1, Math.min(100, Number(target.value) || 1));
+  }
 });
 
 $("poolList").addEventListener("click", (event) => {
@@ -3247,8 +3841,14 @@ $("import")?.addEventListener("click", (event) => {
 
 $("import")?.addEventListener("toggle", () => {
   if ($("import").open) {
+    populateImportGroupSelectors();
     updateImportDetectBadge();
   }
+});
+
+$("importTextGroupSelect")?.addEventListener("change", () => {
+  const isNew = ($("importTextGroupSelect")?.value || "__new__") === "__new__";
+  $("importTextGroupNameWrap")?.classList.toggle("hidden", !isNew);
 });
 
 $("textInput")?.addEventListener("input", updateImportDetectBadge);
@@ -3256,7 +3856,13 @@ $("textInput")?.addEventListener("input", updateImportDetectBadge);
 $("importUrlBtn").addEventListener("click", () => runTask("导入订阅", async () => {
   const url = $("urlInput").value.trim();
   if (!url) throw new Error("请先输入订阅链接");
-  const res = await request("/api/import", { method: "POST", body: JSON.stringify({ url }) });
+  const groupName = ($("importUrlGroupName")?.value || "").trim();
+  const groupId = ($("importUrlTargetGroup")?.value || "").trim();
+  const payload = { url };
+  if (groupName) payload.group_name = groupName;
+  if (groupId) payload.group_id = groupId;
+  const res = await request("/api/import", { method: "POST", body: JSON.stringify(payload) });
+  if ($("importUrlGroupName")) $("importUrlGroupName").value = "";
   $("import").open = false;
   await refresh();
   const count = res.added ?? res.count ?? (res.nodes || []).length;
@@ -3297,16 +3903,26 @@ $("importTextBtn").addEventListener("click", () => runTask("解析文本", async
   const rawProtocol = $("rawProxyProtocol")?.value || "http";
   const text = $("textInput").value.trim();
   if (!text) throw new Error("请先粘贴节点链接或文本");
+  const targetVal = $("importTextGroupSelect")?.value || "__new__";
+  const payload = { text, raw_proxy_protocol: rawProtocol };
+  if (targetVal && targetVal !== "__new__") {
+    payload.group_id = targetVal;
+  } else {
+    const customName = ($("importTextGroupName")?.value || "").trim();
+    if (customName) payload.group_name = customName;
+  }
   const res = await request("/api/import", {
     method: "POST",
-    body: JSON.stringify({ text, raw_proxy_protocol: rawProtocol })
+    body: JSON.stringify(payload)
   });
   $("textInput").value = "";
+  if ($("importTextGroupName")) $("importTextGroupName").value = "";
   updateImportDetectBadge();
   $("import").open = false;
   await refresh();
   const count = res.added ?? res.count ?? (res.nodes || []).length;
-  return `解析导入成功：${count} 个节点（总计 ${nodes.length}）`;
+  const gName = res.group_name ? `，已归入「${res.group_name}」` : "";
+  return `解析导入成功：${count} 个节点${gName}（总计 ${nodes.length}）`;
 }));
 
 $("nodeEmptyGuide").addEventListener("click", (event) => {
@@ -3495,10 +4111,142 @@ function assignNodeGroup(groupId) {
   showNotice(`已载入分组「${group.name}」的 ${group.node_count} 个节点`, "ok");
 }
 
-function showNodeGroupForm() {
-  $("nodeGroupForm").classList.remove("hidden");
-  $("nodeGroupName").focus();
+function filteredGroupEditorNodes() {
+  if (!_groupEditorState) return [];
+  const kw = (_groupEditorState.search || "").trim().toLowerCase();
+  const filter = _groupEditorState.filter || "all";
+  return nodes.filter((node) => {
+    const checked = _groupEditorState.selectedTags.has(node.tag);
+    if (filter === "selected" && !checked) return false;
+    if (filter === "alive" && !node.latency?.alive) return false;
+    if (filter === "native" && node.ip_intel?.is_broadcast !== false) return false;
+    if (!kw) return true;
+    return `${node.name} ${node.tag} ${node.type} ${node.server} ${node.latency?.exit_ip || ""} ${node.latency?.geoip?.country || ""}`.toLowerCase().includes(kw);
+  });
 }
+
+function renderGroupEditorListOnly() {
+  if (!_groupEditorState) return;
+  const listEl = $("relayModalBody")?.querySelector("[data-group-editor-list]");
+  const countEl = $("relayModalBody")?.querySelector("[data-group-editor-count]");
+  if (countEl) countEl.textContent = `已选 ${_groupEditorState.selectedTags.size} / ${nodes.length}`;
+  if (!listEl) return;
+  const visible = filteredGroupEditorNodes();
+  listEl.innerHTML = visible.length
+    ? visible.map((node) => {
+      const checked = _groupEditorState.selectedTags.has(node.tag);
+      const lat = node.latency?.alive ? `${node.latency.delay ?? "-"}ms` : node.latency?.alive === false ? "失败" : "未测";
+      const latCls = node.latency?.alive ? "ok" : node.latency?.alive === false ? "bad" : "idle";
+      return `<label class="group-picker-row${checked ? " is-checked" : ""}">
+        <input type="checkbox" data-group-pick-tag="${escapeHtml(node.tag)}" ${checked ? "checked" : ""}>
+        <span class="group-picker-name" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span>
+        ${protocolChip(node.type || "-")}
+        <small class="group-picker-lat ${latCls} mono">${escapeHtml(lat)}</small>
+      </label>`;
+    }).join("")
+    : `<div class="empty"><strong>没有匹配的节点</strong><span>调整筛选条件或关键词后再试。</span></div>`;
+}
+
+function openGroupEditorModal(group = null, preselectedTags = null) {
+  const initialTags = group
+    ? new Set(group.node_tags || [])
+    : new Set(Array.isArray(preselectedTags) ? preselectedTags : []);
+  _groupEditorState = {
+    id: group?.id || "",
+    kind: group?.kind || "manual",
+    name: group?.name || "",
+    selectedTags: initialTags,
+    search: "",
+    filter: "all",
+  };
+  const isEdit = Boolean(group);
+  const isSub = group?.kind === "subscription";
+  const html = `
+    <form class="group-editor-form" data-group-editor-form="1">
+      <div class="group-editor-top">
+        <label>
+          <span>分组名称</span>
+          <input type="text" data-group-editor-name required maxlength="80" value="${escapeHtml(_groupEditorState.name)}" placeholder="例如：美国家宽 / 低延迟 API 节点">
+        </label>
+        ${!isEdit ? `<label>
+          <span>分组类型</span>
+          <select data-group-editor-kind>
+            <option value="manual">手动分组</option>
+            <option value="quality_snapshot">质量快照</option>
+          </select>
+        </label>` : ""}
+      </div>
+      ${isSub ? `<p class="group-editor-note muted">此分组关联机场订阅：修改名称会同步更新对应订阅来源名称，自动刷新时不会覆盖自定义名称。</p>` : ""}
+      <div class="group-editor-picker-bar">
+        <div class="group-editor-picker-head">
+          <strong>分组成员</strong>
+          <span class="mono" data-group-editor-count>已选 ${initialTags.size} / ${nodes.length}</span>
+        </div>
+        <div class="group-editor-picker-controls">
+          <input type="search" data-group-editor-search placeholder="搜索节点名称 / 协议 / IP / 国家…" autocomplete="off">
+          <div class="group-editor-filters" role="group" aria-label="成员筛选">
+            <button type="button" class="active" data-group-editor-filter="all">全部</button>
+            <button type="button" data-group-editor-filter="selected">已选</button>
+            <button type="button" data-group-editor-filter="alive">可用</button>
+            <button type="button" data-group-editor-filter="native">原生</button>
+          </div>
+          <div class="group-editor-quick">
+            <button type="button" data-group-editor-action="select-visible">全选当前</button>
+            <button type="button" data-group-editor-action="select-alive">仅选可用</button>
+            <button type="button" data-group-editor-action="clear">清空</button>
+          </div>
+        </div>
+      </div>
+      <div class="group-editor-list" data-group-editor-list></div>
+      <div class="modal-actions">
+        <button type="button" data-group-editor-cancel="1">取消</button>
+        <button type="submit" class="primary">${isEdit ? "保存分组修改" : "创建分组"}</button>
+      </div>
+    </form>`;
+  openRelayModal(isEdit ? `编辑分组 · ${group.name}` : "新建节点分组", html, {
+    initialFocusSelector: "[data-group-editor-name]",
+  });
+  renderGroupEditorListOnly();
+}
+
+function openAddNodesToGroupModal(tags = null) {
+  const chosen = Array.isArray(tags) ? tags : selectedNodeTags();
+  if (!chosen.length) {
+    showNotice("请先在列表中勾选要加入分组的节点", "warn");
+    return;
+  }
+  _addToGroupTags = [...new Set(chosen)];
+  const groupsHtml = nodeGroups.length
+    ? `<div class="add-to-group-list">${nodeGroups.map((g) => `
+      <button type="button" class="add-to-group-item" data-append-to-group="${escapeHtml(g.id)}">
+        <div>
+          <strong>${escapeHtml(g.name)}</strong>
+          <small class="muted">${groupKindLabel(g.kind)} · 当前 ${g.node_count} 个节点</small>
+        </div>
+        <span class="add-to-group-cta">+ 加入</span>
+      </button>`).join("")}</div>`
+    : `<p class="muted" style="margin:0;font-size:12.5px">当前还没有已有分组，可直接在下方新建分组并加入。</p>`;
+  const html = `
+    <div class="add-to-group-modal">
+      <p class="muted" style="margin:0;font-size:12.5px">已选择 <strong class="mono">${_addToGroupTags.length}</strong> 个节点，点击下方已有分组即可追加，或新建一个分组：</p>
+      ${groupsHtml}
+      <form class="add-to-group-create" data-quick-create-group-form="1">
+        <input type="text" data-quick-group-name required maxlength="80" placeholder="或输入新分组名称，一键创建并加入…">
+        <button type="submit" class="primary">新建并加入</button>
+      </form>
+    </div>`;
+  openRelayModal("将节点加入分组", html, { initialFocusSelector: "[data-quick-group-name]" });
+}
+
+function showNodeGroupForm() {
+  openGroupEditorModal(null, selectedNodeTags());
+}
+
+$("addSelectedToGroupBtn")?.addEventListener("click", () => {
+  const menu = $("addSelectedToGroupBtn")?.closest("details");
+  if (menu) menu.open = false;
+  openAddNodesToGroupModal();
+});
 
 $("createNodeGroupBtn").addEventListener("click", showNodeGroupForm);
 $("cancelNodeGroupBtn").addEventListener("click", () => $("nodeGroupForm").classList.add("hidden"));
@@ -3506,7 +4254,6 @@ $("nodeGroupForm").addEventListener("submit", (event) => {
   event.preventDefault();
   runTask("保存分组", async () => {
     const tags = selectedNodeTags();
-    if (!tags.length) throw new Error("请先在当前页选择要加入分组的节点");
     await request("/api/groups", {
       method: "POST",
       body: JSON.stringify({ name: $("nodeGroupName").value.trim(), kind: $("nodeGroupKind").value, node_tags: tags })
@@ -3525,6 +4272,12 @@ async function refreshSource(sourceId) {
 }
 
 $("nodeGroupList").addEventListener("click", (event) => {
+  const edit = event.target.closest("[data-node-group-edit]");
+  if (edit) {
+    const grp = nodeGroups.find((g) => g.id === edit.dataset.nodeGroupEdit);
+    if (grp) openGroupEditorModal(grp);
+    return;
+  }
   const open = event.target.closest("[data-node-group-open]");
   if (open) return openNodeGroup(open.dataset.nodeGroupOpen);
   const remove = event.target.closest("[data-node-group-delete]");
@@ -3544,6 +4297,39 @@ $("nodeTable").addEventListener("dblclick", (event) => {
 });
 
 $("nodeTable").addEventListener("click", (event) => {
+  if (event.target.closest("[data-group-create-modal]")) {
+    openGroupEditorModal(null, selectedNodeTags());
+    return;
+  }
+  const editGroup = event.target.closest("[data-node-group-edit]");
+  if (editGroup) {
+    const grp = nodeGroups.find((g) => g.id === editGroup.dataset.nodeGroupEdit);
+    if (grp) openGroupEditorModal(grp);
+    return;
+  }
+  if (event.target.closest("[data-open-add-to-group]")) {
+    openAddNodesToGroupModal();
+    return;
+  }
+  if (event.target.closest("[data-remove-from-active-group]")) {
+    const tags = selectedNodeTags();
+    if (!tags.length) {
+      showNotice("请先勾选要从当前分组移出的节点", "warn");
+      return;
+    }
+    const grp = nodeGroups.find((g) => g.id === activeNodeGroupId);
+    if (!grp) return;
+    runTask("移出分组成员", async () => {
+      const res = await request(`/api/groups/${encodeURIComponent(grp.id)}/members`, {
+        method: "POST",
+        body: JSON.stringify({ remove_tags: tags }),
+      });
+      selectedNodePageTags.clear();
+      await refresh();
+      return `已从「${grp.name}」移出 ${res.removed || tags.length} 个节点（节点本体保留）`;
+    });
+    return;
+  }
   const renameBtn = event.target.closest("[data-rename-node]");
   if (renameBtn) {
     openNodeRenameModal(renameBtn.dataset.renameNode);
@@ -6167,6 +6953,50 @@ function renderRouteExportModalBody() {
 
 $("relayModalCloseBtn").addEventListener("click", closeRelayModal);
 $("relayModal").addEventListener("submit", (event) => {
+  const groupEditorForm = event.target.closest("[data-group-editor-form]");
+  if (groupEditorForm && _groupEditorState) {
+    event.preventDefault();
+    const name = (groupEditorForm.querySelector("[data-group-editor-name]")?.value || "").trim();
+    if (!name) {
+      showNotice("分组名称不能为空", "warn");
+      return;
+    }
+    const kind = groupEditorForm.querySelector("[data-group-editor-kind]")?.value || _groupEditorState.kind || "manual";
+    const id = _groupEditorState.id;
+    const node_tags = [..._groupEditorState.selectedTags];
+    runTask(id ? "保存分组" : "创建分组", async () => {
+      await request(id ? `/api/groups/${encodeURIComponent(id)}` : "/api/groups", {
+        method: id ? "PUT" : "POST",
+        body: JSON.stringify({ name, kind, node_tags }),
+      });
+      _groupEditorState = null;
+      closeRelayModal();
+      await refresh();
+      return id ? `分组「${name}」已更新（${node_tags.length} 个节点）` : `已创建分组「${name}」（${node_tags.length} 个节点）`;
+    });
+    return;
+  }
+  const quickGroupForm = event.target.closest("[data-quick-create-group-form]");
+  if (quickGroupForm) {
+    event.preventDefault();
+    const name = (quickGroupForm.querySelector("[data-quick-group-name]")?.value || "").trim();
+    if (!name) {
+      showNotice("请输入新分组名称", "warn");
+      return;
+    }
+    const tags = [..._addToGroupTags];
+    runTask("新建分组并加入", async () => {
+      await request("/api/groups", {
+        method: "POST",
+        body: JSON.stringify({ name, kind: "manual", node_tags: tags }),
+      });
+      _addToGroupTags = [];
+      closeRelayModal();
+      await refresh();
+      return `已创建分组「${name}」并加入 ${tags.length} 个节点`;
+    });
+    return;
+  }
   const renameForm = event.target.closest("[data-node-rename-form]");
   if (renameForm) {
     event.preventDefault();
@@ -6186,7 +7016,23 @@ $("relayModal").addEventListener("submit", (event) => {
   const ip = input?.value.trim();
   if (ip) openManualIpRecon(ip);
 });
+$("relayModal").addEventListener("input", (event) => {
+  if (event.target.matches("[data-group-editor-search]") && _groupEditorState) {
+    _groupEditorState.search = event.target.value || "";
+    renderGroupEditorListOnly();
+  }
+});
 $("relayModal").addEventListener("change", (event) => {
+  const groupPick = event.target.closest("[data-group-pick-tag]");
+  if (groupPick && _groupEditorState) {
+    const tag = groupPick.dataset.groupPickTag;
+    if (groupPick.checked) _groupEditorState.selectedTags.add(tag);
+    else _groupEditorState.selectedTags.delete(tag);
+    groupPick.closest(".group-picker-row")?.classList.toggle("is-checked", groupPick.checked);
+    const countEl = $("relayModalBody")?.querySelector("[data-group-editor-count]");
+    if (countEl) countEl.textContent = `已选 ${_groupEditorState.selectedTags.size} / ${nodes.length}`;
+    return;
+  }
   const routeCheck = event.target.closest("[data-sub-route]");
   if (routeCheck && _subModalState) {
     const routeId = routeCheck.dataset.subRoute;
@@ -6198,6 +7044,50 @@ $("relayModal").addEventListener("change", (event) => {
 $("relayModal").addEventListener("click", (event) => {
   if (event.target === $("relayModal")) {
     closeRelayModal();
+    return;
+  }
+  if (event.target.closest("[data-group-editor-cancel]")) {
+    _groupEditorState = null;
+    closeRelayModal();
+    return;
+  }
+  const groupFilterBtn = event.target.closest("[data-group-editor-filter]");
+  if (groupFilterBtn && _groupEditorState) {
+    _groupEditorState.filter = groupFilterBtn.dataset.groupEditorFilter || "all";
+    $("relayModalBody")?.querySelectorAll("[data-group-editor-filter]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.groupEditorFilter === _groupEditorState.filter);
+    });
+    renderGroupEditorListOnly();
+    return;
+  }
+  const groupActionBtn = event.target.closest("[data-group-editor-action]");
+  if (groupActionBtn && _groupEditorState) {
+    const act = groupActionBtn.dataset.groupEditorAction;
+    if (act === "select-visible") {
+      filteredGroupEditorNodes().forEach((n) => _groupEditorState.selectedTags.add(n.tag));
+    } else if (act === "select-alive") {
+      filteredGroupEditorNodes().filter((n) => n.latency?.alive).forEach((n) => _groupEditorState.selectedTags.add(n.tag));
+    } else if (act === "clear") {
+      _groupEditorState.selectedTags.clear();
+    }
+    renderGroupEditorListOnly();
+    return;
+  }
+  const appendGroupBtn = event.target.closest("[data-append-to-group]");
+  if (appendGroupBtn) {
+    const gid = appendGroupBtn.dataset.appendToGroup;
+    const grp = nodeGroups.find((g) => g.id === gid);
+    const tags = [..._addToGroupTags];
+    runTask("加入分组", async () => {
+      const res = await request(`/api/groups/${encodeURIComponent(gid)}/members`, {
+        method: "POST",
+        body: JSON.stringify({ add_tags: tags }),
+      });
+      _addToGroupTags = [];
+      closeRelayModal();
+      await refresh();
+      return `已将 ${res.added ?? tags.length} 个节点加入「${grp?.name || gid}」`;
+    });
     return;
   }
   const confirmChoice = event.target.closest("[data-confirm-choice]");

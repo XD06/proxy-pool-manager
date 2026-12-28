@@ -254,7 +254,9 @@ docs/operation.md     # 安装/运行/部署/排障手册（SETUP 复杂故独�
 | `GET` | `/` | Web UI |
 | `GET` | `/api/bootstrap` | 控制台聚合首屏数据（状态 / 分页节点 / 端口 / 池 / 分组 / 订阅 / 中转） |
 | `GET` | `/api/status` | 服务和引擎状态 |
-| `POST` | `/api/import` | 导入 URL 或文本 |
+| `POST` | `/api/import` | 导入订阅 URL 或文本（支持 `group_id` 归入已有分组或 `group_name` 自定义新分组名） |
+| `GET/POST/PUT/DELETE` | `/api/groups` | 节点分组管理（重命名自动同步订阅源名称、`POST /api/groups/{id}/members` 批量增删成员） |
+| `GET/POST/PUT/DELETE` | `/api/pools` | 节点池管理（`GET /api/pools/suggest-port` 推荐空闲端口、冲突精确报错、重启失败自动回滚） |
 | `GET` | `/api/nodes` | 节点列表 |
 | `POST` | `/api/nodes/rename` | 自定义节点备注名或恢复原名（订阅刷新后自动保留自定义名称） |
 | `POST` | `/api/nodes/delete` | 删除选中节点或清空节点 |

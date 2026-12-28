@@ -125,14 +125,19 @@
       <div class="section-head monitor-head">
         <div>
           <h2><span class="ico" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M4 18V9m5 9V5m5 13v-7m5 7V3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>监控总览</h2>
-          <p class="panel-copy">总流量、实时连接与节点池态势（不记录请求内容）</p>
+          <p class="panel-copy">总吞吐、实时活跃连接与路由流量归属（不记录任何请求内容）</p>
         </div>
-        <div class="range-switch" role="group" aria-label="流量时间范围">
-          <span class="seg-indicator" aria-hidden="true"></span>
-          <button class="traffic-range" data-range="1h" type="button">1 小时</button>
-          <button class="traffic-range active" data-range="24h" type="button">24 小时</button>
-          <button class="traffic-range" data-range="7d" type="button">7 天</button>
-          <button class="traffic-range" data-range="30d" type="button">30 天</button>
+        <div class="monitor-head-controls">
+          <div class="range-switch" role="group" aria-label="流量时间范围">
+            <span class="seg-indicator" aria-hidden="true"></span>
+            <button class="traffic-range" data-range="1h" type="button">1 小时</button>
+            <button class="traffic-range active" data-range="24h" type="button">24 小时</button>
+            <button class="traffic-range" data-range="7d" type="button">7 天</button>
+            <button class="traffic-range" data-range="30d" type="button">30 天</button>
+          </div>
+          <button id="trafficRefreshBtn" class="icon-btn monitor-refresh-btn" type="button" title="立即刷新监控数据" aria-label="立即刷新监控数据">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14.2-5M20 12a8 8 0 0 1-14.2 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M18 3v4h-4M6 21v-4h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
         </div>
       </div>
 
@@ -140,32 +145,32 @@
         <div class="traffic-hero-stats" aria-live="polite">
           <div class="traffic-hero-primary">
             <div class="traffic-hero-label">
-              <span><i class="dot-metric down" aria-hidden="true"></i>下载流量</span>
+              <span><i class="dot-metric down" aria-hidden="true"></i>下载总流量</span>
               <small id="trafficDownloadRate">—</small>
             </div>
             <strong id="trafficDownload">—</strong>
           </div>
           <div class="traffic-hero-substats">
             <div class="substat-row">
-              <span><i class="dot-metric up" aria-hidden="true"></i>上传</span>
+              <span><i class="dot-metric up" aria-hidden="true"></i>上传流量</span>
               <strong id="trafficUpload">—</strong>
               <small id="trafficUploadRate">—</small>
             </div>
             <div class="substat-row">
-              <span><i class="dot-metric active" aria-hidden="true"></i>活跃连接</span>
+              <span><i class="dot-metric active" aria-hidden="true"></i>实时连接</span>
               <strong id="trafficActive">—</strong>
               <small id="trafficRouterState">读取中</small>
             </div>
             <div class="substat-row">
-              <span><i class="dot-metric health" aria-hidden="true"></i>运行状态</span>
+              <span><i class="dot-metric health" aria-hidden="true"></i>采集状态</span>
               <strong id="trafficAttention">—</strong>
-              <small>采集通道</small>
+              <small id="trafficSampleHint">每 3 秒采样</small>
             </div>
           </div>
         </div>
         <div class="traffic-hero-chart-col">
           <header class="traffic-chart-head">
-            <div>
+            <div class="traffic-chart-title">
               <strong>流量趋势</strong>
               <span id="trafficChartSummary" class="muted">读取中</span>
             </div>
@@ -188,7 +193,7 @@
               <button class="traffic-entity" data-entity="pool" type="button">节点池</button>
               <button class="traffic-entity" data-entity="node" type="button">节点</button>
             </div>
-            <label class="inline-field traffic-search-field"><span class="sr-only">筛选明细</span><input id="trafficSearch" type="search" placeholder="筛选端口、节点或节点池"></label>
+            <label class="inline-field traffic-search-field"><span class="sr-only">筛选明细</span><input id="trafficSearch" type="search" placeholder="筛选名称、端口、协议或出口…"></label>
           </div>
           <div id="trafficTable" class="traffic-table-host"></div>
         </section>
@@ -200,7 +205,7 @@
           </section>
           <aside id="trafficDetail" class="traffic-drawer surface-card hidden" aria-live="polite"></aside>
           <section class="traffic-event-card surface-card">
-            <header><strong>运行动态</strong><span class="muted">不含请求内容</span></header>
+            <header><strong>运行动态</strong><span class="muted">最近变更</span></header>
             <div id="trafficEvents" class="traffic-events"></div>
           </section>
         </div>
@@ -262,6 +267,18 @@
                     <button type="button" class="import-fmt-chip mono" data-insert-sample="http://user:pass@198.51.100.15:8080#HttpURI" title="带协议前缀：http:// / socks5:// / vless://">http:// · socks5://</button>
                   </div>
                   <textarea id="textInput" class="import-textarea" rows="6" placeholder="每行一条，支持混排与 #备注，例如：&#10;198.51.100.1:8080:user:pass#美国家宽&#10;user:pass:198.51.100.2:8080&#10;user:pass@198.51.100.3:8080&#10;198.51.100.4:8080@user:pass&#10;198.51.100.5:8080&#10;http://user:pass@198.51.100.6:8080"></textarea>
+                  <div class="import-group-row">
+                    <label class="inline-field">
+                      目标分组
+                      <select id="importTextGroupSelect">
+                        <option value="__new__">新建分组</option>
+                      </select>
+                    </label>
+                    <label id="importTextGroupNameWrap" class="inline-field import-group-name-wrap">
+                      分组名称
+                      <input id="importTextGroupName" type="text" maxlength="80" placeholder="可选，留空自动按时间命名">
+                    </label>
+                  </div>
                   <footer class="import-popover-foot">
                     <span class="muted">坏行自动跳过并提示，同指纹节点智能去重</span>
                     <button id="importTextBtn" class="primary" type="button">解析并导入</button>
@@ -275,6 +292,18 @@
                       <button id="importUrlBtn" class="primary" type="button">立即导入</button>
                     </div>
                   </label>
+                  <div class="import-group-row">
+                    <label class="inline-field import-group-name-wrap">
+                      订阅分组名
+                      <input id="importUrlGroupName" type="text" maxlength="80" placeholder="可选，留空自动取订阅域名">
+                    </label>
+                    <label class="inline-field">
+                      同时归入分组
+                      <select id="importUrlTargetGroup">
+                        <option value="">仅归入独立订阅分组</option>
+                      </select>
+                    </label>
+                  </div>
                   <div class="import-sub-card">
                     <div class="import-sub-row">
                       <label class="inline-field">
@@ -302,6 +331,7 @@
             <details class="node-action-menu">
               <summary>更多操作</summary>
               <div class="surface-card">
+                <button id="addSelectedToGroupBtn" type="button">已选加入分组…</button>
                 <button id="testWorkspaceBtn" type="button">测速当前分组</button>
                 <button id="testUntestedBtn" type="button">仅测未测节点</button>
                 <button id="testFailedOnlyBtn" type="button">重测失败节点</button>
@@ -658,26 +688,48 @@
         <div class="pool-manager-head">
           <div>
             <strong>节点池与轮询</strong>
-            <span class="muted">新连接按权重或轮询策略选择成员，已建立连接保持原出口</span>
+            <span class="muted">单公开端口按权重或时间窗调度多个出口，已建立连接保持原出口不断线</span>
           </div>
-          <button id="createPoolBtn" class="primary" type="button">+ 新建节点池</button>
+          <div class="actions">
+            <button id="refreshPoolsBtn" type="button">刷新列表</button>
+            <button id="createPoolBtn" class="primary" type="button">+ 新建节点池</button>
+          </div>
         </div>
         <div id="poolRouterNotice" class="pool-router-notice"></div>
-        <div id="poolList" class="pool-list"></div>
-        <form id="poolEditor" class="pool-editor hidden">
-          <header><strong id="poolEditorTitle">新建节点池</strong><button id="cancelPoolEditBtn" type="button">取消</button></header>
+        <form id="poolEditor" class="pool-editor hidden" novalidate>
+          <header>
+            <div>
+              <strong id="poolEditorTitle">新建节点池</strong>
+              <span class="muted">自动避开已占端口；保存时若引擎在运行将自动热重载</span>
+            </div>
+            <button id="cancelPoolEditBtn" type="button">收起</button>
+          </header>
           <input id="poolId" type="hidden">
           <div class="pool-editor-fields">
-            <label>名称<input id="poolName" required maxlength="80" placeholder="例如：AI 专用池"></label>
-            <label>公开端口<input id="poolPort" required type="number" min="1024" max="65535" placeholder="8201"></label>
+            <label>名称<input id="poolName" required maxlength="80" placeholder="例如：美国家宽池"></label>
+            <label class="pool-port-field">
+              <span>公开端口</span>
+              <div class="pool-port-input-row">
+                <input id="poolPort" required type="number" min="1024" max="65535" placeholder="8201">
+                <button id="poolSuggestPortBtn" type="button" title="自动寻找系统空闲端口">推荐</button>
+              </div>
+              <small id="poolPortHint" class="pool-port-hint muted" aria-live="polite"></small>
+            </label>
             <label>选择策略<select id="poolPolicy"><option value="weighted_round_robin">加权轮询（推荐）</option><option value="round_robin">每条新连接轮询</option><option value="time_window">固定窗口出口</option></select></label>
             <label id="poolRotationIntervalField">固定窗口（秒）<input id="poolRotationInterval" type="number" min="10" max="86400" value="600"></label>
             <label class="check-field"><input id="poolEnabled" type="checkbox" checked> 启用此池</label>
           </div>
           <p id="poolPolicyHint" class="pool-policy-hint">新 TCP 连接按权重选择成员；已经建立的连接保持原出口。</p>
           <div id="poolMembers" class="pool-members"></div>
-          <footer><button id="savePoolBtn" class="primary" type="submit">保存节点池</button></footer>
+          <footer>
+            <span id="poolEditorStatusHint" class="muted" style="font-size:12px">建议精选 5–20 个健康节点，重启更迅速</span>
+            <div class="actions">
+              <button type="button" id="cancelPoolEditFooterBtn">取消</button>
+              <button id="savePoolBtn" class="primary" type="submit">保存节点池</button>
+            </div>
+          </footer>
         </form>
+        <div id="poolList" class="pool-list"></div>
       </section>
     </section>
   </main>
