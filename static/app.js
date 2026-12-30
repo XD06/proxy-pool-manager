@@ -4920,7 +4920,15 @@ $("engineToggleBtn").addEventListener("click", () => {
     }
     try {
       clearPortAvailabilityCache();
-      await request(needsRecovery ? "/api/start" : (running ? "/api/stop" : "/api/start"), { method: "POST", body: "{}" });
+      try {
+        await request(needsRecovery ? "/api/start" : (running ? "/api/stop" : "/api/start"), { method: "POST", body: "{}" });
+      } catch (reqError) {
+        if (!(reqError instanceof TypeError) || !targetOn) throw reqError;
+        const recovered = await recoverAfterEngineRestart("引擎重启中，正在自动重连确认状态…");
+        if (!recovered) {
+          throw new Error("引擎正在重启导致连接短暂中断，请稍后刷新确认状态");
+        }
+      }
       await refresh();
     } catch (error) {
       renderSummary();
@@ -7278,10 +7286,52 @@ $("relayOpenSubBtn").addEventListener("click", () => runTask("获取聚合订阅
   return "订阅地址已就绪";
 }));
 
+async function recoverAfterEngineRestart(noticeText = "引擎重载中，正在自动重连确认状态…") {
+  showNotice(noticeText, "info");
+  let lastStatus = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 1500 : 1200));
+    try {
+      const status = await request("/api/status");
+      lastStatus = status;
+      const expected = status.expected_ports || [];
+      if (!expected.length || (status.running && status.config_matches_state !== false && status.ready !== false)) {
+        return status;
+      }
+    } catch {
+      /* sing-box is still restarting over the user's proxy connection */
+    }
+  }
+  return lastStatus;
+}
+
+async function applyRelayWithRecovery() {
+  try {
+    return await request("/api/relay/apply", { method: "POST", body: "{}" });
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    const status = await recoverAfterEngineRestart("中转引擎重载中，正在自动重连确认状态…");
+    if (status) {
+      return {
+        ok: true,
+        recovered: true,
+        engine_stopped: !status.running && !(status.expected_ports || []).length,
+        engine_ready: Boolean(status.running && status.config_matches_state !== false),
+        engine: status,
+      };
+    }
+    throw new Error("中转引擎重载导致代理连接短暂中断，请稍后刷新页面确认状态");
+  }
+}
+
 $("relayApplyBtn").addEventListener("click", () => runTask("应用并重载中转引擎", async () => {
-  const res = await request("/api/relay/apply", { method: "POST", body: "{}" });
-  await refresh();
-  return res.engine_stopped ? "中转引擎已停止（无启用节点）" : "中转配置校验通过并已启动生效";
+  const res = await applyRelayWithRecovery();
+  await refresh().catch(() => {});
+  if (res.engine_stopped) return "中转引擎已停止（无启用节点）";
+  if (res.recovered && res.engine_ready === false) {
+    throw new Error("引擎已重新连接但尚未完全就绪，请检查状态或重试「应用并重载」");
+  }
+  return "中转配置校验通过并已启动生效";
 }));
 
 $("relayCreateTlsBtn").addEventListener("click", () => openTlsForm());
@@ -7290,23 +7340,38 @@ $("relayTlsMode").addEventListener("change", syncTlsFormVisibility);
 $("relayTlsForm").addEventListener("submit", (event) => {
   event.preventDefault();
   runTask("保存 TLS 证书", async () => {
-    const id = $("relayTlsId").value;
-    const payload = {
-      name: $("relayTlsName").value.trim(),
-      mode: $("relayTlsMode").value,
-      domain: $("relayTlsDomain").value.trim(),
-      cloudflare_api_token: $("relayTlsToken").value.trim(),
-      acme_email: $("relayTlsEmail").value.trim(),
-      cert_path: $("relayTlsCertPath").value.trim(),
-      key_path: $("relayTlsKeyPath").value.trim()
-    };
-    await request(id ? `/api/relay/tls-profiles/${encodeURIComponent(id)}` : "/api/relay/tls-profiles", {
-      method: id ? "PUT" : "POST",
-      body: JSON.stringify(payload)
-    });
-    closeRelayDrawer();
-    await refresh();
-    return "TLS 证书已保存";
+    const saveBtn = $("relayTlsSaveBtn");
+    const prevLabel = saveBtn?.textContent || "保存证书";
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中…";
+      saveBtn.setAttribute("aria-busy", "true");
+    }
+    try {
+      const id = $("relayTlsId").value;
+      const payload = {
+        name: $("relayTlsName").value.trim(),
+        mode: $("relayTlsMode").value,
+        domain: $("relayTlsDomain").value.trim(),
+        cloudflare_api_token: $("relayTlsToken").value.trim(),
+        acme_email: $("relayTlsEmail").value.trim(),
+        cert_path: $("relayTlsCertPath").value.trim(),
+        key_path: $("relayTlsKeyPath").value.trim()
+      };
+      await request(id ? `/api/relay/tls-profiles/${encodeURIComponent(id)}` : "/api/relay/tls-profiles", {
+        method: id ? "PUT" : "POST",
+        body: JSON.stringify(payload)
+      });
+      closeRelayDrawer();
+      await refresh();
+      return "TLS 证书已保存";
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = prevLabel;
+        saveBtn.setAttribute("aria-busy", "false");
+      }
+    }
   });
 });
 
@@ -7392,9 +7457,13 @@ $("relayWizardForm").addEventListener("submit", (event) => {
     }
 
     const saveBtn = $("relayWizardSaveBtn");
+    const prevLabel = saveBtn.textContent;
     _wizardSubmitting = true;
     saveBtn.disabled = true;
+    saveBtn.textContent = snap.applyNow ? "创建并启动中…" : "创建中…";
     saveBtn.setAttribute("aria-busy", "true");
+    let routeCreated = false;
+    let routeName = "";
     try {
       const tlsMode = snap.proto === "vless" ? "reality" : (["hysteria2", "tuic", "anytls", "trojan"].includes(snap.proto) ? "tls" : "none");
       let tlsProfileId = "";
@@ -7431,7 +7500,7 @@ $("relayWizardForm").addEventListener("submit", (event) => {
       }
 
       const defaultSuffix = snap.targetType === "direct" ? "直连" : snap.targetType === "selector" ? "热切组" : "中转";
-      const routeName = snap.customName || `${snap.proto.toUpperCase()}-${defaultSuffix}-${snap.port}`;
+      routeName = snap.customName || `${snap.proto.toUpperCase()}-${defaultSuffix}-${snap.port}`;
       const routeRes = await request("/api/relay/routes", {
         method: "POST",
         body: JSON.stringify({
@@ -7446,19 +7515,35 @@ $("relayWizardForm").addEventListener("submit", (event) => {
           selector_default_tag: snap.targetType === "selector" ? snap.selectorDefault : ""
         })
       });
+      routeCreated = true;
       _flashRouteId = routeRes.route?.id || "";
 
       if (snap.applyNow) {
-        await request("/api/relay/apply", { method: "POST", body: "{}" });
+        saveBtn.textContent = "重载引擎中…";
+        try {
+          const applyRes = await applyRelayWithRecovery();
+          if (applyRes?.recovered && applyRes.engine_ready === false) {
+            throw new Error("引擎重连后尚未完全就绪，请点击顶部「应用并重载」重试");
+          }
+        } catch (applyErr) {
+          throw new Error(`节点「${routeName}」已创建，但应用重载失败：${applyErr.message}`);
+        }
       }
       closeRelayDrawer();
-      await refresh();
+      await refresh().catch(() => {});
       return snap.applyNow
         ? `已创建「${routeName}」(:${snap.port}) 并启动生效`
         : `已创建「${routeName}」，请点击「应用并重载」使其生效`;
+    } catch (error) {
+      if (routeCreated) {
+        closeRelayDrawer();
+        await refresh().catch(() => {});
+      }
+      throw error;
     } finally {
       _wizardSubmitting = false;
       saveBtn.disabled = false;
+      saveBtn.textContent = prevLabel;
       saveBtn.setAttribute("aria-busy", "false");
     }
   });
@@ -7476,41 +7561,56 @@ $("relayListenerObfsType").addEventListener("change", syncListenerFormVisibility
 $("relayListenerForm").addEventListener("submit", (event) => {
   event.preventDefault();
   runTask("保存协议入口", async () => {
-    const id = $("relayListenerId").value;
-    const pubPort = $("relayListenerPublicPort").value.trim();
-    const payload = {
-      name: $("relayListenerName").value.trim(),
-      enabled: $("relayListenerEnabled").checked,
-      protocol: $("relayListenerProtocol").value,
-      listen_host: $("relayListenerListenHost").value.trim(),
-      listen_port: Number($("relayListenerPort").value),
-      public_host: $("relayListenerPublicHost").value.trim(),
-      public_port: pubPort ? Number(pubPort) : null,
-      single_user: $("relayListenerSingleUser").checked,
-      tls_mode: $("relayListenerTlsMode").value,
-      tls_profile_id: $("relayListenerTlsProfile").value,
-      reality_server_name: $("relayListenerRealitySni").value.trim(),
-      reality_handshake_port: Number($("relayListenerRealityPort").value || 443),
-      flow: $("relayListenerFlow").value.trim(),
-      transport_type: $("relayListenerTransport").value,
-      ws_path: $("relayListenerWsPath").value.trim(),
-      ws_host: $("relayListenerWsHost").value.trim(),
-      grpc_service_name: $("relayListenerGrpcService").value.trim(),
-      up_mbps: Number($("relayListenerUpMbps").value || 0),
-      down_mbps: Number($("relayListenerDownMbps").value || 0),
-      obfs_type: $("relayListenerObfsType").value,
-      obfs_password: $("relayListenerObfsPass").value.trim(),
-      congestion_control: $("relayListenerCongestion").value,
-      zero_rtt_handshake: $("relayListenerZeroRtt").checked,
-      ss_method: $("relayListenerSsMethod").value
-    };
-    await request(id ? `/api/relay/listeners/${encodeURIComponent(id)}` : "/api/relay/listeners", {
-      method: id ? "PUT" : "POST",
-      body: JSON.stringify(payload)
-    });
-    closeRelayDrawer();
-    await refresh();
-    return "协议接入入口已保存（请点击「应用并重载」使新端口生效）";
+    const saveBtn = $("relayListenerSaveBtn");
+    const prevLabel = saveBtn?.textContent || "保存接入入口";
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中…";
+      saveBtn.setAttribute("aria-busy", "true");
+    }
+    try {
+      const id = $("relayListenerId").value;
+      const pubPort = $("relayListenerPublicPort").value.trim();
+      const payload = {
+        name: $("relayListenerName").value.trim(),
+        enabled: $("relayListenerEnabled").checked,
+        protocol: $("relayListenerProtocol").value,
+        listen_host: $("relayListenerListenHost").value.trim(),
+        listen_port: Number($("relayListenerPort").value),
+        public_host: $("relayListenerPublicHost").value.trim(),
+        public_port: pubPort ? Number(pubPort) : null,
+        single_user: $("relayListenerSingleUser").checked,
+        tls_mode: $("relayListenerTlsMode").value,
+        tls_profile_id: $("relayListenerTlsProfile").value,
+        reality_server_name: $("relayListenerRealitySni").value.trim(),
+        reality_handshake_port: Number($("relayListenerRealityPort").value || 443),
+        flow: $("relayListenerFlow").value.trim(),
+        transport_type: $("relayListenerTransport").value,
+        ws_path: $("relayListenerWsPath").value.trim(),
+        ws_host: $("relayListenerWsHost").value.trim(),
+        grpc_service_name: $("relayListenerGrpcService").value.trim(),
+        up_mbps: Number($("relayListenerUpMbps").value || 0),
+        down_mbps: Number($("relayListenerDownMbps").value || 0),
+        obfs_type: $("relayListenerObfsType").value,
+        obfs_password: $("relayListenerObfsPass").value.trim(),
+        congestion_control: $("relayListenerCongestion").value,
+        zero_rtt_handshake: $("relayListenerZeroRtt").checked,
+        ss_method: $("relayListenerSsMethod").value
+      };
+      await request(id ? `/api/relay/listeners/${encodeURIComponent(id)}` : "/api/relay/listeners", {
+        method: id ? "PUT" : "POST",
+        body: JSON.stringify(payload)
+      });
+      closeRelayDrawer();
+      await refresh();
+      return "协议接入入口已保存（请点击「应用并重载」使新端口生效）";
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = prevLabel;
+        saveBtn.setAttribute("aria-busy", "false");
+      }
+    }
   });
 });
 
@@ -7530,8 +7630,14 @@ $("relayListenerList").addEventListener("click", (event) => {
     const item = relayListeners.find((l) => l.id === btn.dataset.listenerDel);
     const hasRoutes = Number(item?.route_count || 0) > 0;
     confirmTask("删除协议入口", hasRoutes ? `该入口下挂有 ${item.route_count} 条节点，删除将同时级联移除它们！` : "确认删除该接入入口？", async () => {
-      await request(`/api/relay/listeners/${encodeURIComponent(btn.dataset.listenerDel)}?cascade=true`, { method: "DELETE", body: "{}" });
-      await refresh();
+      try {
+        await request(`/api/relay/listeners/${encodeURIComponent(btn.dataset.listenerDel)}?cascade=true`, { method: "DELETE", body: "{}" });
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        const recovered = await recoverAfterEngineRestart("协议入口已删除，引擎重载重连中…");
+        if (!recovered) throw new Error("协议入口删除时引擎重载导致连接中断，请刷新确认");
+      }
+      await refresh().catch(() => {});
       return "协议入口已删除";
     });
   }
@@ -7550,9 +7656,13 @@ wireRelayExitPicker(RELAY_ROUTE_PICKER_CFG);
 $("relayRouteSelectorSearch")?.addEventListener("input", () => filterRelaySelectorCandidates("relayRouteSelectorCandidates", "relayRouteSelectorSearch"));
 $("relayRouteSelectorIncludeDirect").addEventListener("change", () => syncRouteSelectorDefaultOptions());
 $("relayRouteSelectorCandidates").addEventListener("change", () => syncRouteSelectorDefaultOptions());
+let _routeSubmitting = false;
 $("relayRouteForm").addEventListener("submit", (event) => {
   event.preventDefault();
+  if (_routeSubmitting) return;
   runTask("保存对外节点", async () => {
+    const saveBtn = $("relayRouteSaveBtn");
+    const prevLabel = saveBtn?.textContent || "保存并生效";
     const id = $("relayRouteId").value;
     const applyNow = Boolean($("relayRouteApplyNow")?.checked);
     const selectorTags = Array.from(document.querySelectorAll("#relayRouteSelectorCandidates input[type='checkbox']:checked"))
@@ -7569,19 +7679,50 @@ $("relayRouteForm").addEventListener("submit", (event) => {
       selector_default_tag: $("relayRouteSelectorDefault").value,
       remark: $("relayRouteRemark").value.trim()
     };
-    const saved = await request(id ? `/api/relay/routes/${encodeURIComponent(id)}` : "/api/relay/routes", {
-      method: id ? "PUT" : "POST",
-      body: JSON.stringify(payload)
-    });
-    _flashRouteId = saved.route?.id || id || "";
-    if (applyNow) {
-      await request("/api/relay/apply", { method: "POST", body: "{}" });
+    _routeSubmitting = true;
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = applyNow ? "保存并重载中…" : "保存中…";
+      saveBtn.setAttribute("aria-busy", "true");
     }
-    closeRelayDrawer();
-    await refresh();
-    return applyNow
-      ? `「${payload.name}」已保存并重载生效`
-      : `「${payload.name}」已保存（请点击顶部「应用并重载」生效）`;
+    let routeSaved = false;
+    try {
+      const saved = await request(id ? `/api/relay/routes/${encodeURIComponent(id)}` : "/api/relay/routes", {
+        method: id ? "PUT" : "POST",
+        body: JSON.stringify(payload)
+      });
+      routeSaved = true;
+      _flashRouteId = saved.route?.id || id || "";
+      if (applyNow) {
+        if (saveBtn) saveBtn.textContent = "重载引擎中…";
+        try {
+          const applyRes = await applyRelayWithRecovery();
+          if (applyRes?.recovered && applyRes.engine_ready === false) {
+            throw new Error("引擎重连后尚未完全就绪，请点击顶部「应用并重载」重试");
+          }
+        } catch (applyErr) {
+          throw new Error(`「${payload.name}」已保存，但重载失败：${applyErr.message}`);
+        }
+      }
+      closeRelayDrawer();
+      await refresh().catch(() => {});
+      return applyNow
+        ? `「${payload.name}」已保存并重载生效`
+        : `「${payload.name}」已保存（请点击顶部「应用并重载」生效）`;
+    } catch (error) {
+      if (routeSaved) {
+        closeRelayDrawer();
+        await refresh().catch(() => {});
+      }
+      throw error;
+    } finally {
+      _routeSubmitting = false;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = prevLabel;
+        saveBtn.setAttribute("aria-busy", "false");
+      }
+    }
   });
 });
 
@@ -7657,9 +7798,9 @@ $("relayRouteTable").addEventListener("click", (event) => {
       });
       _flashRouteId = route.id;
       if (statusSnapshot.running) {
-        await request("/api/relay/apply", { method: "POST", body: "{}" });
+        await applyRelayWithRecovery();
       }
-      await refresh();
+      await refresh().catch(() => {});
       return nextEnabled ? `已启用「${route.name}」` : `已停用「${route.name}」`;
     });
     return;
@@ -7703,8 +7844,14 @@ $("relayRouteTable").addEventListener("click", (event) => {
   } else if (btn.dataset.routeDel) {
     confirmTask("删除对外节点", "删除后客户端对应凭据即刻失效；若入口无其他路由将自动清理并立即释放端口，确认删除？", async () => {
       clearPortAvailabilityCache();
-      await request(`/api/relay/routes/${encodeURIComponent(btn.dataset.routeDel)}?cleanup_empty_listener=true`, { method: "DELETE", body: "{}" });
-      await refresh();
+      try {
+        await request(`/api/relay/routes/${encodeURIComponent(btn.dataset.routeDel)}?cleanup_empty_listener=true`, { method: "DELETE", body: "{}" });
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        const recovered = await recoverAfterEngineRestart("节点已删除，引擎重载重连中…");
+        if (!recovered) throw new Error("节点删除时引擎重载导致连接中断，请刷新确认");
+      }
+      await refresh().catch(() => {});
       return "节点已删除并已释放端口";
     });
   }

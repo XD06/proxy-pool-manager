@@ -325,3 +325,30 @@ def test_node_pagination_click_listener_is_attached_to_pagination_container():
     assert 'id="nodePagination"' in html
     assert '$("nodePagination").addEventListener("click"' in js
     assert 'event.target.closest("[data-node-page]")' in js
+
+
+def test_notice_toast_stacks_above_relay_drawer_and_modal_outside_inert_shell():
+    html = _read(INDEX)
+    css = _read(STYLE_CSS)
+    js = _read(APP_JS)
+
+    # #notice must live outside <main class="app-shell"> so appShell.inert cannot silence it
+    main_end = html.index("</main>")
+    notice_pos = html.index('id="notice"')
+    assert notice_pos > main_end
+
+    def _z_index(selector: str) -> int:
+        m = re.search(rf"{re.escape(selector)}\s*\{{[^}}]*?z-index:\s*(\d+);", css, re.S)
+        assert m, f"missing z-index for {selector}"
+        return int(m.group(1))
+
+    notice_z = _z_index(".notice")
+    drawer_z = _z_index(".relay-drawer")
+    modal_z = _z_index(".relay-modal")
+    assert notice_z > drawer_z and notice_z > modal_z
+
+    # Relay wizard / route forms must handle proxy-drop recovery and busy button labels
+    assert "async function applyRelayWithRecovery()" in js
+    assert "async function recoverAfterEngineRestart(" in js
+    assert 'saveBtn.textContent = snap.applyNow ? "创建并启动中…" : "创建中…"' in js
+    assert "routeCreated = true;" in js
